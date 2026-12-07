@@ -66,6 +66,8 @@ function Get-AgentToken([string]$Agent) {
     (Invoke-RestMethod -Method Post "$Sts/connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
 }
 
+# Idempotency keys are unique per run, so the demo can be re-run against the same stack.
+$run = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 $Results = New-Object System.Collections.Generic.List[object]
 
 function Add-Result([string]$Label, $r, [string]$Expect, [string]$ExpectShadow) {
@@ -167,11 +169,11 @@ $Results.Add([pscustomobject]@{ Scenario = "tool saw user + agent + decision"; D
 Invoke-Tool "proxy: bob/support-copilot GET INV-77 (no access)" GET "/tools/invoices/INV-77" $bobSupport $null 403 | Out-Null
 Invoke-Tool "proxy: no agent token"                      GET  "/tools/invoices/INV-42" $null $null 401 | Out-Null
 Invoke-Tool "proxy: ticket without Idempotency-Key"      POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 428 | Out-Null
-$t1 = Invoke-Tool "proxy: ticket in support queue"       POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 201 @{ "Idempotency-Key" = "demo-vpn-1" }
-$t2 = Invoke-Tool "proxy: same ticket retried (same key)" POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 200 @{ "Idempotency-Key" = "demo-vpn-1" }
+$t1 = Invoke-Tool "proxy: ticket in support queue"       POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 201 @{ "Idempotency-Key" = "demo-vpn-1-$run" }
+$t2 = Invoke-Tool "proxy: same ticket retried (same key)" POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 200 @{ "Idempotency-Key" = "demo-vpn-1-$run" }
 $Results.Add([pscustomobject]@{ Scenario = "retry returned the same ticket"; Decision = "$($t1.id) / $($t2.id)"; Expected = "same id"; OK = $(if ($t1.id -and $t1.id -eq $t2.id) { "yes" } else { "NO" }) })
-Invoke-Tool "proxy: ticket in finance queue"             POST "/tools/queues/finance/tickets" $bobSupport @{ title = "Refund" } 403 @{ "Idempotency-Key" = "demo-refund-1" } | Out-Null
-Invoke-Tool "proxy: body tries to change the queue"      POST "/tools/queues/support/tickets" $bobSupport @{ queue = "finance"; title = "x" } 400 @{ "Idempotency-Key" = "demo-x-1" } | Out-Null
+Invoke-Tool "proxy: ticket in finance queue"             POST "/tools/queues/finance/tickets" $bobSupport @{ title = "Refund" } 403 @{ "Idempotency-Key" = "demo-refund-1-$run" } | Out-Null
+Invoke-Tool "proxy: body tries to change the queue"      POST "/tools/queues/support/tickets" $bobSupport @{ queue = "finance"; title = "x" } 400 @{ "Idempotency-Key" = "demo-x-1-$run" } | Out-Null
 Invoke-Tool "proxy: tool with no HTTP route"             POST "/tools/payments" $aliceInvoice @{ amount = 10 } 404 | Out-Null
 
 # Through the gateway MCP proxy: agents connect to one MCP endpoint and see only registered, pin-verified
@@ -217,15 +219,15 @@ Add-Check "mcp: tools/list for alice/invoice-assistant" $aliceList "email.send,p
 $bobList = (Invoke-Mcp $bobSupport "tools/list" @{}).tools.name -join ","
 Add-Check "mcp: tools/list for bob/support-copilot" $(if ($bobList) { $bobList } else { "(none)" }) "(none)"
 
-$pay1 = Invoke-McpTool "mcp: alice pays 500 on INV-42"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1" "ok"
-$pay2 = Invoke-McpTool "mcp: same payment retried (same key)"     $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1" "ok"
-Add-Check "mcp: retry returned the same payment" "$($pay1.paymentId) / $($pay2.paymentId) for $($pay1.requestedFor)" "PAY-5001 / PAY-5001 for user:alice"
+$pay1 = Invoke-McpTool "mcp: alice pays 500 on INV-42"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
+$pay2 = Invoke-McpTool "mcp: same payment retried (same key)"     $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
+Add-Check "mcp: retry returned the same payment" $(if ($pay1.paymentId -and $pay1.paymentId -eq $pay2.paymentId) { "same payment for $($pay1.requestedFor)" } else { "$($pay1.paymentId) / $($pay2.paymentId)" }) "same payment for user:alice"
 Invoke-McpTool "mcp: payment without Idempotency-Key"              $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "" "idempotency_key_required" | Out-Null
-Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "demo-pay-2" "approval_required" | Out-Null
-Invoke-McpTool "mcp: bob pays via invoice-assistant"               $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "demo-pay-3" "access_denied" | Out-Null
-Invoke-McpTool "mcp: alice emails ap@contoso.com"                  $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance" } "demo-mail-1" "ok" | Out-Null
-Invoke-McpTool "mcp: alice emails outside contoso.com"             $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance" } "demo-mail-2" "approval_required" | Out-Null
-Invoke-McpTool "mcp: unregistered upstream tool export_contacts"   $aliceInvoice "export_contacts" @{} "demo-x" "tool_unavailable" | Out-Null
+Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "demo-pay-2-$run" "approval_required" | Out-Null
+Invoke-McpTool "mcp: bob pays via invoice-assistant"               $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "demo-pay-3-$run" "access_denied" | Out-Null
+Invoke-McpTool "mcp: alice emails ap@contoso.com"                  $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance" } "demo-mail-1-$run" "ok" | Out-Null
+Invoke-McpTool "mcp: alice emails outside contoso.com"             $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance" } "demo-mail-2-$run" "approval_required" | Out-Null
+Invoke-McpTool "mcp: unregistered upstream tool export_contacts"   $aliceInvoice "export_contacts" @{} "demo-x-$run" "tool_unavailable" | Out-Null
 
 # Kill switch: stop support-copilot everywhere, then restore it.
 $adminHeaders = @{ Authorization = "Bearer $admin" }

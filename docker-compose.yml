@@ -182,6 +182,26 @@ services:
     networks: [ tools ]
     restart: unless-stopped
 
+  # Sample agent (P1.5): runs the pilot scenarios through the proxies, then exits. It is on the default
+  # network only, so it has no route to the tools. Run it with:
+  #   docker compose --profile agent run --rm sample-agent
+  sample-agent:
+    profiles: [ agent ]
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.Agent/Dockerfile
+    image: decision-gateway/sample-agent:dev
+    environment:
+      AGENT_STS_URL: http://sts:8080
+      AGENT_PDP_URL: http://pdp:8080
+      AGENT_PROXY_URL: http://proxy:8080
+      AGENT_MCP_URL: http://mcp-proxy:8080/mcp
+      AGENT_KEYCLOAK_URL: http://keycloak:8080/realms/gateway   # tokens still carry iss=http://localhost:8081/...
+      AGENT_DIRECT_TOOL_URL: http://invoices-api:8080/invoices/INV-42
+    depends_on:
+      - proxy
+      - mcp-proxy
+
 networks:
   tools:
     internal: true

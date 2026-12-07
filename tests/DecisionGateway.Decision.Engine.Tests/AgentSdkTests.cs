@@ -1,0 +1,383 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using DecisionGateway.Sdk;
+using DecisionGateway.Sdk.ExtensionsAI;
+using DecisionGateway.Sdk.SemanticKernel;
+using Microsoft.Extensions.AI;
+using Microsoft.SemanticKernel;
+using ModelContextProtocol.Protocol;
+using FunctionCallContent = Microsoft.Extensions.AI.FunctionCallContent;
+using FunctionResultContent = Microsoft.Extensions.AI.FunctionResultContent;
+
+namespace DecisionGateway.Decision.Engine.Tests;
+
+public sealed class AgentSdkTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>A fake gateway: STS, decision service and proxy, recording every request.</summary>
+    private sealed class FakeGateway : HttpMessageHandler
+    {
+        public List<(HttpRequestMessage Request, string Body)> Requests { get; } = [];
+        public int TokensIssued;
+        public int ExpiresIn = 300;
+        public string Decision = """{"decisionId":"dec_1","decision":"Permit","obligations":[]}""";
+        public bool PdpDown;
+        public Func<HttpRequestMessage, HttpResponseMessage>? Tool;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(ct);
+            Requests.Add((request, body));
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/connect/token")
+                return Json($$"""{"access_token":"tok-{{Interlocked.Increment(ref TokensIssued)}}","expires_in":{{ExpiresIn}}}""");
+            if (path.StartsWith("/v1/decisions"))
+                return PdpDown ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : Json(Decision);
+            return Tool?.Invoke(request) ?? new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        public static HttpResponseMessage Json(string json, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+        public IEnumerable<string> FormsTo(string path) =>
+            Requests.Where(r => r.Request.RequestUri!.AbsolutePath == path).Select(r => r.Body);
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = new(2026, 12, 7, 9, 0, 0, TimeSpan.Zero);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static GatewayAgentOptions Options() => new()
+    {
+        StsTokenUrl = "http://sts/connect/token", ClientId = "invoice-assistant", ClientSecret = "test-secret",
+        PdpUrl = "http://pdp", ProxyUrl = "http://proxy", McpUrl = "http://mcp/mcp"
+    };
+
+    private static GatewayAgentClient Client(FakeGateway fake, ISubjectTokenSource? user = null, TimeProvider? clock = null) =>
+        new(Options(), user, fake, clock: clock);
+
+    private const string Pending = """{"error":"approval_required","message":"This call needs human approval; it was not executed.","decisionId":"dec_9","decision":"RequireApproval","reasons":[{"code":"PAY.APPROVAL","message":"Over 1000"}]}""";
+
+    // ---- Tokens ----------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Agent_without_a_user_uses_client_credentials_and_caches_the_token()
+    {
+        var fake = new FakeGateway();
+        using var gw = Client(fake);
+
+        Assert.Equal("tok-1", await gw.Tokens.GetTokenAsync(Ct));
+        Assert.Equal("tok-1", await gw.Tokens.GetTokenAsync(Ct));
+        Assert.Equal(1, fake.TokensIssued);
+        Assert.Contains("grant_type=client_credentials", Assert.Single(fake.FormsTo("/connect/token")));
+    }
+
+    [Fact]
+    public async Task Agent_acting_for_a_user_exchanges_the_users_token()
+    {
+        var fake = new FakeGateway();
+        using var gw = Client(fake, new DelegateSubjectTokenSource(_ => ValueTask.FromResult("user-token")));
+
+        await gw.Tokens.GetTokenAsync(Ct);
+
+        var form = Assert.Single(fake.FormsTo("/connect/token"));
+        Assert.Contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange", form);
+        Assert.Contains("subject_token=user-token", form);
+        Assert.True(gw.Tokens.ActsForUser);
+    }
+
+    [Fact]
+    public async Task Token_is_refreshed_before_it_expires()
+    {
+        var fake = new FakeGateway { ExpiresIn = 300 };
+        var clock = new ManualClock();
+        using var gw = Client(fake, clock: clock);
+
+        await gw.Tokens.GetTokenAsync(Ct);
+        clock.Now = clock.Now.AddSeconds(230);   // 70 s left: still used
+        Assert.Equal("tok-1", await gw.Tokens.GetTokenAsync(Ct));
+        clock.Now = clock.Now.AddSeconds(20);    // 50 s left: inside the 60 s refresh window
+        Assert.Equal("tok-2", await gw.Tokens.GetTokenAsync(Ct));
+    }
+
+    [Fact]
+    public async Task Sts_refusal_is_a_gateway_exception()
+    {
+        using var gw = new GatewayAgentClient(Options(), null, new RefusingSts());
+        var ex = await Assert.ThrowsAsync<DecisionGatewayException>(() => gw.Tokens.GetTokenAsync(Ct).AsTask());
+        Assert.Equal(401, ex.StatusCode);
+    }
+
+    private sealed class RefusingSts : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(FakeGateway.Json("""{"error":"invalid_client"}""", HttpStatusCode.Unauthorized));
+    }
+
+    // ---- HTTP handler and refusals -----------------------------------------------------------------
+
+    [Fact]
+    public async Task Handler_sends_the_gateway_token_and_the_calls_idempotency_key()
+    {
+        var fake = new FakeGateway { Tool = _ => FakeGateway.Json("""{"id":"TCK-1"}""", HttpStatusCode.Created) };
+        using var gw = Client(fake);
+
+        using (GatewayCall.WithIdempotencyKey("call-1"))
+            await gw.Http.PostAsync("tools/queues/support/tickets", new StringContent("{}"), Ct);
+        await gw.Http.GetAsync("tools/invoices/INV-1", Ct);
+
+        var calls = fake.Requests.Where(r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")).Select(r => r.Request).ToList();
+        Assert.All(calls, r => Assert.Equal("Bearer tok-1", r.Headers.Authorization!.ToString()));
+        Assert.Equal("call-1", calls[0].Headers.GetValues("Idempotency-Key").Single());
+        Assert.False(calls[1].Headers.Contains("Idempotency-Key"));
+    }
+
+    [Fact]
+    public async Task Handler_drops_the_token_after_a_401()
+    {
+        var fake = new FakeGateway { Tool = _ => FakeGateway.Json("""{"error":"invalid_token","message":"x"}""", HttpStatusCode.Unauthorized) };
+        using var gw = Client(fake);
+
+        await gw.Http.GetAsync("tools/invoices/INV-1", Ct);
+        await gw.Http.GetAsync("tools/invoices/INV-1", Ct);
+
+        Assert.Equal(2, fake.TokensIssued);
+    }
+
+    [Fact]
+    public async Task Approval_202_from_the_proxy_is_a_refusal_not_a_result()
+    {
+        using var resp = FakeGateway.Json(Pending, HttpStatusCode.Accepted);
+        var ex = await Assert.ThrowsAsync<GatewayRefusalException>(() => resp.ReadToolResultAsync(Ct));
+        Assert.True(ex.Refusal.IsPendingApproval);
+        Assert.Equal("dec_9", ex.Refusal.DecisionId);
+        Assert.Equal(202, ex.Refusal.HttpStatus);
+        Assert.Equal("PAY.APPROVAL", ex.Refusal.Reasons![0].Code);
+    }
+
+    [Fact]
+    public async Task Tool_errors_that_are_not_gateway_refusals_stay_http_errors()
+    {
+        using var resp = FakeGateway.Json("""{"title":"Not Found"}""", HttpStatusCode.NotFound);
+        await Assert.ThrowsAsync<HttpRequestException>(() => resp.ReadToolResultAsync(Ct));
+
+        using var ok = FakeGateway.Json("""{"id":"INV-1"}""");
+        Assert.Equal("INV-1", (await ok.ReadToolResultAsync(Ct)).GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public void Mcp_refusal_is_read_from_an_error_result_only()
+    {
+        var refused = new CallToolResult { IsError = true, Content = [new TextContentBlock { Text = Pending }] };
+        Assert.True(GatewayRefusal.TryFrom(refused, out var r));
+        Assert.True(r.IsPendingApproval);
+
+        var toolError = new CallToolResult { IsError = true, Content = [new TextContentBlock { Text = "disk full" }] };
+        Assert.False(GatewayRefusal.TryFrom(toolError, out _));
+        var success = new CallToolResult { Content = [new TextContentBlock { Text = Pending }] };
+        Assert.False(GatewayRefusal.TryFrom(success, out _));
+
+        // McpClientTool hands the result to the model as JSON.
+        Assert.True(GatewayToolGuard.TryGetRefusal(JsonSerializer.SerializeToElement(refused), out _));
+    }
+
+    [Theory]
+    [InlineData("call_abc123", "call_abc123")]
+    [InlineData("toolu_01A:9", "toolu_01A:9")]
+    public void Valid_call_ids_are_used_as_idempotency_keys(string callId, string key) =>
+        Assert.Equal(key, GatewayCall.KeyFrom(callId));
+
+    [Fact]
+    public void Other_call_ids_become_stable_valid_keys()
+    {
+        var key = GatewayCall.KeyFrom("call with spaces/and slashes");
+        Assert.True(GatewayCall.IsValidKey(key));
+        Assert.Equal(key, GatewayCall.KeyFrom("call with spaces/and slashes"));
+    }
+
+    // ---- Guard -----------------------------------------------------------------------------------
+
+    private static Dictionary<string, object?> Args => new() { ["query"] = "vpn" };
+
+    [Fact]
+    public async Task In_process_tool_does_not_run_when_denied()
+    {
+        var fake = new FakeGateway { Decision = """{"decisionId":"dec_2","decision":"Deny","reasons":[{"code":"FGA.DENY","message":"Not allowed"}]}""" };
+        using var gw = Client(fake);
+        var ran = false;
+
+        var result = await new GatewayToolGuard(gw).InvokeAsync("kb.search", new("kb.search", GatewayEnforcement.InProcess), Args, "c1",
+            _ => { ran = true; return Task.FromResult<object?>("found"); }, Ct);
+
+        Assert.False(ran);
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.Denied, o.Status);
+        Assert.Equal("dec_2", o.DecisionId);
+        Assert.Contains("Do not retry", o.Guidance);
+        var decided = JsonDocument.Parse(Assert.Single(fake.FormsTo("/v1/decisions"))).RootElement;
+        Assert.Equal("kb.search", decided.GetProperty("tool").GetString());
+        Assert.Equal("vpn", decided.GetProperty("arguments").GetProperty("query").GetString());
+    }
+
+    [Fact]
+    public async Task In_process_tool_runs_when_permitted()
+    {
+        using var gw = Client(new FakeGateway());
+        var result = await new GatewayToolGuard(gw).InvokeAsync("kb.search", new("kb.search", GatewayEnforcement.InProcess), Args, "c1",
+            _ => Task.FromResult<object?>("found"), Ct);
+        Assert.Equal("found", result);
+    }
+
+    [Theory]
+    [InlineData("""{"decisionId":"d","decision":"PermitWithObligations","obligations":[{"type":"redact","value":"$.ssn"}]}""", "unsupported_obligation")]
+    [InlineData("""{"decisionId":"d","decision":"RequireStepUp"}""", "insufficient_user_authentication")]
+    public async Task In_process_tool_fails_closed(string decision, string error)
+    {
+        using var gw = Client(new FakeGateway { Decision = decision });
+        var ran = false;
+        var result = await new GatewayToolGuard(gw).InvokeAsync("kb.search", new("kb.search", GatewayEnforcement.InProcess), Args, null,
+            _ => { ran = true; return Task.FromResult<object?>("found"); }, Ct);
+
+        Assert.False(ran);
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(error, o.Error);
+    }
+
+    [Fact]
+    public async Task Decision_service_down_means_not_executed()
+    {
+        using var gw = Client(new FakeGateway { PdpDown = true });
+        var ran = false;
+        var result = await new GatewayToolGuard(gw).InvokeAsync("kb.search", new("kb.search", GatewayEnforcement.InProcess), Args, null,
+            _ => { ran = true; return Task.FromResult<object?>("found"); }, Ct);
+
+        Assert.False(ran);
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.NotExecuted, o.Status);
+        Assert.Equal(GatewayRefusal.GatewayUnavailable, o.Error);
+    }
+
+    [Fact]
+    public async Task Proxied_tool_is_not_decided_twice()
+    {
+        var fake = new FakeGateway();
+        using var gw = Client(fake);
+        await new GatewayToolGuard(gw).InvokeAsync("invoices.get", new("invoices.get", GatewayEnforcement.Proxy), Args, null,
+            _ => Task.FromResult<object?>("ok"), Ct);
+        Assert.Empty(fake.FormsTo("/v1/decisions"));
+    }
+
+    // ---- Microsoft.Extensions.AI -----------------------------------------------------------------
+
+    /// <summary>Calls one tool, then answers with the result it got back.</summary>
+    private sealed class OneCallModel(string tool, Dictionary<string, object?> args, string callId) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken ct = default)
+        {
+            var result = messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().FirstOrDefault();
+            return Task.FromResult(result is not null
+                ? new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"))
+                : new ChatResponse(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent(callId, tool, args)])));
+        }
+
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    private static async Task<object?> CallThroughChat(GatewayAgentClient gw, AIFunction tool, Dictionary<string, object?> args, string callId)
+    {
+        using var chat = new OneCallModel(tool.Name, args, callId).AsBuilder().UseDecisionGateway(gw).Build();
+        var response = await chat.GetResponseAsync([new ChatMessage(ChatRole.User, "go")], new ChatOptions { Tools = [tool] }, Ct);
+        return response.Messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().Single().Result;
+    }
+
+    [Fact]
+    public async Task Chat_pipeline_turns_a_proxy_approval_into_a_pending_approval_result()
+    {
+        var fake = new FakeGateway { Tool = _ => FakeGateway.Json(Pending, HttpStatusCode.Accepted) };
+        using var gw = Client(fake);
+        var pay = AIFunctionFactory.Create(async (string invoiceId, CancellationToken ct) =>
+        {
+            using var resp = await gw.Http.PostAsync($"tools/payments/{invoiceId}", new StringContent("{}"), ct);
+            return await resp.ReadToolResultAsync(ct);
+        }, "payments.pay").ViaGatewayProxy("payments.pay");
+
+        var result = await CallThroughChat(gw, pay, new() { ["invoiceId"] = "INV-42" }, "call_pay_1");
+
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.PendingApproval, o.Status);
+        Assert.Equal("dec_9", o.DecisionId);
+        var sent = fake.Requests.Single(r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")).Request;
+        Assert.Equal("call_pay_1", sent.Headers.GetValues("Idempotency-Key").Single());
+    }
+
+    [Fact]
+    public async Task Chat_pipeline_decides_in_process_tools_first()
+    {
+        var fake = new FakeGateway { Decision = """{"decisionId":"dec_3","decision":"Deny"}""" };
+        using var gw = Client(fake);
+        var ran = false;
+        var search = AIFunctionFactory.Create((string query) => { ran = true; return "found"; }, "kb.search").EnforcedInProcess("kb.search");
+
+        var result = await CallThroughChat(gw, search, new() { ["query"] = "vpn" }, "call_kb_1");
+
+        Assert.False(ran);
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.Denied, o.Status);
+    }
+
+    // ---- Semantic Kernel -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Kernel_filter_refuses_in_process_tools_and_passes_permitted_ones()
+    {
+        var fake = new FakeGateway { Decision = """{"decisionId":"dec_4","decision":"RequireApproval"}""" };
+        using var gw = Client(fake);
+        var runs = 0;
+        var kernel = new Kernel();
+        kernel.ImportPluginFromFunctions("support",
+        [
+            KernelFunctionFactory.CreateFromMethod((string query) => { runs++; return "found " + query; }, "search"),
+            KernelFunctionFactory.CreateFromMethod(() => { runs++; return "pong"; }, "ping")
+        ]);
+        kernel.UseDecisionGateway(gw, o => o.EnforceInProcess("support.search", "kb.search"));
+
+        var refused = await kernel.InvokeAsync("support", "search", new() { ["query"] = "vpn" }, Ct);
+        Assert.True(GatewayToolOutcome.TryRead(refused.GetValue<object>(), out var o));
+        Assert.Equal(GatewayToolOutcome.PendingApproval, o.Status);
+        Assert.Equal(0, runs);
+
+        var unbound = await kernel.InvokeAsync("support", "ping", cancellationToken: Ct);
+        Assert.Equal("pong", unbound.GetValue<string>());
+        Assert.Single(fake.FormsTo("/v1/decisions"));
+
+        fake.Decision = """{"decisionId":"dec_5","decision":"Permit"}""";
+        var permitted = await kernel.InvokeAsync("support", "search", new() { ["query"] = "vpn" }, Ct);
+        Assert.Equal("found vpn", permitted.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Kernel_filter_turns_proxy_refusals_into_outcomes()
+    {
+        using var gw = Client(new FakeGateway());
+        var kernel = new Kernel();
+        kernel.ImportPluginFromFunctions("finance",
+        [
+            KernelFunctionFactory.CreateFromMethod(new Func<string>(() =>
+                throw new GatewayRefusalException(new GatewayRefusal("access_denied", "Not allowed", "dec_6"))), "pay")
+        ]);
+        kernel.UseDecisionGateway(gw, o => o.ViaGatewayProxy("pay", "payments.pay"));
+
+        var result = await kernel.InvokeAsync("finance", "pay", cancellationToken: Ct);
+
+        Assert.True(GatewayToolOutcome.TryRead(result.GetValue<object>(), out var o));
+        Assert.Equal(GatewayToolOutcome.Denied, o.Status);
+        Assert.Equal("payments.pay", o.Tool);
+    }
+}

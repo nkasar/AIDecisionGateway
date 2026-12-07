@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Sample agent: runs the Phase 1 pilot scenarios through the gateway HTTP and MCP proxies with a scripted chat model (offline, CI-friendly).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DecisionGateway.Sdk.ExtensionsAI\DecisionGateway.Sdk.ExtensionsAI.csproj" />
+  </ItemGroup>
+</Project>

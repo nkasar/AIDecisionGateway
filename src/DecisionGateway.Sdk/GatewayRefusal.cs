@@ -1,0 +1,114 @@
+using System.Net;
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using ModelContextProtocol.Protocol;
+
+namespace DecisionGateway.Sdk;
+
+/// <summary>
+/// Why the gateway did not execute a tool call, as the gateway proxies report it:
+/// <c>{ "error", "message", "decisionId", "decision", "reasons" }</c>.
+/// </summary>
+public sealed record GatewayRefusal(
+    string Error,
+    string Message,
+    string? DecisionId = null,
+    DecisionOutcome? Decision = null,
+    IReadOnlyList<Reason>? Reasons = null,
+    int? HttpStatus = null)
+{
+    public const string ApprovalRequired = "approval_required";
+    public const string StepUpRequired = "insufficient_user_authentication";
+    public const string AccessDenied = "access_denied";
+    public const string GatewayUnavailable = "gateway_unavailable";
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public bool IsPendingApproval => Error == ApprovalRequired || Decision == DecisionOutcome.RequireApproval;
+    public bool IsStepUp => Error == StepUpRequired || Decision == DecisionOutcome.RequireStepUp;
+
+    /// <summary>Parses a gateway refusal body; anything else (including a tool's own error) is not one.</summary>
+    public static bool TryParse(string? json, out GatewayRefusal refusal)
+    {
+        refusal = null!;
+        if (string.IsNullOrWhiteSpace(json) || json.TrimStart() is not ['{', ..]) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return TryParse(doc.RootElement, out refusal);
+        }
+        catch (JsonException) { return false; }
+    }
+
+    public static bool TryParse(JsonElement e, out GatewayRefusal refusal)
+    {
+        refusal = null!;
+        if (e.ValueKind != JsonValueKind.Object
+            || !e.TryGetProperty("error", out var error) || error.ValueKind != JsonValueKind.String
+            || !e.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.String)
+            return false;
+
+        DecisionOutcome? decision = null;
+        if (e.TryGetProperty("decision", out var d) && d.ValueKind == JsonValueKind.String
+            && Enum.TryParse<DecisionOutcome>(d.GetString(), ignoreCase: true, out var parsed))
+            decision = parsed;
+        IReadOnlyList<Reason>? reasons = null;
+        if (e.TryGetProperty("reasons", out var r) && r.ValueKind == JsonValueKind.Array)
+            reasons = r.Deserialize<List<Reason>>(Json);
+
+        refusal = new GatewayRefusal(
+            error.GetString()!, message.GetString()!,
+            e.TryGetProperty("decisionId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null,
+            decision, reasons);
+        return true;
+    }
+
+    /// <summary>A refusal for a non-permit decision the agent got from the decision service itself.</summary>
+    public static GatewayRefusal? FromDecision(DecisionResponse d) => d.Decision switch
+    {
+        DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations => null,
+        DecisionOutcome.RequireApproval => new(ApprovalRequired, "This call needs human approval; it was not executed.", d.DecisionId, d.Decision, d.Reasons),
+        DecisionOutcome.RequireStepUp => new(StepUpRequired, "The user must re-authenticate before this call.", d.DecisionId, d.Decision, d.Reasons),
+        _ => new(AccessDenied, d.Reasons.FirstOrDefault()?.Message ?? "Denied.", d.DecisionId, d.Decision, d.Reasons)
+    };
+
+    /// <summary>
+    /// The refusal in an MCP tool result from the gateway MCP proxy (it reports refusals as
+    /// <c>isError</c> results whose text is the refusal JSON). A tool's own errors are not refusals.
+    /// </summary>
+    public static bool TryFrom(CallToolResult result, out GatewayRefusal refusal)
+    {
+        refusal = null!;
+        return result.IsError == true
+               && result.Content.OfType<TextContentBlock>().FirstOrDefault() is { } text
+               && TryParse(text.Text, out refusal);
+    }
+}
+
+/// <summary>Thrown by SDK helpers when the gateway refused a tool call. Nothing was executed.</summary>
+public sealed class GatewayRefusalException(GatewayRefusal refusal) : Exception(refusal.Message)
+{
+    public GatewayRefusal Refusal { get; } = refusal;
+}
+
+public static class GatewayHttpResponseExtensions
+{
+    /// <summary>
+    /// Reads a tool's JSON answer from the gateway proxy. A gateway refusal (403 deny, 202 approval,
+    /// 401 step-up, 428 missing idempotency key, 503 gateway down...) throws <see cref="GatewayRefusalException"/>;
+    /// any other failure throws <see cref="HttpRequestException"/>.
+    /// </summary>
+    public static async Task<JsonElement> ReadToolResultAsync(this HttpResponseMessage response, CancellationToken ct = default)
+    {
+        var body = await response.Content.ReadAsStringAsync(ct);
+        // 202 is a refusal too: the call waits for approval and was not executed.
+        var refused = !response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.Accepted;
+        if (refused && GatewayRefusal.TryParse(body, out var refusal))
+            throw new GatewayRefusalException(refusal with { HttpStatus = (int)response.StatusCode });
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"The tool answered {(int)response.StatusCode}.", null, response.StatusCode);
+        if (string.IsNullOrWhiteSpace(body)) return JsonSerializer.SerializeToElement(new { status = (int)response.StatusCode });
+        using var doc = JsonDocument.Parse(body);
+        return doc.RootElement.Clone();
+    }
+}

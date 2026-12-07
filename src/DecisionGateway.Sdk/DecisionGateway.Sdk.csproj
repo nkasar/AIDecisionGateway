@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>For agents behind the decision gateway: gateway tokens (exchange or client credentials, refreshed before expiry), a decision client, an HTTP handler for the gateway proxy, an MCP connection to the gateway MCP proxy, and readable refusals.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.Core" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.Abstractions\DecisionGateway.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />
+  </ItemGroup>
+</Project>

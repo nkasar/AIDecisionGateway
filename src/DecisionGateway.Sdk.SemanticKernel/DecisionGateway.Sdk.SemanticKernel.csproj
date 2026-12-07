@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Semantic Kernel integration for the decision gateway: a function invocation filter that puts the gateway in the loop.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.SemanticKernel.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.Sdk\DecisionGateway.Sdk.csproj" />
+  </ItemGroup>
+</Project>

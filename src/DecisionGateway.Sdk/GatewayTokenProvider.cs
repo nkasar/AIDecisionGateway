@@ -1,0 +1,136 @@
+using System.Net.Http.Json;
+using System.Text.Json.Serialization;
+
+namespace DecisionGateway.Sdk;
+
+/// <summary>Where an agent finds the gateway, and its own client credentials.</summary>
+public sealed class GatewayAgentOptions
+{
+    public const string Section = "Gateway:Agent";
+
+    /// <summary>STS token endpoint, e.g. <c>http://localhost:5100/connect/token</c>.</summary>
+    public string StsTokenUrl { get; set; } = "";
+    public string ClientId { get; set; } = "";
+    public string ClientSecret { get; set; } = "";
+
+    /// <summary>Optional scope to ask for; the STS grants the client's registered scopes when empty.</summary>
+    public string? Scope { get; set; }
+
+    /// <summary>Decision service base URL (only needed for in-process checks and <c>tools/visible</c>).</summary>
+    public string? PdpUrl { get; set; }
+
+    /// <summary>Gateway HTTP proxy base URL; tool calls go to <c>{ProxyUrl}/tools/...</c>.</summary>
+    public string? ProxyUrl { get; set; }
+
+    /// <summary>Gateway MCP proxy endpoint, e.g. <c>http://localhost:5400/mcp</c>.</summary>
+    public string? McpUrl { get; set; }
+
+    /// <summary>A cached token is replaced this long before it expires.</summary>
+    public TimeSpan RefreshBefore { get; set; } = TimeSpan.FromSeconds(60);
+}
+
+/// <summary>
+/// The signed-in user's token that the agent acts for (from Keycloak or another trusted issuer).
+/// When an agent has one, its gateway token is a delegated token (sub = user, act = agent).
+/// </summary>
+public interface ISubjectTokenSource
+{
+    ValueTask<string> GetSubjectTokenAsync(CancellationToken ct);
+}
+
+public sealed class DelegateSubjectTokenSource(Func<CancellationToken, ValueTask<string>> get) : ISubjectTokenSource
+{
+    public ValueTask<string> GetSubjectTokenAsync(CancellationToken ct) => get(ct);
+}
+
+/// <summary>The gateway could not be reached or refused the agent's credentials. Nothing was executed.</summary>
+public sealed class DecisionGatewayException(string message, int? status = null, Exception? inner = null) : Exception(message, inner)
+{
+    public int? StatusCode { get; } = status;
+}
+
+/// <summary>
+/// The agent's gateway token: RFC 8693 token exchange when it acts for a user, client credentials when it
+/// acts on its own. Cached and replaced shortly before expiry; one refresh at a time.
+/// </summary>
+public sealed class GatewayTokenProvider
+{
+    private const string ExchangeGrant = "urn:ietf:params:oauth:grant-type:token-exchange";
+    private const string AccessTokenType = "urn:ietf:params:oauth:token-type:access_token";
+
+    private readonly HttpClient _http;
+    private readonly GatewayAgentOptions _options;
+    private readonly ISubjectTokenSource? _subject;
+    private readonly TimeProvider _clock;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private (string Token, DateTimeOffset RefreshAt)? _cached;
+
+    public GatewayTokenProvider(HttpClient http, GatewayAgentOptions options, ISubjectTokenSource? subject = null, TimeProvider? clock = null)
+    {
+        if (string.IsNullOrWhiteSpace(options.StsTokenUrl) || string.IsNullOrWhiteSpace(options.ClientId))
+            throw new ArgumentException("StsTokenUrl and ClientId are required.", nameof(options));
+        _http = http; _options = options; _subject = subject; _clock = clock ?? TimeProvider.System;
+    }
+
+    /// <summary>True when tokens are delegated (the agent acts for a user).</summary>
+    public bool ActsForUser => _subject is not null;
+
+    public async ValueTask<string> GetTokenAsync(CancellationToken ct = default)
+    {
+        if (_cached is { } c && c.RefreshAt > _clock.GetUtcNow()) return c.Token;
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (_cached is { } again && again.RefreshAt > _clock.GetUtcNow()) return again.Token;
+            var (token, expiresIn) = await RequestAsync(ct);
+            // Short-lived tokens are refreshed at half their life rather than never being cached.
+            var margin = TimeSpan.FromSeconds(Math.Min(_options.RefreshBefore.TotalSeconds, expiresIn / 2.0));
+            _cached = (token, _clock.GetUtcNow().AddSeconds(expiresIn) - margin);
+            return token;
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Drops the cached token, e.g. after the gateway answered 401.</summary>
+    public void Invalidate() => _cached = null;
+
+    private async Task<(string Token, int ExpiresIn)> RequestAsync(CancellationToken ct)
+    {
+        var form = new Dictionary<string, string>
+        {
+            ["client_id"] = _options.ClientId,
+            ["client_secret"] = _options.ClientSecret
+        };
+        if (_subject is not null)
+        {
+            form["grant_type"] = ExchangeGrant;
+            form["subject_token"] = await _subject.GetSubjectTokenAsync(ct);
+            form["subject_token_type"] = AccessTokenType;
+        }
+        else
+        {
+            form["grant_type"] = "client_credentials";
+        }
+        if (!string.IsNullOrWhiteSpace(_options.Scope)) form["scope"] = _options.Scope!;
+
+        try
+        {
+            using var resp = await _http.PostAsync(_options.StsTokenUrl, new FormUrlEncodedContent(form), ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var body = await resp.Content.ReadAsStringAsync(ct);
+                throw new DecisionGatewayException($"The gateway STS refused the token request ({(int)resp.StatusCode}): {Trim(body)}", (int)resp.StatusCode);
+            }
+            var t = await resp.Content.ReadFromJsonAsync<TokenResponse>(ct)
+                    ?? throw new DecisionGatewayException("The gateway STS returned an empty token response.");
+            return (t.AccessToken, t.ExpiresIn > 0 ? t.ExpiresIn : 300);
+        }
+        catch (HttpRequestException ex) { throw new DecisionGatewayException("The gateway STS is unreachable.", null, ex); }
+    }
+
+    private static string Trim(string s) => s.Length > 300 ? s[..300] : s;
+
+    private sealed record TokenResponse(
+        [property: JsonPropertyName("access_token")] string AccessToken,
+        [property: JsonPropertyName("expires_in")] int ExpiresIn);
+}

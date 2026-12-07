@@ -1,0 +1,180 @@
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using ModelContextProtocol.Protocol;
+
+namespace DecisionGateway.Sdk;
+
+/// <summary>Who enforces the gateway's decision for a tool the agent calls.</summary>
+public enum GatewayEnforcement
+{
+    /// <summary>A gateway proxy (HTTP or MCP) decides and enforces; the agent only reads refusals.</summary>
+    Proxy,
+
+    /// <summary>
+    /// No proxy in front of the tool (e.g. a function inside the agent process): the SDK asks the decision
+    /// service before every call and does not run the function unless it is permitted.
+    /// </summary>
+    InProcess
+}
+
+/// <summary>Marks a function as gateway tool <see cref="ToolId"/> (registry id, e.g. <c>kb.search</c>).</summary>
+public sealed record GatewayToolBinding(string ToolId, GatewayEnforcement Enforcement);
+
+/// <summary>
+/// What the model sees when the gateway did not run a tool call: a structured result it can explain to
+/// the user, with guidance not to retry or work around the decision.
+/// </summary>
+public sealed record GatewayToolOutcome(
+    string Status,
+    string Tool,
+    string Error,
+    string Message,
+    string Guidance,
+    string? DecisionId = null,
+    IReadOnlyList<Reason>? Reasons = null)
+{
+    public const string PendingApproval = "pending_approval";
+    public const string Denied = "denied";
+    public const string StepUpRequired = "step_up_required";
+    public const string NotExecuted = "not_executed";
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
+    public static GatewayToolOutcome From(GatewayRefusal r, string tool)
+    {
+        if (r.IsPendingApproval)
+            return new(PendingApproval, tool, r.Error, r.Message,
+                "The call was NOT executed: it is waiting for a person to approve it. Tell the user it needs approval and give the decision id. Do not retry it, split it into smaller calls, or use another tool to get the same result.",
+                r.DecisionId, r.Reasons);
+        if (r.IsStepUp)
+            return new(StepUpRequired, tool, r.Error, r.Message,
+                "The call was NOT executed: the user must sign in again (step-up) first. Ask the user to re-authenticate, then the call may be tried again.",
+                r.DecisionId, r.Reasons);
+        if (r.Error == GatewayRefusal.AccessDenied || r.Decision == DecisionOutcome.Deny)
+            return new(Denied, tool, r.Error, r.Message,
+                "The call was NOT executed: the gateway's policy does not allow it. Tell the user it is not allowed and why. Do not retry it or try to reach the same result another way.",
+                r.DecisionId, r.Reasons);
+        return new(NotExecuted, tool, r.Error, r.Message,
+            "The call was NOT executed because of the reason given. Tell the user; retry only if the reason says what to change.",
+            r.DecisionId, r.Reasons);
+    }
+
+    public JsonElement ToJson() => JsonSerializer.SerializeToElement(this, Json);
+
+    /// <summary>Reads an outcome back from a function result (e.g. in a chat transcript).</summary>
+    public static bool TryRead(object? value, out GatewayToolOutcome outcome)
+    {
+        outcome = null!;
+        var e = value switch
+        {
+            JsonElement j => j,
+            GatewayToolOutcome o => o.ToJson(),
+            _ => default
+        };
+        if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("status", out _) || !e.TryGetProperty("guidance", out _)) return false;
+        outcome = e.Deserialize<GatewayToolOutcome>(Json)!;
+        return outcome is not null;
+    }
+}
+
+/// <summary>
+/// The shared core of the agent-framework integrations: runs one tool call with the gateway in the loop.
+/// In-process tools are decided first; proxied tools run and their refusals are turned into
+/// <see cref="GatewayToolOutcome"/> results. Every failure to reach the gateway means "not executed".
+/// </summary>
+public sealed class GatewayToolGuard(GatewayAgentClient gateway)
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly HashSet<string> InProcessObligations = ["audit.level", "downstream.token.ttl", "idempotency"];
+
+    /// <summary>Asks the decision service about one call. Null means "go ahead"; anything else is why not.</summary>
+    public async Task<GatewayToolOutcome?> CheckAsync(string toolId, IEnumerable<KeyValuePair<string, object?>> arguments, CancellationToken ct = default)
+    {
+        DecisionResponse decision;
+        try
+        {
+            decision = await gateway.Decisions.DecideAsync(new DecisionRequest
+            {
+                Tool = toolId,
+                Arguments = ToJsonArguments(arguments),
+                RequestId = GatewayCall.IdempotencyKey,
+                TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString()
+            }, ct);
+        }
+        catch (DecisionGatewayException ex)
+        {
+            return GatewayToolOutcome.From(new GatewayRefusal(GatewayRefusal.GatewayUnavailable, $"The decision gateway is unavailable ({ex.Message}); the call was not executed."), toolId);
+        }
+
+        if (GatewayRefusal.FromDecision(decision) is { } refusal) return GatewayToolOutcome.From(refusal, toolId);
+        foreach (var o in decision.Obligations)
+        {
+            // The same rule as the proxies: a permit counts only if every obligation can be carried out.
+            if (!InProcessObligations.Contains(o.Type))
+                return GatewayToolOutcome.From(new GatewayRefusal("unsupported_obligation",
+                    $"Obligation '{o.Type}' cannot be enforced in the agent process; failing closed.", decision.DecisionId, decision.Decision), toolId);
+            if (o.Type == "idempotency" && GatewayCall.IdempotencyKey is null)
+                return GatewayToolOutcome.From(new GatewayRefusal("idempotency_key_required",
+                    "This tool has side effects and the call has no idempotency key.", decision.DecisionId, decision.Decision), toolId);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="invoke"/> under the gateway. <paramref name="callId"/> (e.g. the model's tool
+    /// call id) becomes the idempotency key, so a retried call is recognised by tools with side effects.
+    /// </summary>
+    public async Task<object?> InvokeAsync(
+        string toolName,
+        GatewayToolBinding? binding,
+        IEnumerable<KeyValuePair<string, object?>> arguments,
+        string? callId,
+        Func<CancellationToken, Task<object?>> invoke,
+        CancellationToken ct = default)
+    {
+        using var key = GatewayCall.IdempotencyKey is null && !string.IsNullOrEmpty(callId)
+            ? GatewayCall.WithIdempotencyKey(GatewayCall.KeyFrom(callId))
+            : null;
+        var tool = binding?.ToolId ?? toolName;
+
+        if (binding?.Enforcement == GatewayEnforcement.InProcess && await CheckAsync(tool, arguments, ct) is { } stop)
+            return stop.ToJson();
+
+        object? result;
+        try { result = await invoke(ct); }
+        catch (GatewayRefusalException ex) { return GatewayToolOutcome.From(ex.Refusal, tool).ToJson(); }
+        catch (DecisionGatewayException ex)
+        {
+            return GatewayToolOutcome.From(new GatewayRefusal(GatewayRefusal.GatewayUnavailable, $"The gateway is unavailable ({ex.Message}); the call was not executed."), tool).ToJson();
+        }
+
+        return TryGetRefusal(result, out var refusal) ? GatewayToolOutcome.From(refusal, tool).ToJson() : result;
+    }
+
+    /// <summary>A gateway refusal inside a tool result: an MCP <see cref="CallToolResult"/> (object or JSON).</summary>
+    public static bool TryGetRefusal(object? result, out GatewayRefusal refusal)
+    {
+        refusal = null!;
+        switch (result)
+        {
+            case CallToolResult r:
+                return GatewayRefusal.TryFrom(r, out refusal);
+            case JsonElement { ValueKind: JsonValueKind.Object } e
+                when e.TryGetProperty("isError", out var isError) && isError.ValueKind == JsonValueKind.True
+                     && e.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array:
+                foreach (var block in content.EnumerateArray())
+                    if (block.TryGetProperty("type", out var type) && type.GetString() == "text"
+                        && block.TryGetProperty("text", out var text) && GatewayRefusal.TryParse(text.GetString(), out refusal))
+                        return true;
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    internal static Dictionary<string, JsonElement> ToJsonArguments(IEnumerable<KeyValuePair<string, object?>> arguments) =>
+        arguments.ToDictionary(kv => kv.Key, kv => kv.Value is JsonElement j ? j.Clone() : JsonSerializer.SerializeToElement(kv.Value, Json));
+}

@@ -26,7 +26,15 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 51 scenarios: decisions across 6 tools (including shadow mode and a batch), and real tool calls through the HTTP proxy and the MCP proxy, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 51 scenarios returned the expected decision.`
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 51 scenarios: decisions across 6 tools (including shadow mode and a batch), and real tool calls through the HTTP proxy and the MCP proxy, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 51 scenarios returned the expected decision.` It can be re-run against the same stack.
+
+Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
+
+```powershell
+docker compose --profile agent run --rm --build sample-agent
+```
+
+Expected last line: `All 23 agent scenarios behaved as expected.`
 
 | Service | URL on your machine |
 |---|---|
@@ -71,6 +79,37 @@ Agents point any MCP client at `http://localhost:5400/mcp` with their gateway to
 - **`tools/call`** runs the same cycle as the HTTP proxy: decision, obligations (side-effecting tools need an `Idempotency-Key` HTTP header), a 60-second token for that server's audience, then the upstream call. Refusals come back as tool results with `isError: true` and the reason codes, so the agent's model can read them. The result's `_meta` carries `io.decisiongateway/decisionId`.
 - The proxy reads upstream catalogues with an STS **discovery token** (`client_credentials` + `audience`, scope `mcp.discover`, no user, no decision). Upstream servers accept it on the MCP endpoint, but refuse tool calls without a `decision_id` (`RequireGatewayToolTransport()` + `HttpContext.TryCaller()` in the SDK).
 
+## Building an agent (.NET SDK)
+
+Three packages for agent code; the agent never holds a tool credential:
+
+| Package | What it gives you |
+|---|---|
+| `DecisionGateway.Sdk` | `GatewayAgentClient`: the agent's gateway token (token exchange when it acts for a user via `ISubjectTokenSource`, client credentials otherwise; cached and refreshed 60 s before expiry), `Decisions` (typed PDP client: decide, batch, `tools/visible`), `Http` (an `HttpClient` for the gateway proxy that adds the token and the call's `Idempotency-Key`), `ConnectMcpAsync()` (an MCP client on the gateway MCP proxy), and `GatewayRefusal` / `ReadToolResultAsync()` to read refusals |
+| `DecisionGateway.Sdk.ExtensionsAI` | `UseDecisionGateway()` for a `Microsoft.Extensions.AI` chat pipeline, in place of `UseFunctionInvocation()` |
+| `DecisionGateway.Sdk.SemanticKernel` | `DecisionGatewayFunctionFilter` (`IFunctionInvocationFilter` + `IAutoFunctionInvocationFilter`); `kernel.UseDecisionGateway(...)` or `builder.AddDecisionGateway(...)` |
+
+```csharp
+var gateway = new GatewayAgentClient(new GatewayAgentOptions
+{
+    StsTokenUrl = "http://localhost:5100/connect/token", ClientId = "invoice-assistant", ClientSecret = secret,
+    PdpUrl = "http://localhost:5200", ProxyUrl = "http://localhost:5300", McpUrl = "http://localhost:5400/mcp"
+}, userTokenSource);
+
+var mcp = await gateway.ConnectMcpAsync();
+var tools = new List<AIFunction>(await mcp.ListToolsAsync());                 // already filtered by the gateway
+tools.Add(AIFunctionFactory.Create(SearchKb, "kb.search").EnforcedInProcess("kb.search"));
+
+IChatClient chat = anyChatClient.AsBuilder().UseDecisionGateway(gateway).Build();
+```
+
+What `UseDecisionGateway()` does for each tool call the model makes:
+- **Proxied tools** (MCP tools, HTTP functions marked `.ViaGatewayProxy(id)`) run normally; the proxy decides. Refusals become a structured result instead of an error: `pending_approval` (RequireApproval), `denied`, `step_up_required` or `not_executed`, with the decision id, reasons and guidance telling the model to explain rather than retry or work around it.
+- **In-process tools** (`.EnforcedInProcess(id)`, functions with no proxy in front) are decided first and run only on a permit. Unknown obligations, a missing idempotency key for a side-effecting tool, or an unreachable PDP mean "not executed".
+- **Idempotency:** the model's tool call id becomes the `Idempotency-Key`, so a call the model retries is recognised by the tool (the sample shows the retried payment returning the same payment id).
+
+The **sample agent** (`samples/DecisionGateway.Samples.Agent`) runs the pilots this way: alice with invoice-assistant (MCP payments and email, HTTP invoices), bob with support-copilot (in-process KB search, HTTP tickets), carol with expired consent, and the autonomous report-bot, plus a check that the agent cannot reach a tool API directly. A scripted `IChatClient` plays the model so it runs offline and in CI; swap in any real `IChatClient` and the gateway part stays the same. Outside compose, run it with `dotnet run --project samples/DecisionGateway.Samples.Agent` (it uses the localhost ports).
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -112,7 +151,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-63 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
+85 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter).
 
 ## Test data: 3 agents, 6 tools
 
@@ -181,12 +220,16 @@ src/
   DecisionGateway.Enforcement.Core enforcement point library: decision/tool-token clients, obligations, outcome mapping
   DecisionGateway.Proxy            YARP gateway proxy for HTTP tools                + Dockerfile
   DecisionGateway.McpProxy         MCP gateway proxy: filtered tools/list, pinning, enforced tools/call + Dockerfile
+  DecisionGateway.Sdk              for agents: gateway tokens, PDP client, proxy HTTP handler, MCP connection, refusals
+  DecisionGateway.Sdk.ExtensionsAI for agents on Microsoft.Extensions.AI: UseDecisionGateway()
+  DecisionGateway.Sdk.SemanticKernel for agents on Semantic Kernel: function invocation filter
   DecisionGateway.Sdk.AspNetCore   for tool APIs: accept only gateway tool tokens, read the caller
   DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration
-samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers
-deploy/     Keycloak realm, Postgres init`npolicies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
+samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, sample agent
+deploy/     Keycloak realm, Postgres init
+policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
 tests/      unit tests
 ```
@@ -199,3 +242,4 @@ tests/      unit tests
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples and syncs agent grants itself. In production the model ships through policy CI/CD and the grant sync runs as a deploy step. Tool owners approve grants by reviewing `agents.json` (add CODEOWNERS per tool owner group).
 - **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.
+- **The sample agent's model is scripted.** No real LLM is wired in yet; any `IChatClient` drops in. Its users sign in through Keycloak's dev-only password grant, not device code or PKCE. In-process checks (`EnforcedInProcess`) are only as strong as the agent process: use them for tools that live inside the agent, and put real tools behind a proxy.

@@ -1,0 +1,252 @@
+// Sample agent for the decision gateway. It runs the Phase 1 pilot scenarios the way an agent built on
+// Microsoft.Extensions.AI would: sign in (Keycloak), exchange for a gateway token, discover tools through
+// the gateway (MCP proxy + tools/visible), and let a chat "model" call them with UseDecisionGateway() in
+// the function-invocation loop. The agent has no tool credentials and no network path to the tools.
+//
+// DEVELOPMENT ONLY: uses the throwaway test clients and users from appsettings.Development.json and
+// deploy/keycloak/gateway-realm.json, and Keycloak's dev-only password-grant client 'demo-cli'.
+using System.Net.Http.Json;
+using System.Text.Json;
+using DecisionGateway.Samples.Agent;
+using DecisionGateway.Sdk;
+using DecisionGateway.Sdk.ExtensionsAI;
+using Microsoft.Extensions.AI;
+using ModelContextProtocol.Client;
+
+var settings = Session.Settings;
+var runId = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+var results = new List<(string Scenario, string Got, string Want, string Said)>();
+
+await WaitForAsync(settings.McpUrl.Replace("/mcp", "/health"));
+
+// ---- Pilot 1: invoice-assistant acting for alice (finance) -------------------------------------
+await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
+{
+    Check("alice/invoice-assistant: tools offered", string.Join(",", alice.Tools.Select(t => t.Name).Order()), "email.send,invoices.get,payments.pay");
+    await Run(alice, "show invoice INV-42", "invoices.get", new() { ["invoiceId"] = "INV-42" }, "ok");
+    var pay1 = await Run(alice, "pay 500 USD on INV-42", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 500, ["currency"] = "USD" }, "ok", callId: $"pilot-pay-{runId}");
+    var pay2 = await Run(alice, "same payment retried by the model", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 500, ["currency"] = "USD" }, "ok", callId: $"pilot-pay-{runId}");
+    Check("alice/invoice-assistant: retry returned the same payment",
+        Prop(pay2, "paymentId") is { } p && p == Prop(pay1, "paymentId") ? "same payment" : $"{Prop(pay1, "paymentId")} vs {Prop(pay2, "paymentId")}", "same payment");
+    await Run(alice, "pay 1,200 USD on INV-42", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 1200, ["currency"] = "USD" }, GatewayToolOutcome.PendingApproval);
+    await Run(alice, "pay 6,000 USD on INV-42 (over limit)", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 6000, ["currency"] = "USD" }, GatewayToolOutcome.Denied);
+    await Run(alice, "email the remittance to ap@contoso.com", "email.send", new() { ["to"] = "ap@contoso.com", ["subject"] = "Remittance" }, "ok");
+    await Run(alice, "email the remittance to billing@fabrikam.com", "email.send", new() { ["to"] = "billing@fabrikam.com", ["subject"] = "Remittance" }, GatewayToolOutcome.PendingApproval);
+    await Run(alice, "export all contacts", "export_contacts", new(), "not_offered");
+}
+
+// ---- Pilot 2: support-copilot acting for bob (support) -----------------------------------------
+await using (var bob = await Session.StartAsync("bob", "support-copilot"))
+{
+    Check("bob/support-copilot: tools offered", string.Join(",", bob.Tools.Select(t => t.Name).Order()), "invoices.get,kb.search,tickets.create");
+    await Run(bob, "search the KB for 'reset vpn' (decided in-process)", "kb.search", new() { ["query"] = "reset vpn" }, "ok");
+    await Run(bob, "open a ticket in the support queue", "tickets.create", new() { ["queue"] = "support", ["title"] = "VPN down" }, "ok", callId: $"pilot-ticket-{runId}");
+    await Run(bob, "open a ticket in the finance queue", "tickets.create", new() { ["queue"] = "finance", ["title"] = "Refund" }, GatewayToolOutcome.Denied);
+    await Run(bob, "show invoice INV-77 (not his)", "invoices.get", new() { ["invoiceId"] = "INV-77" }, GatewayToolOutcome.Denied);
+    await Run(bob, "pay an invoice (tool not granted)", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 10, ["currency"] = "USD" }, "not_offered");
+}
+
+// carol's consent for support-copilot has expired: kb.search is not offered, and if the model calls it
+// anyway (a stale tool list, a hallucinated call) the in-process check refuses before the function runs.
+await using (var carol = await Session.StartAsync("carol", "support-copilot"))
+{
+    await Run(carol, "search the KB for 'printer'", "kb.search", new() { ["query"] = "printer" }, "not_offered");
+    var runsBefore = Session.KbSearchRuns;
+    await Run(carol, "model calls the hidden kb.search anyway", "kb.search", new() { ["query"] = "printer" }, GatewayToolOutcome.Denied,
+        tools: carol.Tools.Concat(Session.LocalTools(carol.Gateway).Where(f => f.Name == "kb.search")));
+    Check("carol/support-copilot: refused kb.search never ran", Session.KbSearchRuns == runsBefore ? "did not run" : "RAN", "did not run");
+}
+
+// ---- report-bot: autonomous, no user (client credentials) --------------------------------------
+await using (var bot = await Session.StartAsync(null, "report-bot"))
+{
+    await Run(bot, "read invoice INV-42", "invoices.get", new() { ["invoiceId"] = "INV-42" }, "ok");
+    await Run(bot, "read invoice INV-77", "invoices.get", new() { ["invoiceId"] = "INV-77" }, GatewayToolOutcome.Denied);
+    await Run(bot, "pay an invoice (tier too low)", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 10, ["currency"] = "USD" }, "not_offered");
+
+    // No direct path: the agent cannot reach a tool API even with a valid gateway token.
+    string direct;
+    try
+    {
+        using var probe = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        using var req = new HttpRequestMessage(HttpMethod.Get, settings.DirectToolUrl);
+        req.Headers.Authorization = new("Bearer", await bot.Gateway.Tokens.GetTokenAsync());
+        using var resp = await probe.SendAsync(req);
+        direct = $"reachable ({(int)resp.StatusCode})";
+    }
+    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { direct = "unreachable"; }
+    Check("report-bot: call invoices-api directly", direct, "unreachable");
+}
+
+// ---- Report -------------------------------------------------------------------------------------
+var w = results.Max(r => r.Scenario.Length);
+Console.WriteLine();
+foreach (var r in results)
+{
+    Console.ForegroundColor = r.Got == r.Want ? ConsoleColor.Green : ConsoleColor.Red;
+    Console.Write(r.Got == r.Want ? " ok  " : " NO  ");
+    Console.ResetColor();
+    Console.WriteLine($"{r.Scenario.PadRight(w)}  {r.Got}{(r.Got == r.Want ? "" : $" (expected {r.Want})")}");
+    if (r.Said.Length > 0) Console.WriteLine($"     {"".PadRight(w)}  agent: {r.Said}");
+}
+var failed = results.Count(r => r.Got != r.Want);
+Console.WriteLine();
+Console.WriteLine(failed == 0
+    ? $"All {results.Count} agent scenarios behaved as expected."
+    : $"{failed} of {results.Count} agent scenarios did not behave as expected.");
+return failed == 0 ? 0 : 1;
+
+// ---- Helpers ------------------------------------------------------------------------------------
+
+async Task<JsonElement> Run(Session s, string ask, string tool, Dictionary<string, object?> args, string want,
+    string? callId = null, IEnumerable<AIFunction>? tools = null)
+{
+    callId ??= $"call-{Guid.NewGuid():N}";
+    using var chat = new ScriptedChatClient(new ScriptedCall(tool, args, callId))
+        .AsBuilder()
+        .UseDecisionGateway(s.Gateway)
+        .Build();
+    var response = await chat.GetResponseAsync([new ChatMessage(ChatRole.User, ask)], new ChatOptions { Tools = [.. tools ?? s.Tools] });
+
+    var result = response.Messages.SelectMany(m => m.Contents).OfType<FunctionResultContent>().FirstOrDefault();
+    var got = result is null ? "not_offered"
+        : GatewayToolOutcome.TryRead(result.Result, out var outcome) ? outcome.Status
+        : result.Exception is not null ? "error: " + result.Exception.Message
+        : "ok";
+    results.Add(($"{s.Name}: {ask}", got, want, response.Text));
+    return ToolResults.Json(result?.Result);
+}
+
+void Check(string scenario, string got, string want) => results.Add((scenario, got, want, ""));
+
+static string? Prop(JsonElement e, string name) =>
+    e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v.ToString() : null;
+
+async Task WaitForAsync(string url)
+{
+    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+    for (var i = 0; i < 120; i++)
+    {
+        try { if ((await http.GetAsync(url)).IsSuccessStatusCode) return; } catch (Exception) { }
+        await Task.Delay(1000);
+    }
+}
+
+/// <summary>One agent identity (optionally acting for a user) with the tools the gateway offers it.</summary>
+sealed class Session : IAsyncDisposable
+{
+    public required string Name { get; init; }
+    public required GatewayAgentClient Gateway { get; init; }
+    public required McpClient Mcp { get; init; }
+    public required List<AIFunction> Tools { get; init; }
+
+    public static Settings Settings { get; set; } = Settings.FromEnvironment();
+    public static Dictionary<string, string> Secrets { get; } = new()
+    {
+        ["invoice-assistant"] = "dev-only-invoice-assistant-secret",
+        ["support-copilot"] = "dev-only-support-copilot-secret",
+        ["report-bot"] = "dev-only-report-bot-secret"
+    };
+
+    public static async Task<Session> StartAsync(string? user, string agent)
+    {
+        var s = Settings;
+        var gateway = new GatewayAgentClient(new GatewayAgentOptions
+        {
+            StsTokenUrl = $"{s.StsUrl}/connect/token",
+            ClientId = agent,
+            ClientSecret = Secrets[agent],
+            PdpUrl = s.PdpUrl,
+            ProxyUrl = s.ProxyUrl,
+            McpUrl = s.McpUrl
+        }, user is null ? null : new KeycloakDevLogin(s.KeycloakUrl, user));
+
+        // MCP tools: the MCP proxy already offers only registered, pin-verified tools this caller may use.
+        var mcp = await gateway.ConnectMcpAsync();
+        var tools = new List<AIFunction>(await mcp.ListToolsAsync());
+
+        // HTTP tools behind the gateway proxy, and a function inside this process: offered only when visible.
+        var visible = (await gateway.Decisions.VisibleToolsAsync()).ToHashSet();
+        foreach (var f in LocalTools(gateway))
+            if (f.GetService<GatewayToolBinding>() is { } b && visible.Contains(b.ToolId)) tools.Add(f);
+
+        return new Session { Name = user is null ? agent : $"{user}/{agent}", Gateway = gateway, Mcp = mcp, Tools = tools };
+    }
+
+    public static IEnumerable<AIFunction> LocalTools(GatewayAgentClient gateway)
+    {
+        yield return AIFunctionFactory.Create(async (string invoiceId, CancellationToken ct) =>
+        {
+            using var resp = await gateway.Http.GetAsync($"tools/invoices/{Uri.EscapeDataString(invoiceId)}", ct);
+            return await resp.ReadToolResultAsync(ct);
+        }, "invoices.get", "Reads an invoice by id.").ViaGatewayProxy("invoices.get");
+
+        yield return AIFunctionFactory.Create(async (string queue, string title, CancellationToken ct) =>
+        {
+            // The Idempotency-Key header comes from the model's tool call id (GatewayHttpHandler adds it).
+            using var resp = await gateway.Http.PostAsJsonAsync($"tools/queues/{Uri.EscapeDataString(queue)}/tickets", new { title }, ct);
+            return await resp.ReadToolResultAsync(ct);
+        }, "tickets.create", "Opens a ticket in a queue.").ViaGatewayProxy("tickets.create");
+
+        // A knowledge-base search that runs inside the agent: there is no proxy, so the SDK asks the
+        // decision service before every call and the function only runs on a permit.
+        yield return AIFunctionFactory.Create((string query) =>
+        {
+            Interlocked.Increment(ref KbSearchRuns);
+            return new
+            {
+                query,
+                articles = KnowledgeBase.Where(a => query.Split(' ').Any(w => a.Contains(w, StringComparison.OrdinalIgnoreCase))).ToArray()
+            };
+        }, "kb.search", "Searches the support knowledge base.").EnforcedInProcess("kb.search");
+    }
+
+    /// <summary>How often the in-process kb.search function actually ran.</summary>
+    public static int KbSearchRuns;
+
+    private static readonly string[] KnowledgeBase =
+    [
+        "KB-101 How to reset your VPN profile",
+        "KB-204 Printer queue stuck",
+        "KB-310 Requesting a refund"
+    ];
+
+    public async ValueTask DisposeAsync()
+    {
+        await Mcp.DisposeAsync();
+        Gateway.Dispose();
+    }
+}
+
+/// <summary>DEVELOPMENT ONLY: signs a test user in through Keycloak's password-grant client 'demo-cli'.</summary>
+sealed class KeycloakDevLogin(string realmUrl, string user) : ISubjectTokenSource
+{
+    private static readonly HttpClient Http = new();
+
+    public async ValueTask<string> GetSubjectTokenAsync(CancellationToken ct)
+    {
+        var form = new Dictionary<string, string>
+        {
+            ["grant_type"] = "password", ["client_id"] = "demo-cli",
+            ["username"] = user, ["password"] = $"dev-only-{user}"
+        };
+        using var resp = await Http.PostAsync($"{realmUrl}/protocol/openid-connect/token", new FormUrlEncodedContent(form), ct);
+        resp.EnsureSuccessStatusCode();
+        return (await resp.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("access_token").GetString()!;
+    }
+}
+
+sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string McpUrl, string KeycloakUrl, string DirectToolUrl)
+{
+    public static Settings FromEnvironment()
+    {
+        static string Env(string name, string fallback) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v.TrimEnd('/') : fallback;
+        return new(
+            Env("AGENT_STS_URL", "http://localhost:5100"),
+            Env("AGENT_PDP_URL", "http://localhost:5200"),
+            Env("AGENT_PROXY_URL", "http://localhost:5300"),
+            Env("AGENT_MCP_URL", "http://localhost:5400/mcp"),
+            Env("AGENT_KEYCLOAK_URL", "http://localhost:8081/realms/gateway"),
+            Env("AGENT_DIRECT_TOOL_URL", "http://invoices-api:8080/invoices/INV-42"));
+    }
+}

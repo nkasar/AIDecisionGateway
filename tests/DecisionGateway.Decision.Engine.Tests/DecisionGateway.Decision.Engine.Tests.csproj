@@ -9,6 +9,7 @@
     <PackageReference Include="xunit.v3" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="JsonSchema.Net" />
+    <PackageReference Include="Microsoft.SemanticKernel.Core" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\DecisionGateway.Decision.Engine\DecisionGateway.Decision.Engine.csproj" />
@@ -19,6 +20,8 @@
     <ProjectReference Include="..\..\src\DecisionGateway.Proxy\DecisionGateway.Proxy.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AspNetCore\DecisionGateway.Sdk.AspNetCore.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.McpProxy\DecisionGateway.McpProxy.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.Sdk.ExtensionsAI\DecisionGateway.Sdk.ExtensionsAI.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.Sdk.SemanticKernel\DecisionGateway.Sdk.SemanticKernel.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
