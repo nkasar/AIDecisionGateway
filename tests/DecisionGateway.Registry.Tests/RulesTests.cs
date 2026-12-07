@@ -1,0 +1,60 @@
+using DecisionGateway.Abstractions;
+using DecisionGateway.Registry.Api.Domain;
+
+namespace DecisionGateway.Registry.Tests;
+
+public sealed class RulesTests
+{
+    private static readonly AgentSpec Agent = new() { Owner = "group:x", RiskTier = 1, Autonomy = AgentAutonomy.Delegated };
+
+    private static readonly ToolDescriptor Tool = new()
+    {
+        Id = "t.x", Owner = "group:x", RiskTier = 2, SideEffect = SideEffect.Reversible, RequiredScopes = ["a.b"],
+        ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 100 }],
+        Http = new HttpBinding { Cluster = "c", Path = "/x", Audience = "tool:x" }
+    };
+
+    [Fact]
+    public void Agent_edits_that_widen_access_need_review()
+    {
+        Assert.NotEmpty(Rules.AgentExpansions(Agent, Agent with { RiskTier = 2 }));
+        Assert.NotEmpty(Rules.AgentExpansions(Agent, Agent with { Autonomy = AgentAutonomy.Autonomous }));
+        Assert.NotEmpty(Rules.AgentExpansions(Agent, Agent with { Enforcement = EnforcementMode.Shadow }));
+    }
+
+    [Fact]
+    public void Agent_edits_that_narrow_access_do_not()
+    {
+        Assert.Empty(Rules.AgentExpansions(Agent, Agent with { RiskTier = 0, Description = "new text" }));
+        Assert.Empty(Rules.AgentExpansions(Agent with { Enforcement = EnforcementMode.Shadow }, Agent));
+    }
+
+    [Fact]
+    public void Tool_edits_that_widen_access_or_change_the_target_need_review()
+    {
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { RiskTier = 1 }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { SideEffect = SideEffect.None }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { RequiredScopes = [] }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 1000 }] }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Http = Tool.Http! with { Path = "/y" } }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Enforcement = EnforcementMode.Shadow }));
+    }
+
+    [Fact]
+    public void Tool_edits_that_tighten_do_not()
+    {
+        Assert.Empty(Rules.ToolExpansions(Tool, Tool with { RiskTier = 3, Description = "clearer" }));
+        Assert.Empty(Rules.ToolExpansions(Tool, Tool with { RequiredScopes = ["a.b", "c.d"] }));
+        Assert.Empty(Rules.ToolExpansions(Tool with { Enforcement = EnforcementMode.Shadow }, Tool));
+        // Same rule as a new instance (arrays compare by content).
+        Assert.Empty(Rules.ToolExpansions(Tool, Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 100 }] }));
+    }
+
+    [Theory]
+    [InlineData(LifecycleStatus.Approved, true, LifecycleStatus.PendingReview)]
+    [InlineData(LifecycleStatus.Suspended, true, LifecycleStatus.PendingReview)]
+    [InlineData(LifecycleStatus.Approved, false, LifecycleStatus.Approved)]
+    [InlineData(LifecycleStatus.Draft, true, LifecycleStatus.Draft)]
+    public void Expanding_edits_send_live_items_back_to_review(LifecycleStatus before, bool expands, LifecycleStatus after) =>
+        Assert.Equal(after, Rules.AfterEdit(before, expands));
+}

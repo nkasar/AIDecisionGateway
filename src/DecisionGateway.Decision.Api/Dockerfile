@@ -7,6 +7,7 @@ COPY global.json Directory.Build.props Directory.Packages.props ./
 COPY src/DecisionGateway.Abstractions/DecisionGateway.Abstractions.csproj src/DecisionGateway.Abstractions/
 COPY src/DecisionGateway.Decision.Engine/DecisionGateway.Decision.Engine.csproj src/DecisionGateway.Decision.Engine/
 COPY src/DecisionGateway.Decision.Fga/DecisionGateway.Decision.Fga.csproj src/DecisionGateway.Decision.Fga/
+COPY src/DecisionGateway.Registry.Client/DecisionGateway.Registry.Client.csproj src/DecisionGateway.Registry.Client/
 COPY src/DecisionGateway.Infrastructure/DecisionGateway.Infrastructure.csproj src/DecisionGateway.Infrastructure/
 COPY src/DecisionGateway.ServiceDefaults/DecisionGateway.ServiceDefaults.csproj src/DecisionGateway.ServiceDefaults/
 COPY src/DecisionGateway.Decision.Api/DecisionGateway.Decision.Api.csproj src/DecisionGateway.Decision.Api/

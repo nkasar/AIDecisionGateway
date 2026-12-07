@@ -1,0 +1,153 @@
+using DecisionGateway.Abstractions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Design;
+
+namespace DecisionGateway.Registry.Api.Data;
+
+public enum GrantStatus { Requested, Approved, Rejected, Revoked }
+
+public interface IRegistryItem
+{
+    string Id { get; }
+    LifecycleStatus Status { get; set; }
+    int CurrentVersion { get; set; }
+    DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class AgentRow : IRegistryItem
+{
+    public string Id { get; set; } = "";
+    public string Owner { get; set; } = "";
+    public string Description { get; set; } = "";
+    public AgentAutonomy Autonomy { get; set; }
+    public int RiskTier { get; set; }
+    public LifecycleStatus Status { get; set; }
+    public EnforcementMode Enforcement { get; set; }
+    public int CurrentVersion { get; set; }
+    public DateOnly? ReviewBy { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class ToolRow : IRegistryItem
+{
+    public string Id { get; set; } = "";
+    public string Owner { get; set; } = "";
+    public string Description { get; set; } = "";
+    public int RiskTier { get; set; }
+    public SideEffect SideEffect { get; set; }
+    public LifecycleStatus Status { get; set; }
+    public EnforcementMode Enforcement { get; set; }
+    public int CurrentVersion { get; set; }
+
+    /// <summary>The whole tool descriptor as JSON (status lives in <see cref="Status"/>).</summary>
+    public string Manifest { get; set; } = "{}";
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+/// <summary>One version of an agent or tool manifest. Append-only.</summary>
+public sealed class VersionRow
+{
+    public string EntityType { get; set; } = "";   // agent | tool
+    public string EntityId { get; set; } = "";
+    public int Version { get; set; }
+    public string Manifest { get; set; } = "{}";
+    public string ManifestHash { get; set; } = "";
+    public string CreatedBy { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    public string? ApprovedBy { get; set; }
+    public DateTimeOffset? ApprovedAt { get; set; }
+}
+
+/// <summary>One agent's access to one tool.</summary>
+public sealed class GrantRow
+{
+    public Guid Id { get; set; }
+    public string AgentId { get; set; } = "";
+    public string ToolId { get; set; } = "";
+    public GrantStatus Status { get; set; }
+    public string? Reason { get; set; }
+    public string RequestedBy { get; set; } = "";
+    public DateTimeOffset RequestedAt { get; set; }
+    public string? DecidedBy { get; set; }
+    public DateTimeOffset? DecidedAt { get; set; }
+    public string? DecisionReason { get; set; }
+    public DateTimeOffset? ExpiresAt { get; set; }
+}
+
+/// <summary>Change log entry. Append-only and hash-chained: each hash covers the previous one.</summary>
+public sealed class EventRow
+{
+    public long Revision { get; set; }
+    public DateTimeOffset At { get; set; }
+    public string Actor { get; set; } = "";
+    public string Action { get; set; } = "";
+    public string EntityType { get; set; } = "";
+    public string EntityId { get; set; } = "";
+    public int? Version { get; set; }
+    public string? Reason { get; set; }
+    /// <summary>JSON text (not jsonb, which would reformat it and break the hash).</summary>
+    public string? Details { get; set; }
+    public string PrevHash { get; set; } = "";
+    public string Hash { get; set; } = "";
+}
+
+public sealed class RegistryDbContext(DbContextOptions<RegistryDbContext> options) : DbContext(options)
+{
+    public DbSet<AgentRow> Agents => Set<AgentRow>();
+    public DbSet<ToolRow> Tools => Set<ToolRow>();
+    public DbSet<VersionRow> Versions => Set<VersionRow>();
+    public DbSet<GrantRow> Grants => Set<GrantRow>();
+    public DbSet<EventRow> Events => Set<EventRow>();
+
+    protected override void OnModelCreating(ModelBuilder b)
+    {
+        b.Entity<AgentRow>(e =>
+        {
+            e.ToTable("agents");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Autonomy).HasConversion<string>();
+            e.Property(x => x.Status).HasConversion<string>();
+            e.Property(x => x.Enforcement).HasConversion<string>();
+        });
+        b.Entity<ToolRow>(e =>
+        {
+            e.ToTable("tools");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.SideEffect).HasConversion<string>();
+            e.Property(x => x.Status).HasConversion<string>();
+            e.Property(x => x.Enforcement).HasConversion<string>();
+            e.Property(x => x.Manifest).HasColumnType("jsonb");
+        });
+        b.Entity<VersionRow>(e =>
+        {
+            e.ToTable("versions");
+            e.HasKey(x => new { x.EntityType, x.EntityId, x.Version });
+            e.Property(x => x.Manifest).HasColumnType("jsonb");
+        });
+        b.Entity<GrantRow>(e =>
+        {
+            e.ToTable("grants");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Status).HasConversion<string>();
+            // At most one live (requested or approved) grant per agent and tool.
+            e.HasIndex(x => new { x.AgentId, x.ToolId }).IsUnique()
+                .HasFilter("\"Status\" IN ('Requested', 'Approved')").HasDatabaseName("ux_grants_live");
+        });
+        b.Entity<EventRow>(e =>
+        {
+            e.ToTable("events");
+            e.HasKey(x => x.Revision);
+            e.Property(x => x.Revision).UseIdentityAlwaysColumn();
+            e.HasIndex(x => new { x.EntityType, x.EntityId });
+        });
+    }
+}
+
+/// <summary>For <c>dotnet ef migrations add</c> only; never connects.</summary>
+public sealed class DesignTimeFactory : IDesignTimeDbContextFactory<RegistryDbContext>
+{
+    public RegistryDbContext CreateDbContext(string[] args) => new(new DbContextOptionsBuilder<RegistryDbContext>()
+        .UseNpgsql("Host=localhost;Database=registrydb;Username=gateway").Options);
+}

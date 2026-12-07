@@ -1,0 +1,211 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+
+namespace DecisionGateway.Registry.Tests;
+
+/// <summary>The registry API end to end against PostgreSQL. One class, so tests run one at a time on the shared database.</summary>
+[Trait("Category", "Integration")]
+public sealed class RegistryApiTests(RegistryHost host)
+{
+    private static readonly string[] Editor = ["registry.editor"], Approver = ["registry.editor", "registry.approver"];
+    private HttpClient Alice => host.User("alice", Approver);
+    private HttpClient Bob => host.User("bob", Approver);
+    private CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Snapshot_is_seeded_from_the_manifests_and_supports_etags()
+    {
+        var svc = host.Service();
+        var resp = await svc.GetAsync("/v1/snapshot", Ct);
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        var snap = await Json(resp);
+        var invoice = Find(snap.GetProperty("agents"), "invoice-assistant");
+        Assert.Equal("Approved", invoice.GetProperty("status").GetString());
+        Assert.Equal(["email.send", "invoices.get", "payments.pay"], invoice.GetProperty("tools").EnumerateArray().Select(t => t.GetString()!));
+        Assert.Equal("Shadow", Find(snap.GetProperty("tools"), "analytics.query").GetProperty("enforcement").GetString());
+
+        using var again = new HttpRequestMessage(HttpMethod.Get, "/v1/snapshot");
+        again.Headers.TryAddWithoutValidation("If-None-Match", resp.Headers.ETag!.Tag);
+        Assert.Equal(HttpStatusCode.NotModified, (await svc.SendAsync(again, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Callers_get_only_what_their_role_allows()
+    {
+        Assert.Equal(HttpStatusCode.Unauthorized, (await host.Anonymous().GetAsync("/v1/agents", Ct)).StatusCode);
+        var carol = host.User("carol", "registry.viewer");
+        Assert.Equal(HttpStatusCode.OK, (await carol.GetAsync("/v1/agents", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await carol.PostAsJsonAsync("/v1/grants", new { agentId = "report-bot", toolId = "kb.search" }, Ct)).StatusCode);
+        var dave = await host.User("dave").GetAsync("/v1/agents", Ct);
+        Assert.True(dave.StatusCode == HttpStatusCode.Forbidden, $"dave: {(int)dave.StatusCode} {dave.Headers.WwwAuthenticate}"); // signed in, no registry role
+        // Writes accept only people's (Keycloak) tokens: a service token is not even a valid credential there.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await host.Service().PostAsJsonAsync("/v1/grants", new { agentId = "report-bot", toolId = "kb.search" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Service("other").GetAsync("/v1/snapshot", Ct)).StatusCode);
+        var editor = host.User("erin", Editor);
+        Assert.Equal(HttpStatusCode.Forbidden, (await editor.PostAsync("/v1/agents/report-bot:suspend", null, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Access_is_requested_approved_by_someone_else_and_revoked()
+    {
+        var request = await Bob.PostAsJsonAsync("/v1/grants", new { agentId = "support-copilot", toolId = "analytics.query", reason = "weekly report" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, request.StatusCode);
+        var grant = await Json(request);
+        Assert.Equal("Requested", grant.GetProperty("status").GetString());
+        var id = grant.GetProperty("id").GetString();
+
+        Assert.Equal(HttpStatusCode.Conflict, (await Alice.PostAsJsonAsync("/v1/grants", new { agentId = "support-copilot", toolId = "analytics.query" }, Ct)).StatusCode);
+        var own = await Bob.PostAsync($"/v1/grants/{id}:approve", null, Ct);
+        Assert.Equal(HttpStatusCode.Forbidden, own.StatusCode);
+        Assert.Equal("FOUR_EYES", (await Json(own)).GetProperty("code").GetString());
+
+        var approved = await Alice.PostAsJsonAsync($"/v1/grants/{id}:approve", new { reason = "ok" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, approved.StatusCode);
+        Assert.Contains("analytics.query", await ToolsOf("support-copilot"));
+
+        Assert.Equal(HttpStatusCode.OK, (await Bob.PostAsync($"/v1/grants/{id}:revoke", null, Ct)).StatusCode);
+        Assert.DoesNotContain("analytics.query", await ToolsOf("support-copilot"));
+    }
+
+    [Fact]
+    public async Task Agent_lifecycle_with_versioning_and_review_of_expanding_edits()
+    {
+        var created = await Alice.PostAsJsonAsync("/v1/agents", new { id = "test-agent", description = "t", owner = "group:qa", autonomy = "Delegated", riskTier = 1 }, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        Assert.Equal("Draft", (await Json(created)).GetProperty("status").GetString());
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await Alice.PostAsync("/v1/agents/test-agent:approve", null, Ct)).StatusCode); // author
+        Assert.Equal("Approved", await Status(await Bob.PostAsync("/v1/agents/test-agent:approve", null, Ct)));
+
+        // Wording change: new version, still approved.
+        var v2 = await Put(Alice, "/v1/agents/test-agent", new { description = "clearer", owner = "group:qa", autonomy = "Delegated", riskTier = 1 }, ifMatch: 1);
+        Assert.Equal(2, (await Json(v2)).GetProperty("version").GetInt32());
+        Assert.Equal("Approved", await Status(v2));
+
+        // Stale If-Match.
+        Assert.Equal(HttpStatusCode.PreconditionFailed, (await Put(Alice, "/v1/agents/test-agent", new { description = "x", owner = "group:qa", autonomy = "Delegated", riskTier = 1 }, ifMatch: 1)).StatusCode);
+
+        // Higher tier widens access: back to review until someone else approves.
+        var v3 = await Put(Alice, "/v1/agents/test-agent", new { description = "clearer", owner = "group:qa", autonomy = "Delegated", riskTier = 2 }, ifMatch: 2);
+        Assert.Equal("PendingReview", await Status(v3));
+        Assert.Equal("PendingReview", Find((await Json(await host.Service().GetAsync("/v1/snapshot", Ct))).GetProperty("agents"), "test-agent").GetProperty("status").GetString());
+        Assert.Equal("Approved", await Status(await Bob.PostAsync("/v1/agents/test-agent:approve", null, Ct)));
+
+        Assert.Equal("Suspended", await Status(await Bob.PostAsJsonAsync("/v1/agents/test-agent:suspend", new { reason = "incident 42" }, Ct)));
+        Assert.Equal(HttpStatusCode.Conflict, (await Bob.PostAsync("/v1/agents/test-agent:suspend", null, Ct)).StatusCode);
+        Assert.Equal("Approved", await Status(await Alice.PostAsync("/v1/agents/test-agent:reactivate", null, Ct)));
+        Assert.Equal("Retired", await Status(await Alice.PostAsync("/v1/agents/test-agent:retire", null, Ct)));
+        Assert.Equal(HttpStatusCode.Conflict, (await Put(Alice, "/v1/agents/test-agent", new { description = "x", owner = "group:qa", autonomy = "Delegated", riskTier = 1 })).StatusCode);
+
+        var versions = await Json(await Alice.GetAsync("/v1/agents/test-agent/versions", Ct));
+        Assert.Equal(3, versions.GetArrayLength());
+        Assert.Equal("user:bob", versions[0].GetProperty("approvedBy").GetString());
+        var events = await Json(await Alice.GetAsync("/v1/events?entityType=agent&entityId=test-agent", Ct));
+        Assert.Contains(events.EnumerateArray(), e => e.GetProperty("action").GetString() == "agent.suspend" && e.GetProperty("reason").GetString() == "incident 42");
+    }
+
+    [Fact]
+    public async Task Tool_enforcement_can_be_tightened_freely_but_relaxing_needs_review()
+    {
+        var tool = Tool("test.enforce", 0);
+        Assert.Equal(HttpStatusCode.Created, (await Alice.PostAsJsonAsync("/v1/tools", tool, Ct)).StatusCode);
+        Assert.Equal("Approved", await Status(await Bob.PostAsync("/v1/tools/test.enforce:approve", null, Ct)));
+
+        Assert.Equal("PendingReview", await Status(await Put(Alice, "/v1/tools/test.enforce", tool with { Enforcement = "Shadow" })));
+        Assert.Equal("Approved", await Status(await Bob.PostAsync("/v1/tools/test.enforce:approve", null, Ct)));
+        Assert.Equal("Approved", await Status(await Put(Alice, "/v1/tools/test.enforce", tool with { Enforcement = "Enforce" })));
+    }
+
+    [Fact]
+    public async Task A_change_that_breaks_the_registry_is_refused_whole()
+    {
+        var resp = await Put(Alice, "/v1/agents/invoice-assistant",
+            new { description = "x", owner = "group:finance-engineering", autonomy = "Delegated", riskTier = 1 });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, resp.StatusCode);
+        var problem = await Json(resp);
+        Assert.Contains(problem.GetProperty("errors").EnumerateArray(), e => e.GetString()!.Contains("payments.pay"));
+        Assert.Equal(3, Find((await Json(await Alice.GetAsync("/v1/agents", Ct))), "invoice-assistant").GetProperty("riskTier").GetInt32());
+    }
+
+    [Fact]
+    public async Task Retiring_a_tool_revokes_its_grants()
+    {
+        await Alice.PostAsJsonAsync("/v1/tools", Tool("test.retire", 0), Ct);
+        await Bob.PostAsync("/v1/tools/test.retire:approve", null, Ct);
+        var grant = await Json(await Alice.PostAsJsonAsync("/v1/grants", new { agentId = "report-bot", toolId = "test.retire" }, Ct));
+        await Bob.PostAsync($"/v1/grants/{grant.GetProperty("id").GetString()}:approve", null, Ct);
+        Assert.Contains("test.retire", await ToolsOf("report-bot"));
+
+        Assert.Equal("Retired", await Status(await Bob.PostAsync("/v1/tools/test.retire:retire", null, Ct)));
+        Assert.DoesNotContain("test.retire", await ToolsOf("report-bot"));
+        var grants = await Json(await Alice.GetAsync("/v1/grants?toolId=test.retire", Ct));
+        Assert.All(grants.EnumerateArray(), g => Assert.Equal("Revoked", g.GetProperty("status").GetString()));
+    }
+
+    [Fact]
+    public async Task Exported_manifests_apply_without_changes()
+    {
+        var export = await Json(await Alice.GetAsync("/v1/manifests:export", Ct));
+        var result = await Json(await Alice.PostAsJsonAsync("/v1/manifests:apply", export, Ct));
+        Assert.Equal(0, result.GetProperty("created").GetInt32());
+        Assert.Equal(0, result.GetProperty("updated").GetInt32());
+        Assert.Equal(0, result.GetProperty("grantsAdded").GetInt32());
+        Assert.Equal(0, result.GetProperty("grantsRevoked").GetInt32());
+        Assert.True((await Json(await Alice.GetAsync("/v1/events:verify", Ct))).GetProperty("valid").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Change_log_detects_tampering()
+    {
+        var db = new NpgsqlConnectionStringBuilder(host.ConnectionString) { Database = "tamperdb" }.ConnectionString;
+        await using var app = host.CreateApp(db);
+        _ = app.Server; // creates and seeds tamperdb
+        await using (var conn = new NpgsqlConnection(db))
+        {
+            await conn.OpenAsync(Ct);
+            await using var cmd = new NpgsqlCommand("""UPDATE events SET "Actor" = 'user:mallory' WHERE "Revision" = 3""", conn);
+            Assert.Equal(1, await cmd.ExecuteNonQueryAsync(Ct));
+        }
+        await using var scope = app.Services.CreateAsyncScope();
+        var verify = await scope.ServiceProvider.GetRequiredService<Api.Domain.RegistryService>().VerifyChainAsync(Ct);
+        Assert.False(verify.Valid);
+        Assert.Equal(3, verify.BrokenAt);
+    }
+
+    // ---- helpers ----
+
+    private sealed record ToolBody(string Id, string Owner, int RiskTier, string SideEffect, object Http, string Enforcement = "Enforce", string Description = "test tool");
+
+    private static ToolBody Tool(string id, int tier) =>
+        new(id, "group:qa", tier, "None", new { cluster = "invoices-api", method = "GET", path = "/" + id, audience = "tool:invoices-api" });
+
+    private async Task<HttpResponseMessage> Put(HttpClient c, string url, object body, int? ifMatch = null)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Put, url) { Content = JsonContent.Create(body) };
+        if (ifMatch is { } v) req.Headers.TryAddWithoutValidation("If-Match", $"\"{v}\"");
+        return await c.SendAsync(req, Ct);
+    }
+
+    private async Task<string[]> ToolsOf(string agent) =>
+        Find((await Json(await host.Service().GetAsync("/v1/snapshot", Ct))).GetProperty("agents"), agent)
+            .GetProperty("tools").EnumerateArray().Select(t => t.GetString()!).ToArray();
+
+    private static JsonElement Find(JsonElement array, string id) => array.EnumerateArray().Single(e => e.GetProperty("id").GetString() == id);
+
+    private async Task<string?> Status(HttpResponseMessage resp)
+    {
+        var body = await Json(resp);
+        Assert.True(resp.IsSuccessStatusCode, $"{(int)resp.StatusCode}: {body}");
+        return body.GetProperty("status").GetString();
+    }
+
+    private async Task<JsonElement> Json(HttpResponseMessage resp)
+    {
+        var text = await resp.Content.ReadAsStringAsync(Ct);
+        Assert.False(text.Length == 0, $"{(int)resp.StatusCode} {resp.RequestMessage?.Method} {resp.RequestMessage?.RequestUri} with no body; {resp.Headers.WwwAuthenticate}");
+        return JsonDocument.Parse(text).RootElement.Clone();
+    }
+}
