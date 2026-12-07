@@ -6,32 +6,119 @@
   "sslRequired": "none",
   "registrationAllowed": false,
   "groups": [
-    { "name": "finance" },
-    { "name": "support" }
+    {
+      "name": "finance"
+    },
+    {
+      "name": "support"
+    }
   ],
   "users": [
     {
-      "username": "alice", "enabled": true, "email": "alice@contoso.test", "emailVerified": true,
-      "firstName": "Alice", "lastName": "Test", "groups": [ "/finance" ],
-      "credentials": [ { "type": "password", "value": "dev-only-alice", "temporary": false } ]
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@contoso.test",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Test",
+      "groups": [
+        "/finance"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dev-only-alice",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "registry.editor",
+        "registry.approver"
+      ]
     },
     {
-      "username": "bob", "enabled": true, "email": "bob@contoso.test", "emailVerified": true,
-      "firstName": "Bob", "lastName": "Test", "groups": [ "/support" ],
-      "credentials": [ { "type": "password", "value": "dev-only-bob", "temporary": false } ]
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@contoso.test",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Test",
+      "groups": [
+        "/support"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dev-only-bob",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "registry.editor",
+        "registry.approver"
+      ]
     },
     {
-      "username": "carol", "enabled": true, "email": "carol@contoso.test", "emailVerified": true,
-      "firstName": "Carol", "lastName": "Test", "groups": [],
-      "credentials": [ { "type": "password", "value": "dev-only-carol", "temporary": false } ]
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@contoso.test",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "Test",
+      "groups": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dev-only-carol",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "registry.viewer"
+      ]
     }
   ],
   "clientScopes": [
-    { "name": "invoices.read", "protocol": "openid-connect", "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "true" } },
-    { "name": "payments.pay",  "protocol": "openid-connect", "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "true" } },
-    { "name": "email.send",    "protocol": "openid-connect", "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "true" } },
-    { "name": "kb.search",     "protocol": "openid-connect", "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "true" } },
-    { "name": "tickets.write", "protocol": "openid-connect", "attributes": { "include.in.token.scope": "true", "display.on.consent.screen": "true" } }
+    {
+      "name": "invoices.read",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
+      "name": "payments.pay",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
+      "name": "email.send",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
+      "name": "kb.search",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
+      "name": "tickets.write",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    }
   ],
   "clients": [
     {
@@ -41,21 +128,66 @@
       "publicClient": true,
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
-      "redirectUris": [ "http://localhost:*", "http://127.0.0.1:*" ],
-      "webOrigins": [ "+" ],
+      "redirectUris": [
+        "http://localhost:*",
+        "http://127.0.0.1:*"
+      ],
+      "webOrigins": [
+        "+"
+      ],
       "attributes": {
         "pkce.code.challenge.method": "S256",
         "oauth2.device.authorization.grant.enabled": "true"
       },
-      "defaultClientScopes": [ "invoices.read", "payments.pay", "email.send", "kb.search", "tickets.write" ],
+      "defaultClientScopes": [
+        "invoices.read",
+        "payments.pay",
+        "email.send",
+        "kb.search",
+        "tickets.write"
+      ],
       "protocolMappers": [
-        { "name": "sub", "protocol": "openid-connect", "protocolMapper": "oidc-sub-mapper", "config": { "access.token.claim": "true", "introspection.token.claim": "true" } },
-        { "name": "username", "protocol": "openid-connect", "protocolMapper": "oidc-usermodel-attribute-mapper",
-          "config": { "user.attribute": "username", "claim.name": "preferred_username", "jsonType.label": "String", "access.token.claim": "true", "id.token.claim": "true" } },
-        { "name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
-          "config": { "claim.name": "groups", "full.path": "false", "access.token.claim": "true", "id.token.claim": "true" } },
-        { "name": "audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
-          "config": { "included.custom.audience": "agent-apps", "access.token.claim": "true" } }
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "username",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "username",
+            "claim.name": "preferred_username",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "true"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true"
+          }
+        },
+        {
+          "name": "audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "agent-apps",
+            "access.token.claim": "true"
+          }
+        }
       ]
     },
     {
@@ -65,16 +197,155 @@
       "publicClient": true,
       "standardFlowEnabled": false,
       "directAccessGrantsEnabled": true,
-      "defaultClientScopes": [ "invoices.read", "payments.pay", "email.send", "kb.search", "tickets.write" ],
+      "defaultClientScopes": [
+        "invoices.read",
+        "payments.pay",
+        "email.send",
+        "kb.search",
+        "tickets.write"
+      ],
       "protocolMappers": [
-        { "name": "sub", "protocol": "openid-connect", "protocolMapper": "oidc-sub-mapper", "config": { "access.token.claim": "true", "introspection.token.claim": "true" } },
-        { "name": "username", "protocol": "openid-connect", "protocolMapper": "oidc-usermodel-attribute-mapper",
-          "config": { "user.attribute": "username", "claim.name": "preferred_username", "jsonType.label": "String", "access.token.claim": "true" } },
-        { "name": "groups", "protocol": "openid-connect", "protocolMapper": "oidc-group-membership-mapper",
-          "config": { "claim.name": "groups", "full.path": "false", "access.token.claim": "true" } },
-        { "name": "audience", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
-          "config": { "included.custom.audience": "agent-apps", "access.token.claim": "true" } }
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "username",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "username",
+            "claim.name": "preferred_username",
+            "jsonType.label": "String",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "agent-apps",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "registry-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "registry-api",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "registry-ui",
+      "name": "Registry admin UI (DEVELOPMENT ONLY redirect URIs)",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://localhost:5600/*",
+        "http://localhost:5173/*"
+      ],
+      "webOrigins": [
+        "http://localhost:5600",
+        "http://localhost:5173"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:5600/*##http://localhost:5173/*"
+      },
+      "defaultClientScopes": [],
+      "protocolMappers": [
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "username",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "username",
+            "claim.name": "preferred_username",
+            "jsonType.label": "String",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "registry-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "registry-api",
+            "access.token.claim": "true"
+          }
+        }
       ]
     }
-  ]
+  ],
+  "roles": {
+    "realm": [
+      {
+        "name": "registry.viewer",
+        "description": "Read the agent and tool registry"
+      },
+      {
+        "name": "registry.editor",
+        "description": "Propose registry changes and request agent access to tools"
+      },
+      {
+        "name": "registry.approver",
+        "description": "Approve, suspend and retire agents and tools; decide access requests"
+      }
+    ]
+  }
 }

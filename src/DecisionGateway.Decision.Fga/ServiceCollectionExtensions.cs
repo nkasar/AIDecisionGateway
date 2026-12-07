@@ -30,6 +30,7 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<FgaMetrics>()));
         services.AddSingleton<GrantSync>();
         services.AddHostedService<OpenFgaBootstrapper>();
+        services.AddHostedService<RegistryGrantSyncService>();
         return services;
     }
 }

@@ -42,7 +42,7 @@ public sealed class TestHarness
     public FakeFga Fga { get; } = new();
     public InMemoryKillSwitch KillSwitch { get; } = new();
     public IAuditSink Audit { get; init; } = new InMemoryAuditSink();
-    public IRegistry Registry { get; } = LoadRegistry();
+    public IRegistry Registry { get; init; } = LoadRegistry();
     public DecisionMetrics? Metrics { get; init; }
 
     public DecisionEngine Engine => new(
@@ -57,12 +57,12 @@ public sealed class TestHarness
         Audit, TimeProvider.System, NullLogger<DecisionEngine>.Instance, Metrics);
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
-    public static IRegistry LoadRegistry()
+    public static IRegistry LoadRegistry(Func<AgentDescriptor, AgentDescriptor>? agent = null, Func<ToolDescriptor, ToolDescriptor>? tool = null)
     {
         var dir = Path.Combine(AppContext.BaseDirectory, "policies", "manifests");
         var agents = JsonSerializer.Deserialize<List<AgentDescriptor>>(File.ReadAllText(Path.Combine(dir, "agents.json")), Json)!;
         var tools = JsonSerializer.Deserialize<List<ToolDescriptor>>(File.ReadAllText(Path.Combine(dir, "tools.json")), Json)!;
-        return new JsonFileRegistry(agents, tools);
+        return new JsonFileRegistry(agents.Select(agent ?? (a => a)), tools.Select(tool ?? (t => t)));
     }
 
     public static GatewayPrincipal Delegated(string user, string agent, params string[] scopes) =>

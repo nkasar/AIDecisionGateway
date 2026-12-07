@@ -19,6 +19,7 @@ public sealed class OpenFgaBootstrapper(
     FgaState state,
     GrantSync grants,
     DecisionGateway.Abstractions.IRegistry registry,
+    DecisionGateway.Abstractions.IRegistryChangeFeed feed,
     IOptions<OpenFgaOptions> options,
     IHostEnvironment env,
     ILogger<OpenFgaBootstrapper> logger) : BackgroundService
@@ -98,7 +99,10 @@ public sealed class OpenFgaBootstrapper(
         }
 
         if (o.SyncAgentGrants)
+        {
+            await WaitForRegistryAsync(ct);
             await grants.SyncAsync(storeId, modelId, await registry.ListAgentsAsync(ct), ct);
+        }
 
         state.Set(storeId, modelId);
         logger.LogInformation("OpenFGA ready: store {StoreId}, model {ModelId}, {Count} seed tuples", storeId, modelId, tuples.Count);
@@ -108,12 +112,30 @@ public sealed class OpenFgaBootstrapper(
     {
         for (var attempt = 1; ; attempt++)
         {
-            try { await grants.SyncAsync(storeId, modelId, await registry.ListAgentsAsync(ct), ct); return; }
+            try
+            {
+                await WaitForRegistryAsync(ct);
+                await grants.SyncAsync(storeId, modelId, await registry.ListAgentsAsync(ct), ct);
+                return;
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogWarning("Agent grant sync attempt {Attempt} failed ({Error})", attempt, ex.Message);
                 await Task.Delay(TimeSpan.FromSeconds(Math.Min(10, attempt * 2)), ct);
             }
+        }
+    }
+
+    /// <summary>
+    /// A live registry that has not loaded yet lists no agents; syncing then would delete every grant. Wait for it
+    /// (lookups fail closed meanwhile, so nothing is allowed that should not be).
+    /// </summary>
+    private async Task WaitForRegistryAsync(CancellationToken ct)
+    {
+        for (var waited = 0; !feed.IsLoaded; waited++)
+        {
+            if (waited % 15 == 0) logger.LogInformation("Waiting for the registry snapshot before syncing agent grants");
+            await Task.Delay(TimeSpan.FromSeconds(1), ct);
         }
     }
 

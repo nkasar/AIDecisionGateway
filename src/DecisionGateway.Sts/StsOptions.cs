@@ -35,6 +35,12 @@ public sealed class StsOptions
     /// <summary>Identity providers whose user tokens may be exchanged (e.g. Keycloak, Entra ID).</summary>
     public List<TrustedIssuer> TrustedIssuers { get; set; } = [];
 
+    /// <summary>
+    /// Audiences of internal gateway services and the scopes a token for each may carry, e.g.
+    /// <c>registry</c> to <c>[registry.read]</c>. Clients list the ones they may ask for in <see cref="StsClient.ServiceAudiences"/>.
+    /// </summary>
+    public Dictionary<string, List<string>> ServiceAudiences { get; set; } = new() { ["registry"] = ["registry.read"] };
+
     public List<StsUser> Users { get; set; } = [];
     public List<StsClient> Clients { get; set; } = [];
 }
@@ -73,6 +79,9 @@ public sealed class StsClient
 
     /// <summary>FGA-style subject for client-credentials tokens, e.g. <c>agent:report-bot</c>.</summary>
     public string? Subject { get; set; }
+
+    /// <summary>Internal service audiences this client may get client-credentials tokens for (see <see cref="StsOptions.ServiceAudiences"/>).</summary>
+    public List<string> ServiceAudiences { get; set; } = [];
 
     /// <summary>For <c>tool-token</c> clients: tool audiences this enforcement point may mint tokens for.</summary>
     public List<string> AllowedAudiences { get; set; } = [];

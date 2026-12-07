@@ -10,7 +10,8 @@
 .NOTES
   Uses the throwaway development clients from src/DecisionGateway.Sts/appsettings.Development.json and
   the throwaway Keycloak users from deploy/keycloak/gateway-realm.json. Users sign in to Keycloak through
-  the dev-only 'demo-cli' password-grant client; -UseDevLogin uses the STS stand-in instead.
+  the dev-only 'demo-cli' password-grant client; -UseDevLogin uses the STS stand-in instead (and skips the
+  registry section, which needs Keycloak users with registry roles).
 #>
 param(
     [string]$Sts = "http://localhost:5100",
@@ -18,6 +19,7 @@ param(
     [string]$Proxy = "http://localhost:5300",
     [string]$McpProxy = "http://localhost:5400",
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
+    [string]$Registry = "http://localhost:5500",
     [switch]$UseDevLogin
 )
 $ErrorActionPreference = "Stop"
@@ -32,7 +34,7 @@ $Secrets = @{
 }
 
 function Wait-Ready {
-    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health")
+    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health", "$Registry/health")
     if (-not $UseDevLogin) { $urls += $Keycloak }
     foreach ($url in $urls) {
         for ($i = 0; $i -lt 120; $i++) {
@@ -212,7 +214,7 @@ Add-Check "mcp: no token -> 401 with resource_metadata" $(if ($challenge -like "
 $prm = Invoke-RestMethod "$McpProxy/.well-known/oauth-protected-resource/mcp"
 Add-Check "mcp: RFC 9728 metadata names the resource" $prm.resource "$McpProxy/mcp"
 $catalog = (Invoke-RestMethod "$McpProxy/").tools
-Add-Check "mcp: upstream tools match their pins" (($catalog | ForEach-Object { "$($_.tool)=$($_.status)" }) -join ", ") "payments.pay=Verified, email.send=Verified"
+Add-Check "mcp: upstream tools match their pins" (($catalog | Sort-Object tool | ForEach-Object { "$($_.tool)=$($_.status)" }) -join ", ") "email.send=Verified, payments.pay=Verified"
 
 $aliceList = (Invoke-Mcp $aliceInvoice "tools/list" @{}).tools.name -join ","
 Add-Check "mcp: tools/list for alice/invoice-assistant" $aliceList "email.send,payments.pay"
@@ -236,6 +238,113 @@ Invoke-RestMethod -Method Post "$Pdp/v1/killswitch" -Headers $adminHeaders -Cont
 Invoke-Decision "KILL SWITCH on support-copilot: search KB"      $bobSupport   "kb.search" @{ query = "reset vpn" } "Deny" | Out-Null
 Invoke-RestMethod -Method Delete "$Pdp/v1/killswitch/Agent/support-copilot" -Headers $adminHeaders | Out-Null
 Invoke-Decision "kill switch lifted: search KB"                  $bobSupport   "kb.search" @{ query = "reset vpn" } "Permit" | Out-Null
+
+# ---- Registry, live (P1.8): changes in the registry service take effect within seconds, without restarts ----
+if (-not $UseDevLogin) {
+    Write-Host "Changing the agent and tool registry ($Registry) and watching the gateway follow..." -ForegroundColor Cyan
+    $root = Split-Path -Parent $PSScriptRoot
+    $aliceReg = @{ Authorization = "Bearer $(Get-UserToken 'alice')" }   # registry.editor + registry.approver
+    $bobReg   = @{ Authorization = "Bearer $(Get-UserToken 'bob')" }     # registry.editor + registry.approver
+
+    # JSON body of a failed request (Windows PowerShell 5.1 does not always fill ErrorDetails).
+    function Read-ErrorBody($err) {
+        $text = $err.ErrorDetails.Message
+        if (-not $text -and $err.Exception.Response) {
+            try { $text = (New-Object IO.StreamReader ($err.Exception.Response.GetResponseStream())).ReadToEnd() } catch { }
+        }
+        try { return ($text | ConvertFrom-Json) } catch { return $null }
+    }
+
+    function Invoke-Registry([string]$Method, [string]$Path, [hashtable]$Headers, $Body = $null, [string]$IfMatch = "") {
+        $h = @{} + $Headers
+        if ($IfMatch) { $h["If-Match"] = "`"$IfMatch`"" }
+        $args_ = @{ UseBasicParsing = $true; Method = $Method; Uri = "$Registry$Path"; Headers = $h }
+        if ($Method -ne "Get") {
+            $args_.ContentType = "application/json"
+            # A string is sent as is (Windows PowerShell's ConvertTo-Json mangles arrays read from files).
+            $args_.Body = $(if ($Body -is [string]) { $Body } elseif ($null -ne $Body) { $Body | ConvertTo-Json -Depth 10 } else { "{}" })
+        }
+        try {
+            $r = Invoke-WebRequest @args_
+            return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = ($r.Content | ConvertFrom-Json) }
+        } catch {
+            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            return [pscustomobject]@{ Status = $code; Body = (Read-ErrorBody $_) }
+        }
+    }
+
+    # Waits until the decision service sees the change (it polls the registry every 2 s), then records the result.
+    function Wait-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Expect, [string]$ExpectShadow = "") {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $body = @{ tool = $Tool; arguments = $Arguments } | ConvertTo-Json -Depth 5
+            $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $body
+            if ($r.decision -eq $Expect -and "$($r.shadowDecision)" -eq $ExpectShadow) { break }
+            Start-Sleep -Milliseconds 250
+        } while ($sw.Elapsed.TotalSeconds -lt 15)
+        Add-Result ("{0} (after {1:N1}s)" -f $Label, $sw.Elapsed.TotalSeconds) $r $Expect $ExpectShadow
+    }
+
+    function Get-StsError([string]$User, [string]$Agent) {
+        try { Get-DelegatedToken $User $Agent | Out-Null; return "token issued" }
+        catch { $b = Read-ErrorBody $_; if ($b) { return $b.error } else { return "HTTP error" } }
+    }
+
+    # GitOps: make the registry match the manifests in git (also resets anything a previous run left behind).
+    $manifests = '{"agents":' + (Get-Content -Raw (Join-Path $root "policies/manifests/agents.json")) +
+                 ',"tools":' + (Get-Content -Raw (Join-Path $root "policies/manifests/tools.json")) + '}'
+    $apply = Invoke-Registry Post "/v1/manifests:apply" $aliceReg $manifests
+    Add-Check "registry: apply git manifests (GitOps)" $apply.Status "200"
+
+    # 1. Suspend an agent: its tokens stop working and the STS stops issuing new ones. Then reactivate.
+    $s = Invoke-Registry Post "/v1/agents/support-copilot:suspend" $bobReg @{ reason = "demo incident" }
+    Add-Check "registry: bob suspends support-copilot" $s.Body.status "Suspended"
+    Wait-Decision "suspended agent: search KB" $bobSupport "kb.search" @{ query = "reset vpn" } "Deny"
+    $deadline = (Get-Date).AddSeconds(15)
+    do { $err = Get-StsError "bob" "support-copilot"; if ($err -eq "unauthorized_client") { break }; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $deadline)
+    Add-Check "STS refuses a token for the suspended agent" $err "unauthorized_client"
+    $s = Invoke-Registry Post "/v1/agents/support-copilot:reactivate" $aliceReg @{ reason = "incident closed" }
+    Add-Check "registry: alice reactivates support-copilot" $s.Body.status "Approved"
+    Wait-Decision "reactivated agent: search KB" $bobSupport "kb.search" @{ query = "reset vpn" } "Permit"
+    $bobSupport = Get-DelegatedToken "bob" "support-copilot"
+
+    # 2. Shadow -> Enforce for analytics.query, live. Tightening needs no review.
+    $tool = Invoke-Registry Get "/v1/tools/analytics.query" $aliceReg
+    $manifest = $tool.Body.manifest
+    $manifest.enforcement = "Enforce"
+    $u = Invoke-Registry Put "/v1/tools/analytics.query" $aliceReg $manifest -IfMatch $tool.Body.version
+    Add-Check "registry: analytics.query Shadow -> Enforce (stays Approved)" "$($u.Body.enforcement)/$($u.Body.status)" "Enforce/Approved"
+    Wait-Decision "analytics.query enforced: report-bot, no grant" $reportBot "analytics.query" @{ query = "invoices per day" } "Deny"
+    $stale = Invoke-Registry Put "/v1/tools/analytics.query" $aliceReg $manifest -IfMatch $tool.Body.version
+    Add-Check "registry: stale If-Match is refused" $stale.Status "412"
+
+    # 3. Access: bob requests report-bot -> analytics.query; he cannot approve his own request; alice can.
+    #    (report-bot is autonomous, so the agent grant is all it needs; a delegated agent also needs the user allowed.)
+    $g = Invoke-Registry Post "/v1/grants" $bobReg @{ agentId = "report-bot"; toolId = "analytics.query"; reason = "nightly invoice report" }
+    Add-Check "registry: bob requests access for report-bot" $g.Body.status "Requested"
+    $own = Invoke-Registry Post "/v1/grants/$($g.Body.id):approve" $bobReg
+    Add-Check "registry: bob approving his own request (four-eyes)" "$($own.Status) $($own.Body.code)" "403 FOUR_EYES"
+    $ok = Invoke-Registry Post "/v1/grants/$($g.Body.id):approve" $aliceReg @{ reason = "approved for Q1" }
+    Add-Check "registry: alice approves it" $ok.Body.status "Approved"
+    Wait-Decision "granted: report-bot analytics.query" $reportBot "analytics.query" @{ query = "invoices per day" } "Permit"
+    $rv = Invoke-Registry Post "/v1/grants/$($g.Body.id):revoke" $bobReg @{ reason = "report done" }
+    Add-Check "registry: bob revokes it" $rv.Body.status "Revoked"
+    Wait-Decision "revoked: report-bot analytics.query" $reportBot "analytics.query" @{ query = "invoices per day" } "Deny"
+
+    # 4. Back to Shadow: relaxing enforcement is a capability expansion, so it needs someone else's approval.
+    $tool = Invoke-Registry Get "/v1/tools/analytics.query" $aliceReg
+    $manifest = $tool.Body.manifest
+    $manifest.enforcement = "Shadow"
+    $u = Invoke-Registry Put "/v1/tools/analytics.query" $aliceReg $manifest -IfMatch $tool.Body.version
+    Add-Check "registry: Enforce -> Shadow goes back to review" $u.Body.status "PendingReview"
+    Wait-Decision "tool pending review: analytics.query" $bobSupport "analytics.query" @{ query = "tickets per week" } "Deny"
+    $a = Invoke-Registry Post "/v1/tools/analytics.query:approve" $bobReg @{ reason = "onboarding continues" }
+    Add-Check "registry: bob approves alice's change" $a.Body.status "Approved"
+    Wait-Decision "shadow again: analytics.query" $bobSupport "analytics.query" @{ query = "tickets per week" } "Permit" "Deny"
+
+    $chain = Invoke-Registry Get "/v1/events:verify" $aliceReg
+    Add-Check "registry: change log hash chain" "$($chain.Body.valid)" "True"
+}
 
 $Results | Format-Table -AutoSize -Wrap
 

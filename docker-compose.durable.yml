@@ -1,23 +1,9 @@
 # Overlay: durable storage instead of in-memory.
 #   docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build
-# The passwords below are throwaway local-development values.
+# The passwords below are throwaway local-development values. PostgreSQL itself is in the base file
+# (the registry uses it); deploy/postgres/init.sql creates auditdb and openfga on first start.
 
 services:
-  postgres:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: dev-only-password
-      POSTGRES_DB: auditdb
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gateway -d auditdb"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
-
   redis:
     image: redis:7-alpine
     healthcheck:
@@ -60,5 +46,3 @@ services:
       sts:
         condition: service_started
 
-volumes:
-  pgdata:

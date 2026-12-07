@@ -1,4 +1,5 @@
 using DecisionGateway.Sts;
+using DecisionGateway.Registry.Client;
 using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -9,6 +10,14 @@ builder.Services.AddHttpClient("jwks", c => c.Timeout = TimeSpan.FromSeconds(5))
 builder.Services.AddSingleton<SigningKeyStore>();
 builder.Services.AddSingleton<ExternalIssuers>();
 builder.Services.AddSingleton<TokenService>();
+
+// Agent registry check (optional): with Gateway:Registry configured, agent clients get tokens only while Approved.
+// The STS reads the registry service with a token it signs itself.
+if (builder.Configuration.GetSection(RegistryOptions.Section).Exists())
+{
+    builder.Services.AddSingleton<IRegistryTokenSource, StsRegistryTokenSource>();
+    builder.Services.AddGatewayRegistry(builder.Configuration);
+}
 
 var app = builder.Build();
 app.MapDefaultEndpoints();
@@ -41,6 +50,9 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens) =>
     try
     {
         var client = tokens.AuthenticateClient(clientId, clientSecret);
+        var grant = form["grant_type"].ToString();
+        if (grant == "client_credentials" && string.IsNullOrEmpty(form["audience"]) || grant == TokenService.TokenExchangeGrant && string.IsNullOrEmpty(form["audience"]))
+            await tokens.CheckAgentAsync(client, req.HttpContext.RequestAborted);
         var result = form["grant_type"].ToString() switch
         {
             "client_credentials" => tokens.ClientCredentials(client, form["scope"], form["audience"]),
@@ -62,7 +74,7 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens) =>
     catch (TokenError e)
     {
         return Results.Json(new { error = e.Error, error_description = e.Message },
-            statusCode: e.Error == "invalid_client" ? 401 : 400);
+            statusCode: e.Error switch { "invalid_client" => 401, "temporarily_unavailable" => 503, _ => 400 });
     }
 }).DisableAntiforgery();
 

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using System.Security.Claims;
 using System.Text;
 using DecisionGateway.Abstractions;
@@ -101,7 +102,7 @@ public sealed class EnforcementTests
     [Fact]
     public void Proxy_routes_come_from_approved_tools_with_http_bindings()
     {
-        var tools = ToolRoutes.LoadTools(Path.Combine(AppContext.BaseDirectory, "policies", "manifests", "tools.json"));
+        var tools = DecisionGateway.Enforcement.Core.ToolManifest.Load(Path.Combine(AppContext.BaseDirectory, "policies", "manifests", "tools.json"));
         var routes = ToolRoutes.Routes(tools);
 
         Assert.Equal(["invoices.get", "tickets.create"], routes.Select(r => r.RouteId).Order());
@@ -112,6 +113,14 @@ public sealed class EnforcementTests
 
         var suspended = tools.Select(t => t with { Status = LifecycleStatus.Suspended });
         Assert.Empty(ToolRoutes.Routes(suspended));
+
+        // A tool whose upstream this proxy does not know gets no route (instead of breaking the whole config).
+        var clusters = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["invoices-api"] = "http://invoices" }).Build();
+        var (built, configs, skipped) = ToolRoutes.Build(tools, clusters);
+        Assert.Equal(["invoices.get"], built.Select(r => r.RouteId));
+        Assert.Equal(["invoices-api"], configs.Select(c => c.ClusterId));
+        Assert.Single(skipped);
     }
 
     [Fact]

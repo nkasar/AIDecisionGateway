@@ -8,6 +8,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DecisionGateway.Enforcement.Core\DecisionGateway.Enforcement.Core.csproj" />
+    <ProjectReference Include="..\DecisionGateway.Registry.Client\DecisionGateway.Registry.Client.csproj" />
     <ProjectReference Include="..\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
   </ItemGroup>
   <ItemGroup>

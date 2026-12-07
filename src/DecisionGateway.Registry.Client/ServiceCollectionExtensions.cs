@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace DecisionGateway.Registry.Client;
 
@@ -26,8 +27,12 @@ public static class ServiceCollectionExtensions
         }
 
         services.TryAddSingleton(TimeProvider.System);
-        services.AddHttpClient(HttpRegistry.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(5));
-        services.AddHttpClient(ClientCredentialsRegistryTokenSource.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(5));
+        services.AddHttpClient(HttpRegistry.HttpClientName);
+        services.AddHttpClient(ClientCredentialsRegistryTokenSource.HttpClientName);
+        // Polled every few seconds: keep its per-request HttpClient logs out of the way (warnings still show).
+        services.AddLogging(b => b
+            .AddFilter($"System.Net.Http.HttpClient.{HttpRegistry.HttpClientName}", LogLevel.Warning)
+            .AddFilter($"System.Net.Http.HttpClient.{ClientCredentialsRegistryTokenSource.HttpClientName}", LogLevel.Warning));
         services.TryAddSingleton<IRegistryTokenSource, ClientCredentialsRegistryTokenSource>();
         services.TryAddSingleton<HttpRegistry>();
         services.TryAddSingleton<IRegistry>(sp => sp.GetRequiredService<HttpRegistry>());

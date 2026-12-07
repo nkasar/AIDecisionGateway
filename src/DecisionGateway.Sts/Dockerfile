@@ -4,10 +4,14 @@ WORKDIR /src
 
 COPY global.json Directory.Build.props Directory.Packages.props ./
 COPY src/DecisionGateway.ServiceDefaults/DecisionGateway.ServiceDefaults.csproj src/DecisionGateway.ServiceDefaults/
+COPY src/DecisionGateway.Abstractions/DecisionGateway.Abstractions.csproj src/DecisionGateway.Abstractions/
+COPY src/DecisionGateway.Registry.Client/DecisionGateway.Registry.Client.csproj src/DecisionGateway.Registry.Client/
 COPY src/DecisionGateway.Sts/DecisionGateway.Sts.csproj src/DecisionGateway.Sts/
 RUN dotnet restore src/DecisionGateway.Sts/DecisionGateway.Sts.csproj
 
 COPY src/DecisionGateway.ServiceDefaults/ src/DecisionGateway.ServiceDefaults/
+COPY src/DecisionGateway.Abstractions/ src/DecisionGateway.Abstractions/
+COPY src/DecisionGateway.Registry.Client/ src/DecisionGateway.Registry.Client/
 COPY src/DecisionGateway.Sts/ src/DecisionGateway.Sts/
 RUN dotnet publish src/DecisionGateway.Sts/DecisionGateway.Sts.csproj -c Release -o /app --no-restore /p:UseAppHost=false \
  && mkdir -p /keys

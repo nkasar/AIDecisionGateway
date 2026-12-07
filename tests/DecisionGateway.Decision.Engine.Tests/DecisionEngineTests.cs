@@ -248,6 +248,24 @@ public sealed class DecisionEngineTests
     }
 
     [Fact]
+    public async Task Shadow_mode_never_overrides_the_registry_lifecycle()
+    {
+        // A tool whose switch to Shadow is still pending review is denied, not shadowed.
+        var pending = new TestHarness { Registry = TestHarness.LoadRegistry(tool: t => t.Id == "analytics.query" ? t with { Status = LifecycleStatus.PendingReview } : t) };
+        var r = await pending.Engine.DecideAsync(Call("analytics.query", new { query = "x" }), Delegated("bob", "support-copilot", "kb.search"), Ct);
+        Assert.Equal(DecisionOutcome.Deny, r.Decision);
+        Assert.Null(r.ShadowDecision);
+        Assert.Equal("REQUEST.TOOL_NOT_APPROVED", r.Reasons[0].Code);
+
+        // A suspended agent calling a shadowed tool is denied too.
+        var suspended = new TestHarness { Registry = TestHarness.LoadRegistry(agent: a => a.Id == "support-copilot" ? a with { Status = LifecycleStatus.Suspended } : a) };
+        r = await suspended.Engine.DecideAsync(Call("analytics.query", new { query = "x" }), Delegated("bob", "support-copilot", "kb.search"), Ct);
+        Assert.Equal(DecisionOutcome.Deny, r.Decision);
+        Assert.Null(r.ShadowDecision);
+        Assert.Equal("PRINCIPAL.AGENT_NOT_APPROVED", r.Reasons[0].Code);
+    }
+
+    [Fact]
     public void Records_written_before_phase_1_fields_still_verify()
     {
         // Phase 0 payloads had no shadowDecision/enforcementPoint; null fields must not change the hash.

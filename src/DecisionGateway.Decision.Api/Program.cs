@@ -56,7 +56,9 @@ builder.Services.AddAuthorizationBuilder()
 
 var app = builder.Build();
 
-// Refuse to start on inconsistent policy files (the same checks run in CI).
+// Refuse to start on inconsistent policy files (the same checks run in CI). A live registry is validated by the
+// registry service on every write instead.
+if (app.Services.GetRequiredService<IRegistryChangeFeed>().Revision == "file")
 {
     var registry = app.Services.GetRequiredService<IRegistry>();
     var fga = app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<OpenFgaOptions>>().Value;
@@ -111,9 +113,10 @@ app.MapGet("/v1/tools/visible", async (HttpContext http, ToolVisibility visibili
 app.MapGet("/v1/whoami", (ClaimsPrincipal user) => Results.Ok(PrincipalFactory.FromClaims(user)))
     .RequireAuthorization();
 
-// ---- Registry (read-only in Phase 0) ----
+// ---- Registry (read-only view of what this decision service is using; changes go through the registry service) ----
 app.MapGet("/v1/registry/agents", async (IRegistry r, CancellationToken ct) => Results.Ok(await r.ListAgentsAsync(ct))).RequireAuthorization();
 app.MapGet("/v1/registry/tools", async (IRegistry r, CancellationToken ct) => Results.Ok(await r.ListToolsAsync(ct))).RequireAuthorization();
+app.MapGet("/v1/registry/revision", (IRegistryChangeFeed f) => Results.Ok(new { f.Revision, f.IsLoaded })).RequireAuthorization();
 
 // ---- Kill switch ----
 var ks = app.MapGroup("/v1/killswitch").RequireAuthorization("admin");

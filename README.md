@@ -26,7 +26,7 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 51 scenarios: decisions across 6 tools (including shadow mode and a batch), and real tool calls through the HTTP proxy and the MCP proxy, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 51 scenarios returned the expected decision.` It can be re-run against the same stack.
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 71 scenarios: decisions across 6 tools (including shadow mode and a batch), and real tool calls through the HTTP proxy and the MCP proxy, turns the kill switch on and off, changes the [agent and tool registry](#agent-and-tool-registry) live (suspend an agent, Shadow to Enforce, request, approve and revoke access), and checks both hash chains. Expected last line: `All 71 scenarios returned the expected decision.` It can be re-run against the same stack.
 
 Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
 
@@ -41,6 +41,7 @@ Expected last line: `All 23 agent scenarios behaved as expected.`
 | Gateway proxy (agents call HTTP tools here) | http://localhost:5300/tools/... |
 | Gateway MCP proxy (agents connect MCP clients here) | http://localhost:5400/mcp (catalogue status: `/`) |
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
+| Agent and tool registry API | http://localhost:5500 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
 | Keycloak (users alice/bob/carol, passwords `dev-only-<name>`; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
 | OpenFGA HTTP API | http://localhost:18080 |
@@ -139,6 +140,46 @@ What `UseDecisionGateway()` does for each tool call the model makes:
 
 The **sample agent** (`samples/DecisionGateway.Samples.Agent`) runs the pilots this way: alice with invoice-assistant (MCP payments and email, HTTP invoices), bob with support-copilot (in-process KB search, HTTP tickets), carol with expired consent, and the autonomous report-bot, plus a check that the agent cannot reach a tool API directly. A scripted `IChatClient` plays the model so it runs offline and in CI; swap in any real `IChatClient` and the gateway part stays the same. Outside compose, run it with `dotnet run --project samples/DecisionGateway.Samples.Agent` (it uses the localhost ports).
 
+## Agent and tool registry
+
+Agents, tools and access live in the **registry service** (`DecisionGateway.Registry.Api`, PostgreSQL `registrydb`), not in files the services read at startup. On first start it imports `policies/manifests`; after that the database is the source of truth.
+
+- **Lifecycle.** Agents and tools move through `Draft → PendingReview → Approved ⇄ Suspended → Retired` (`POST /v1/agents/{id}:submit|approve|suspend|reactivate|retire`, same for `/v1/tools`). Retiring revokes the item's access.
+- **Versions.** Every edit (`PUT`) creates a new version with a sha256 manifest hash. Send `If-Match: "<version>"` and a stale write gets `412`.
+- **Expanding edits need review.** An edit that could widen access sends an approved item back to `PendingReview`. For agents that is a higher tier, delegated→autonomous, or Enforce→Shadow. For tools it is a lower tier, a changed side effect, removed scopes, arguments or rules, a changed binding or pin, or Enforce→Shadow. Tightening (Shadow→Enforce, a higher tool tier, a new rule) stays approved.
+- **Access is a grant:** one agent's access to one tool. It is requested (`POST /v1/grants`), then approved, rejected or revoked. It can only be approved when agent and tool are both Approved and the agent's tier covers the tool's.
+- **Four-eyes.** Nobody approves their own change or access request (`Registry:RequireFourEyes`, on by default).
+- **Whole-registry validation.** Every write is checked by the same validator as policy CI, against the FGA model, before it commits. A change that would break the registry is refused with `422` and nothing is saved.
+- **Change log.** Every write appends to a hash-chained log: `GET /v1/events`, `GET /v1/events:verify`.
+- **GitOps.** `POST /v1/manifests:validate` and `:apply` (makes the registry match the files; the pull request is the review), and `GET /v1/manifests:export`.
+
+| Role (Keycloak realm role) | Can | Demo users |
+|---|---|---|
+| `registry.viewer` | read | carol |
+| `registry.editor` | create and edit agents and tools, submit, request and revoke access | alice, bob |
+| `registry.approver` | approve, suspend, reactivate, retire, decide access requests, apply manifests | alice, bob |
+
+**Live propagation, no restarts.** The decision service, both proxies and the STS poll `GET /v1/snapshot` every 2 seconds with `If-None-Match`; an unchanged registry costs one `304`. On a change:
+- The decision service re-syncs OpenFGA's agent grants and flushes its FGA cache.
+- The YARP proxy rebuilds its routes.
+- The MCP proxy refreshes its catalogue.
+
+In the demo a change reaches the gateway in under 2 seconds. Services read the registry with STS tokens for audience `registry` (scope `registry.read`); the STS signs its own.
+
+**The STS checks the registry.** An agent client gets a token only while the registry lists it as `Approved`. Otherwise the STS answers `unauthorized_client` ("not registered" or "is Suspended") and counts `gateway.sts.refusals`. Tokens already issued are refused by the decision service at the next call. Shadow mode never overrides the lifecycle: a suspended or unapproved agent or tool is denied even when shadowed.
+
+**Failure behaviour.** If the registry is down, services keep the last snapshot they loaded and report `Degraded` on `/health`. A service that never loaded one refuses every agent and tool. The kill switch does not depend on the registry.
+
+Settings: `Gateway__Registry__Provider` is `File` (the manifests, read once; unit tests, `dotnet run`, Aspire) or `Http` (compose), with `Url`, `PollSeconds`, `TokenUrl`, `ClientId` and `ClientSecret`.
+
+```powershell
+# DEVELOPMENT ONLY: Keycloak password grant for the throwaway demo users
+$t = (irm -Method Post http://localhost:8081/realms/gateway/protocol/openid-connect/token -Body @{
+  grant_type="password"; client_id="demo-cli"; username="bob"; password="dev-only-bob" }).access_token
+irm http://localhost:5500/v1/access-matrix -Headers @{Authorization="Bearer $t"}
+irm -Method Post http://localhost:5500/v1/agents/report-bot:suspend -Headers @{Authorization="Bearer $t"} -ContentType application/json -Body '{"reason":"test"}'
+```
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -147,7 +188,7 @@ docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build -d
 docker compose -f docker-compose.yml -f docker-compose.durable.yml down      # add -v to delete the data volume
 ```
 
-This keeps audit records and OpenFGA data in PostgreSQL, stores the kill switch in Redis, and uses Redis as the second-level cache.
+This also keeps audit records and OpenFGA data in PostgreSQL (the registry always does), stores the kill switch in Redis, and uses Redis as the second-level cache.
 
 ## Storage and caching options
 
@@ -162,7 +203,7 @@ This keeps audit records and OpenFGA data in PostgreSQL, stores the kill switch 
 What is cached, and what never is:
 - **Cached:** FGA results for tier 0–1 tools whose checks carry no time-dependent context, keyed by store, model and check. A new model starts a fresh cache. Flush with `POST /v1/admin/cache/flush`.
 - **Never cached:** consent checks (they depend on the current time), checks with amount conditions, all tier 2–3 checks (run at higher consistency), and errors.
-- The agent/tool registry is loaded once into frozen in-memory dictionaries, so it needs no cache.
+- The agent/tool registry is a frozen in-memory snapshot on every service, replaced when the registry service reports a new revision (polled every 2 s), so lookups never wait on the network.
 - The kill switch keeps a 1-second snapshot per node. If Redis goes down, it uses the last known state.
 
 ## Run without containers (Aspire)
@@ -180,7 +221,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-88 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter).
+96 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter), and the STS registry check.
 
 Integration tests need Docker:
 
@@ -189,6 +230,12 @@ dotnet test --project tests/DecisionGateway.IntegrationTests
 ```
 
 They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain. About 40 seconds, most of it Keycloak starting.
+
+```powershell
+dotnet test --project tests/DecisionGateway.Registry.Tests
+```
+
+Registry tests need Docker as well. They cover the lifecycle and capability-expansion rules and the live HTTP client: ETags, fail static, fail closed. They also run the registry API against **PostgreSQL** with migrations and seed, roles, four-eyes, versioning and `If-Match`, the access flow, whole-registry validation, retirement revoking grants, GitOps round-trips and change-log tamper detection.
 
 ## Test data: 3 agents, 6 tools
 
@@ -252,7 +299,9 @@ src/
   DecisionGateway.Abstractions     contracts: requests, decisions, ports (FGA, audit, kill switch, registry)
   DecisionGateway.Decision.Engine  pipeline + stages + combining (no infrastructure dependencies)
   DecisionGateway.Decision.Fga     OpenFGA adapter, HybridCache decorator, store/model/tuple bootstrapper
-  DecisionGateway.Infrastructure   JSON registry, in-memory/Postgres audit, in-memory/Redis kill switch, cache wiring
+  DecisionGateway.Infrastructure   in-memory/Postgres audit, in-memory/Redis kill switch, cache wiring
+  DecisionGateway.Registry.Api     agent and tool registry: lifecycle, versions, grants, change log (EF Core + PostgreSQL) + Dockerfile
+  DecisionGateway.Registry.Client  registry for gateway services: live HTTP snapshot (polled) or the git manifests
   DecisionGateway.Decision.Api     PDP host (JWT validation, endpoints)        + Dockerfile
   DecisionGateway.Enforcement.Core enforcement point library: decision/tool-token clients, obligations, outcome mapping
   DecisionGateway.Proxy            YARP gateway proxy for HTTP tools                + Dockerfile
@@ -268,7 +317,8 @@ samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, 
 deploy/     Keycloak realm, Postgres init
 policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
-tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration tests with containers (DecisionGateway.IntegrationTests)
+tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration tests with containers (DecisionGateway.IntegrationTests,
+            DecisionGateway.Registry.Tests)
 ```
 
 ## Deliberate shortcuts (Phase 0/1)
@@ -277,7 +327,8 @@ tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration test
 - **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
 - **`RequireApproval` is a decision only.** There is no approval workflow or signed approval grant yet (Phase 2).
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
-- **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples and syncs agent grants itself. In production the model ships through policy CI/CD and the grant sync runs as a deploy step. Tool owners approve grants by reviewing `agents.json` (add CODEOWNERS per tool owner group).
+- **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
+- **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.
 - **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.
 - **Telemetry is local and open.** The Aspire dashboard runs without sign-in and keeps data in memory; production would export OTLP to a collector or Azure Monitor. The p99 latency target (under 25 ms with a warm cache) has a histogram (`gateway.enforcement.overhead`) but no load test yet.
 - **The sample agent's model is scripted.** No real LLM is wired in yet; any `IChatClient` drops in. Its users sign in through Keycloak's dev-only password grant, not device code or PKCE. In-process checks (`EnforcedInProcess`) are only as strong as the agent process: use them for tools that live inside the agent, and put real tools behind a proxy.

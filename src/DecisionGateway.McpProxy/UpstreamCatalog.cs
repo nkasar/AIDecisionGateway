@@ -11,7 +11,6 @@ namespace DecisionGateway.McpProxy;
 public sealed class McpProxyOptions
 {
     public const string Section = "McpProxy";
-    public string ToolsPath { get; set; } = "policies/manifests/tools.json";
 
     /// <summary>Upstream MCP server name to its endpoint, e.g. <c>payments-mcp</c> to <c>http://payments-mcp:8080/mcp</c>.</summary>
     public Dictionary<string, string> Servers { get; set; } = new();
@@ -41,7 +40,8 @@ public sealed record CatalogEntry(ToolDescriptor Tool, PinStatus Status, string?
 /// until someone reviews it and updates the pin.
 /// </summary>
 public sealed class UpstreamCatalog(
-    IReadOnlyList<ToolDescriptor> tools,
+    IRegistry registry,
+    IRegistryChangeFeed feed,
     ToolTokenClient tokens,
     Microsoft.Extensions.Options.IOptions<McpProxyOptions> options,
     IHttpClientFactory httpFactory,
@@ -50,16 +50,19 @@ public sealed class UpstreamCatalog(
 {
     private readonly ILogger _logger = loggers.CreateLogger<UpstreamCatalog>();
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private (IReadOnlyDictionary<string, CatalogEntry> Entries, DateTimeOffset At)? _snapshot;
+    private (IReadOnlyDictionary<string, CatalogEntry> Entries, DateTimeOffset At, string Revision)? _snapshot;
 
     public async Task<IReadOnlyDictionary<string, CatalogEntry>> GetAsync(CancellationToken ct)
     {
         var ttl = TimeSpan.FromSeconds(options.Value.CatalogSeconds);
-        if (_snapshot is { } s && clock.GetUtcNow() - s.At < ttl) return s.Entries;
+        // Refresh when it is old or the registry changed (a tool approved, suspended, re-pinned...).
+        if (_snapshot is { } s && clock.GetUtcNow() - s.At < ttl && s.Revision == feed.Revision) return s.Entries;
         await _gate.WaitAsync(ct);
         try
         {
-            if (_snapshot is { } again && clock.GetUtcNow() - again.At < ttl) return again.Entries;
+            if (_snapshot is { } again && clock.GetUtcNow() - again.At < ttl && again.Revision == feed.Revision) return again.Entries;
+            var revision = feed.Revision;
+            var tools = await registry.ListToolsAsync(ct);
             var entries = new Dictionary<string, CatalogEntry>();
             foreach (var group in tools.Where(t => t.Mcp is not null && t.Status == LifecycleStatus.Approved).GroupBy(t => t.Mcp!.Server))
             {
@@ -75,7 +78,7 @@ public sealed class UpstreamCatalog(
             }
             foreach (var e in entries.Values.Where(e => e.Status is PinStatus.Mismatch or PinStatus.Unpinned))
                 _logger.LogWarning("Hiding {Tool}: upstream {Name} is {Status} (current pin {Pin})", e.Tool.Id, e.Tool.Mcp!.Tool, e.Status, e.CurrentPin);
-            _snapshot = (entries, clock.GetUtcNow());
+            _snapshot = (entries, clock.GetUtcNow(), revision);
             return entries;
         }
         finally { _gate.Release(); }

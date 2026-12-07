@@ -1,5 +1,6 @@
 using DecisionGateway.Enforcement.Core;
 using DecisionGateway.McpProxy;
+using DecisionGateway.Registry.Client;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.Options;
 
@@ -11,10 +12,9 @@ builder.Services.Configure<McpProxyOptions>(builder.Configuration.GetSection(Mcp
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddHttpClient("upstream-mcp");
 
-var manifest = builder.Configuration[$"{McpProxyOptions.Section}:ToolsPath"] ?? "policies/manifests/tools.json";
-if (!Path.IsPathRooted(manifest)) manifest = Path.Combine(AppContext.BaseDirectory, manifest);
-var tools = ToolManifest.Load(manifest);
-builder.Services.AddSingleton(sp => ActivatorUtilities.CreateInstance<UpstreamCatalog>(sp, tools));
+// Tools come from the registry (Gateway:Registry: the git manifest, or the registry service live).
+builder.Services.AddGatewayRegistry(builder.Configuration);
+builder.Services.AddSingleton<UpstreamCatalog>();
 builder.Services.AddSingleton<GatewayMcpHandlers>();
 
 // Agent tokens are checked here too, so a missing or bad token gets a 401 that points to the

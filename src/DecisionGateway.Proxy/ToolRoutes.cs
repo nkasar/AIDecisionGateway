@@ -11,8 +11,6 @@ public static partial class ToolRoutes
     public const string Prefix = "/tools";
     public const string ToolMetadataKey = "gateway.tool";
 
-    public static IReadOnlyList<ToolDescriptor> LoadTools(string path) => DecisionGateway.Enforcement.Core.ToolManifest.Load(path);
-
     /// <summary>Only approved tools with an HTTP binding get a route; everything else is 404 at the proxy.</summary>
     public static IReadOnlyList<RouteConfig> Routes(IEnumerable<ToolDescriptor> tools) => tools
         .Where(t => t.Http is not null && t.Status == LifecycleStatus.Approved)
@@ -32,18 +30,23 @@ public static partial class ToolRoutes
         })
         .ToList();
 
-    public static IReadOnlyList<ClusterConfig> Clusters(IReadOnlyList<RouteConfig> routes, IConfiguration clusters) => routes
-        .Select(r => r.ClusterId!)
-        .Distinct()
-        .Select(id => new ClusterConfig
+    /// <summary>
+    /// One cluster per upstream named by a route. Routes whose cluster has no address configured are dropped (and
+    /// reported), so a tool registered for an upstream this proxy does not know is 404 rather than a broken config.
+    /// </summary>
+    public static (IReadOnlyList<RouteConfig> Routes, IReadOnlyList<ClusterConfig> Clusters, IReadOnlyList<string> Skipped) Build(
+        IEnumerable<ToolDescriptor> tools, IConfiguration clusters)
+    {
+        var all = Routes(tools);
+        var routes = all.Where(r => !string.IsNullOrWhiteSpace(clusters[r.ClusterId!])).ToList();
+        var skipped = all.Except(routes).Select(r => $"{r.RouteId} (cluster {r.ClusterId})").ToList();
+        var clusterConfigs = routes.Select(r => r.ClusterId!).Distinct().Select(id => new ClusterConfig
         {
             ClusterId = id,
-            Destinations = new Dictionary<string, DestinationConfig>
-            {
-                ["primary"] = new() { Address = clusters[id] ?? throw new InvalidOperationException($"Proxy:Clusters:{id} is not configured.") }
-            }
-        })
-        .ToList();
+            Destinations = new Dictionary<string, DestinationConfig> { ["primary"] = new() { Address = clusters[id]! } }
+        }).ToList();
+        return (routes, clusterConfigs, skipped);
+    }
 
     public static IEnumerable<string> RouteParameters(string template) =>
         RouteParameterPattern().Matches(template).Select(m => m.Groups[1].Value);

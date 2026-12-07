@@ -27,7 +27,8 @@ jobs:
         run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build
 
   integration:
-    # STS and PDP in-process against real Keycloak and OpenFGA containers (Testcontainers; the runner has Docker).
+    # STS and PDP in-process against real Keycloak and OpenFGA containers, and the registry API against
+    # PostgreSQL (Testcontainers; the runner has Docker).
     needs: build-test
     runs-on: ubuntu-latest
     steps:
@@ -37,6 +38,8 @@ jobs:
           global-json-file: global.json
       - name: Integration tests
         run: dotnet test --project tests/DecisionGateway.IntegrationTests -c Release
+      - name: Registry tests (lifecycle rules, live client, API against PostgreSQL)
+        run: dotnet test --project tests/DecisionGateway.Registry.Tests -c Release
 
   end-to-end:
     needs: build-test

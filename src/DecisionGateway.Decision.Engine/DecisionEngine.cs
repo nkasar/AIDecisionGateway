@@ -129,7 +129,9 @@ public sealed class DecisionEngine(
     /// <summary>
     /// Shadow mode lets a call through that enforcement would stop, so a new tool or agent can be watched
     /// before it is enforced. It never overrides the kill switch, engine failures or a missing tool, and
-    /// both the tool and the calling agent must be known (unknown callers are always enforced).
+    /// both the tool and the calling agent must be known (unknown callers are always enforced). Nor does it override
+    /// the registry lifecycle: a suspended, retired or not yet approved tool or agent is denied even in shadow mode
+    /// (otherwise suspending a shadowed agent would change nothing, and an unreviewed switch to Shadow would apply).
     /// </summary>
     internal static bool IsShadowed(DecisionContext ctx, DecisionOutcome outcome, IReadOnlyList<Reason> reasons)
     {
@@ -137,7 +139,8 @@ public sealed class DecisionEngine(
         if (ctx.Tool is null || ctx.Agent is null) return false;
         if (ctx.Tool.Enforcement != EnforcementMode.Shadow && ctx.Agent.Enforcement != EnforcementMode.Shadow) return false;
         return !reasons.Any(r => r.Code.StartsWith("KILLSWITCH.", StringComparison.Ordinal) ||
-                                 r.Code.StartsWith("ENGINE.", StringComparison.Ordinal));
+                                 r.Code.StartsWith("ENGINE.", StringComparison.Ordinal) ||
+                                 r.Code is "REQUEST.TOOL_NOT_APPROVED" or "PRINCIPAL.AGENT_NOT_APPROVED");
     }
 
     private static void AddDefaultObligations(DecisionContext ctx, DecisionOutcome outcome)

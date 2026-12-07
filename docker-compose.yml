@@ -2,6 +2,7 @@
 # the gateway proxy (enforcement point) and two mock tool APIs. The tool APIs sit on an internal network with no published
 # ports: agents can reach them only through the proxy, and they accept only gateway tool tokens.
 #   docker compose up --build
+# The agent and tool registry keeps its data in PostgreSQL (registrydb) in both variants.
 # Durable variant (PostgreSQL audit + OpenFGA store, Redis kill switch + L2 cache):
 #   docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build
 #
@@ -37,6 +38,7 @@ services:
       # Tokens carry iss=http://localhost:8081/realms/gateway however Keycloak is reached;
       # services inside the network fetch keys from http://keycloak:8080.
       KC_HOSTNAME: http://localhost:8081
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       KC_HEALTH_ENABLED: "true"
     volumes:
       - ./deploy/keycloak/gateway-realm.json:/opt/keycloak/data/import/gateway-realm.json:ro
@@ -65,6 +67,45 @@ services:
       - "18080:8080"   # OpenFGA HTTP API, for inspection with the fga CLI
     restart: unless-stopped
 
+  # Agent and tool registry database (DEVELOPMENT ONLY password). The durable overlay adds the audit log and
+  # OpenFGA's store to the same server (deploy/postgres/init.sql creates their databases).
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: dev-only-password
+      POSTGRES_DB: registrydb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d registrydb"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # Agent and tool registry (P1.8): agents, tools, grants, versions, change log. Seeds itself from
+  # policies/manifests on first start. Every gateway service follows it live (GET /v1/snapshot every 2 s).
+  registry:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.Registry.Api/Dockerfile
+    image: decision-gateway/registry:dev
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: registry
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__registrydb: Host=postgres;Port=5432;Database=registrydb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable
+      Registry__Auth__Users__MetadataAddress: http://keycloak:8080/realms/gateway/.well-known/openid-configuration
+      Registry__Auth__Services__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+    ports:
+      - "5500:8080"   # registry API (admin UI and scripts)
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
   sts:
     build:
       context: .
@@ -77,6 +118,9 @@ services:
       Sts__TrustedIssuers__0__Issuer: http://localhost:8081/realms/gateway
       Sts__TrustedIssuers__0__JwksUri: http://keycloak:8080/realms/gateway/protocol/openid-connect/certs
       Sts__TrustedIssuers__0__Audience: agent-apps
+      # Agent clients get tokens only while the registry lists them as Approved.
+      Gateway__Registry__Provider: Http
+      Gateway__Registry__Url: http://registry:8080
     volumes:
       - sts-keys:/keys   # signing keys survive container re-creation
     networks: [ default, tools ]   # tool APIs fetch its signing keys
@@ -99,11 +143,17 @@ services:
       Gateway__OpenFga__ApiUrl: http://openfga:8080
       Gateway__Audit__Provider: InMemory
       Gateway__KillSwitch__Provider: InMemory
+      Gateway__Registry__Provider: Http
+      Gateway__Registry__Url: http://registry:8080
+      Gateway__Registry__TokenUrl: http://sts:8080/connect/token
+      Gateway__Registry__ClientId: pdp
+      Gateway__Registry__ClientSecret: dev-only-pdp-secret   # throwaway test value
     ports:
       - "5200:8080"
     depends_on:
       - sts
       - openfga
+      - registry
     restart: unless-stopped
 
   proxy:
@@ -118,6 +168,11 @@ services:
       Gateway__Enforcement__PdpUrl: http://pdp:8080
       Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
       Gateway__Enforcement__ClientSecret: dev-only-gateway-proxy-secret   # throwaway test value
+      Gateway__Registry__Provider: Http
+      Gateway__Registry__Url: http://registry:8080
+      Gateway__Registry__TokenUrl: http://sts:8080/connect/token
+      Gateway__Registry__ClientId: gateway-proxy
+      Gateway__Registry__ClientSecret: dev-only-gateway-proxy-secret   # throwaway test value
       Proxy__Clusters__invoices-api: http://invoices-api:8080
       Proxy__Clusters__tickets-api: http://tickets-api:8080
     networks: [ default, tools ]
@@ -126,6 +181,7 @@ services:
     depends_on:
       - pdp
       - sts
+      - registry
       - invoices-api
       - tickets-api
     restart: unless-stopped
@@ -175,6 +231,11 @@ services:
       Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
       Gateway__Enforcement__ClientId: gateway-mcp-proxy
       Gateway__Enforcement__ClientSecret: dev-only-gateway-mcp-proxy-secret   # throwaway test value
+      Gateway__Registry__Provider: Http
+      Gateway__Registry__Url: http://registry:8080
+      Gateway__Registry__TokenUrl: http://sts:8080/connect/token
+      Gateway__Registry__ClientId: gateway-mcp-proxy
+      Gateway__Registry__ClientSecret: dev-only-gateway-mcp-proxy-secret   # throwaway test value
       McpProxy__Servers__payments-mcp: http://payments-mcp:8080/mcp
       McpProxy__Servers__email-mcp: http://email-mcp:8080/mcp
       McpProxy__PublicResource: http://localhost:5400/mcp
@@ -184,6 +245,7 @@ services:
     depends_on:
       - pdp
       - sts
+      - registry
       - payments-mcp
       - email-mcp
     restart: unless-stopped
@@ -246,3 +308,4 @@ networks:
 
 volumes:
   sts-keys:
+  pgdata:

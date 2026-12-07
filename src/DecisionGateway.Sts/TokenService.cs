@@ -1,5 +1,7 @@
+using System.Diagnostics.Metrics;
 using System.Security.Cryptography;
 using System.Text;
+using DecisionGateway.Abstractions;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
@@ -37,14 +39,56 @@ public sealed partial class TokenService
     private readonly ExternalIssuers? _external;
     private readonly JsonWebTokenHandler _handler = new();
     private readonly TimeProvider _clock;
+    private readonly IRegistry? _registry;
+    private readonly IRegistryChangeFeed? _feed;
+    private readonly Counter<long>? _refusals;
 
-    public TokenService(IOptions<StsOptions> options, SigningKeyStore keys, TimeProvider clock, ExternalIssuers? external = null)
+    public TokenService(IOptions<StsOptions> options, SigningKeyStore keys, TimeProvider clock, ExternalIssuers? external = null,
+                        IRegistry? registry = null, IRegistryChangeFeed? feed = null, IMeterFactory? meters = null)
     {
         _options = options.Value;
         _keys = keys;
         _clock = clock;
         _external = external;
+        _registry = registry;
+        _feed = feed;
+        _refusals = meters?.Create("DecisionGateway.Sts").CreateCounter<long>("gateway.sts.refusals", description: "Token requests refused because the agent is not registered or not approved");
     }
+
+    /// <summary>
+    /// The agent a client acts as, or null for clients that are not agents (enforcement points, services, admins):
+    /// a subject <c>agent:x</c>, or no subject on a client that is not an enforcement point.
+    /// </summary>
+    public static string? AgentIdOf(StsClient client) => client.Subject switch
+    {
+        null => client.GrantTypes.Contains("tool-token") ? null : client.ClientId,
+        var s when s.StartsWith("agent:", StringComparison.Ordinal) => s["agent:".Length..],
+        _ => null
+    };
+
+    /// <summary>
+    /// "No token for unregistered or unapproved agents": with a registry configured, an agent client gets a token
+    /// only while the registry lists it as Approved. Suspending or retiring it stops new tokens within one poll.
+    /// </summary>
+    public async Task CheckAgentAsync(StsClient client, CancellationToken ct = default)
+    {
+        if (_registry is null || AgentIdOf(client) is not { } agentId) return;
+        if (_feed is { IsLoaded: false })
+            throw new TokenError("temporarily_unavailable", "The agent registry is not available yet; try again shortly.");
+        var agent = await _registry.GetAgentAsync(agentId, ct);
+        if (agent is { Status: LifecycleStatus.Approved }) return;
+        var reason = agent is null ? "not_registered" : agent.Status.ToString();
+        _refusals?.Add(1, new KeyValuePair<string, object?>("agent", agentId), new KeyValuePair<string, object?>("reason", reason));
+        throw new TokenError("unauthorized_client", agent is null
+            ? $"Agent '{agentId}' is not registered in the agent registry."
+            : $"Agent '{agentId}' is {agent.Status} in the agent registry.");
+    }
+
+    /// <summary>A token this STS issues to itself for a service audience (e.g. reading the registry).</summary>
+    public TokenResult SelfToken(string audience, string scope) => Issue(new Dictionary<string, object>
+    {
+        ["sub"] = "service:sts", ["client_id"] = "sts", ["scope"] = scope, ["tid"] = _options.Tenant
+    }, audience, scope, Lifetime);
 
     public object Jwks() => _keys.Jwks();
 
@@ -78,6 +122,19 @@ public sealed partial class TokenService
     {
         if (!client.GrantTypes.Contains("client_credentials"))
             throw new TokenError("unauthorized_client", "Client may not use client_credentials.");
+        if (!string.IsNullOrWhiteSpace(audience) && client.ServiceAudiences.Contains(audience)
+            && _options.ServiceAudiences.TryGetValue(audience, out var serviceScopes))
+        {
+            // A gateway service calling another (e.g. reading the registry): its own identity, that audience's scopes only.
+            var granted = Narrow(requestedScope, serviceScopes);
+            return Issue(new Dictionary<string, object>
+            {
+                ["sub"] = client.Subject ?? $"service:{client.ClientId}",
+                ["client_id"] = client.ClientId,
+                ["scope"] = granted,
+                ["tid"] = _options.Tenant
+            }, audience, granted, Lifetime);
+        }
         if (!string.IsNullOrWhiteSpace(audience))
         {
             // An enforcement point reading a tool server's catalogue (e.g. MCP tools/list). The token carries
