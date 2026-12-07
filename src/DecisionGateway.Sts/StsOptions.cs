@@ -10,23 +10,56 @@ public sealed class StsOptions
     /// <summary>Audience of delegated / agent tokens: the decision gateway.</summary>
     public string GatewayAudience { get; set; } = "decision-gateway";
 
-    /// <summary>Audience of user sign-in tokens handed to agent apps (the subject_token in token exchange).</summary>
+    /// <summary>Audience of user tokens this STS issues itself (dev login only).</summary>
     public string UserTokenAudience { get; set; } = "agent-apps";
 
     public int TokenLifetimeMinutes { get; set; } = 10;
+
+    /// <summary>Upper bound for downstream tool tokens.</summary>
+    public int ToolTokenLifetimeSeconds { get; set; } = 60;
+
     public string Tenant { get; set; } = "contoso";
 
-    /// <summary>Stand-in for OIDC sign-in in the walking skeleton. Never enable outside local development.</summary>
+    /// <summary>
+    /// Folder holding RSA signing keys as PEM files. Keys survive restarts and the JWKS publishes the
+    /// current and previous keys. Empty = an ephemeral in-memory key (tests).
+    /// </summary>
+    public string? KeysPath { get; set; }
+
+    /// <summary>Create a new signing key at startup when the newest one is older than this.</summary>
+    public int KeyRotationDays { get; set; } = 30;
+
+    /// <summary>Stand-in for OIDC sign-in, for unit tests and offline runs only. Never enable outside local development.</summary>
     public bool EnableDevLogin { get; set; }
+
+    /// <summary>Identity providers whose user tokens may be exchanged (e.g. Keycloak, Entra ID).</summary>
+    public List<TrustedIssuer> TrustedIssuers { get; set; } = [];
 
     public List<StsUser> Users { get; set; } = [];
     public List<StsClient> Clients { get; set; } = [];
+}
+
+/// <summary>An external OIDC provider whose access tokens can be the subject_token of a token exchange.</summary>
+public sealed class TrustedIssuer
+{
+    public required string Issuer { get; set; }
+
+    /// <summary>Where to fetch signing keys. May differ from the issuer host (e.g. inside a container network).</summary>
+    public required string JwksUri { get; set; }
+
+    /// <summary>Required audience of the user token.</summary>
+    public string Audience { get; set; } = "agent-apps";
+
+    public string UsernameClaim { get; set; } = "preferred_username";
+    public string GroupsClaim { get; set; } = "groups";
+    public string? Tenant { get; set; }
 }
 
 public sealed class StsUser
 {
     public required string Username { get; set; }
     public List<string> Scopes { get; set; } = [];
+    public List<string> Groups { get; set; } = [];
 }
 
 public sealed class StsClient
@@ -34,10 +67,13 @@ public sealed class StsClient
     public required string ClientId { get; set; }
     public required string ClientSecret { get; set; }
 
-    /// <summary><c>client_credentials</c> and/or <c>token-exchange</c>.</summary>
+    /// <summary><c>client_credentials</c>, <c>token-exchange</c> and/or <c>tool-token</c> (enforcement points only).</summary>
     public List<string> GrantTypes { get; set; } = [];
     public List<string> Scopes { get; set; } = [];
 
     /// <summary>FGA-style subject for client-credentials tokens, e.g. <c>agent:report-bot</c>.</summary>
     public string? Subject { get; set; }
+
+    /// <summary>For <c>tool-token</c> clients: tool audiences this enforcement point may mint tokens for.</summary>
+    public List<string> AllowedAudiences { get; set; } = [];
 }

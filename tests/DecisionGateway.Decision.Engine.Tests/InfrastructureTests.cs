@@ -67,16 +67,24 @@ public sealed class ModelAndPrincipalTests
 
 public sealed class TokenServiceTests
 {
-    private static TokenService Sts() => new(Options.Create(new StsOptions
+    internal static StsOptions Options_(string? keysPath = null) => new()
     {
-        Users = [new StsUser { Username = "alice", Scopes = ["invoices.read", "payments.pay", "kb.search"] }],
+        KeysPath = keysPath,
+        Users = [new StsUser { Username = "alice", Groups = ["finance"], Scopes = ["invoices.read", "payments.pay", "kb.search"] }],
         Clients =
         [
             new StsClient { ClientId = "invoice-assistant", ClientSecret = "s1", GrantTypes = ["token-exchange"], Scopes = ["invoices.read", "payments.pay", "email.send"] },
             new StsClient { ClientId = "support-copilot", ClientSecret = "s2", GrantTypes = ["token-exchange"], Scopes = ["invoices.read", "kb.search"] },
-            new StsClient { ClientId = "report-bot", ClientSecret = "s3", GrantTypes = ["client_credentials"], Scopes = ["invoices.read"], Subject = "agent:report-bot" }
+            new StsClient { ClientId = "report-bot", ClientSecret = "s3", GrantTypes = ["client_credentials"], Scopes = ["invoices.read"], Subject = "agent:report-bot" },
+            new StsClient { ClientId = "gateway-proxy", ClientSecret = "s4", GrantTypes = ["tool-token"], AllowedAudiences = ["tool:invoices-api"] }
         ]
-    }), TimeProvider.System);
+    };
+
+    internal static TokenService Sts(StsOptions? options = null, ExternalIssuers? external = null)
+    {
+        var o = Options.Create(options ?? Options_());
+        return new TokenService(o, new SigningKeyStore(o), TimeProvider.System, external);
+    }
 
     [Fact]
     public async Task Token_exchange_adds_actor_and_narrows_scopes()

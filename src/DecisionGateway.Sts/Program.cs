@@ -5,12 +5,16 @@ var builder = WebApplication.CreateBuilder(args);
 builder.AddServiceDefaults();
 builder.Services.Configure<StsOptions>(builder.Configuration.GetSection(StsOptions.Section));
 builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddHttpClient("jwks", c => c.Timeout = TimeSpan.FromSeconds(5));
+builder.Services.AddSingleton<SigningKeyStore>();
+builder.Services.AddSingleton<ExternalIssuers>();
 builder.Services.AddSingleton<TokenService>();
 
 var app = builder.Build();
 app.MapDefaultEndpoints();
 
 var opts = app.Services.GetRequiredService<IOptions<StsOptions>>().Value;
+app.Services.GetRequiredService<SigningKeyStore>(); // load or create keys at startup, not on the first request
 if (opts.EnableDevLogin && !app.Environment.IsDevelopment())
     throw new InvalidOperationException("Sts:EnableDevLogin is only allowed in the Development environment.");
 
@@ -40,6 +44,9 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens) =>
         var result = form["grant_type"].ToString() switch
         {
             "client_credentials" => tokens.ClientCredentials(client, form["scope"]),
+            TokenService.TokenExchangeGrant when !string.IsNullOrEmpty(form["audience"]) =>
+                await tokens.ToolTokenAsync(client, form["subject_token"], form["subject_token_type"], form["audience"], form["scope"],
+                    form["decision_id"], int.TryParse(form["ttl"], out var ttl) ? ttl : null),
             TokenService.TokenExchangeGrant => await tokens.ExchangeAsync(client, form["subject_token"], form["subject_token_type"], form["scope"], form["task_id"]),
             _ => throw new TokenError("unsupported_grant_type", "Use client_credentials or token-exchange.")
         };

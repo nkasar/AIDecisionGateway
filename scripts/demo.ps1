@@ -8,11 +8,15 @@
   ./scripts/demo.ps1
 
 .NOTES
-  Uses the throwaway development clients from src/DecisionGateway.Sts/appsettings.Development.json.
+  Uses the throwaway development clients from src/DecisionGateway.Sts/appsettings.Development.json and
+  the throwaway Keycloak users from deploy/keycloak/gateway-realm.json. Users sign in to Keycloak through
+  the dev-only 'demo-cli' password-grant client; -UseDevLogin uses the STS stand-in instead.
 #>
 param(
     [string]$Sts = "http://localhost:5100",
-    [string]$Pdp = "http://localhost:5200"
+    [string]$Pdp = "http://localhost:5200",
+    [string]$Keycloak = "http://localhost:8081/realms/gateway",
+    [switch]$UseDevLogin
 )
 $ErrorActionPreference = "Stop"
 
@@ -25,15 +29,22 @@ $Secrets = @{
 }
 
 function Wait-Ready {
-    foreach ($url in "$Sts/health", "$Pdp/health") {
-        for ($i = 0; $i -lt 60; $i++) {
+    $urls = @("$Sts/health", "$Pdp/health")
+    if (-not $UseDevLogin) { $urls += $Keycloak }
+    foreach ($url in $urls) {
+        for ($i = 0; $i -lt 120; $i++) {
             try { Invoke-RestMethod $url -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep -Seconds 1 }
         }
     }
 }
 
 function Get-UserToken([string]$User) {
-    (Invoke-RestMethod -Method Post "$Sts/dev/login" -ContentType "application/json" -Body (@{ username = $User } | ConvertTo-Json)).access_token
+    if ($UseDevLogin) {
+        return (Invoke-RestMethod -Method Post "$Sts/dev/login" -ContentType "application/json" -Body (@{ username = $User } | ConvertTo-Json)).access_token
+    }
+    # Development-only password grant (Keycloak 'demo-cli' client); real agent apps use authorization code + PKCE.
+    $body = @{ grant_type = "password"; client_id = "demo-cli"; username = $User; password = "dev-only-$User" }
+    (Invoke-RestMethod -Method Post "$Keycloak/protocol/openid-connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
 }
 
 function Get-DelegatedToken([string]$User, [string]$Agent) {
@@ -71,7 +82,8 @@ function Invoke-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtab
 }
 
 Wait-Ready
-Write-Host "Getting tokens from the STS ($Sts)..." -ForegroundColor Cyan
+$idp = if ($UseDevLogin) { "STS dev login" } else { "Keycloak" }
+Write-Host "Signing users in with $idp and exchanging tokens at the STS ($Sts)..." -ForegroundColor Cyan
 $aliceInvoice = Get-DelegatedToken "alice" "invoice-assistant"
 $bobInvoice   = Get-DelegatedToken "bob"   "invoice-assistant"
 $bobSupport   = Get-DelegatedToken "bob"   "support-copilot"

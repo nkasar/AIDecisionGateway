@@ -1,14 +1,37 @@
-# Walking skeleton, all in memory: OpenFGA (memory datastore), Gateway STS and the decision service (PDP).
+# Decision gateway, all in memory: Keycloak (users), OpenFGA (memory datastore), Gateway STS and the decision service (PDP).
 #   docker compose up --build
 # Durable variant (PostgreSQL audit + OpenFGA store, Redis kill switch + L2 cache):
 #   docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build
 #
 # DEVELOPMENT ONLY: services run with ASPNETCORE_ENVIRONMENT=Development, which turns on the STS
 # dev login and the throwaway test clients in src/DecisionGateway.Sts/appsettings.Development.json.
+# Keycloak runs in start-dev mode with throwaway admin and user passwords (deploy/keycloak/gateway-realm.json).
 
 name: decision-gateway
 
 services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: [ "start-dev", "--import-realm" ]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: dev-only-admin
+      # Tokens carry iss=http://localhost:8081/realms/gateway however Keycloak is reached;
+      # services inside the network fetch keys from http://keycloak:8080.
+      KC_HOSTNAME: http://localhost:8081
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./deploy/keycloak/gateway-realm.json:/opt/keycloak/data/import/gateway-realm.json:ro
+    ports:
+      - "8081:8080"   # sign-in pages and admin console (admin / dev-only-admin)
+    healthcheck:
+      test: [ "CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3" ]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+    restart: unless-stopped
+
   openfga:
     image: openfga/openfga:v1.23.0
     command: run
@@ -27,8 +50,15 @@ services:
     image: decision-gateway/sts:dev
     environment:
       ASPNETCORE_ENVIRONMENT: Development
+      Sts__TrustedIssuers__0__Issuer: http://localhost:8081/realms/gateway
+      Sts__TrustedIssuers__0__JwksUri: http://keycloak:8080/realms/gateway/protocol/openid-connect/certs
+      Sts__TrustedIssuers__0__Audience: agent-apps
+    volumes:
+      - sts-keys:/keys   # signing keys survive container re-creation
     ports:
       - "5100:8080"
+    depends_on:
+      - keycloak
     restart: unless-stopped
 
   pdp:
@@ -48,3 +78,6 @@ services:
       - sts
       - openfga
     restart: unless-stopped
+
+volumes:
+  sts-keys:

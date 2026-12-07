@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
@@ -15,42 +16,37 @@ public sealed class TokenError(string error, string description) : Exception(des
 }
 
 /// <summary>
-/// Minimal Gateway STS for the walking skeleton: client credentials for autonomous agents and
-/// RFC 8693 token exchange for agents acting on behalf of a user (adds the <c>act</c> claim).
-/// Production replaces this with Duende IdentityServer or the enterprise IdP.
+/// Gateway STS:
+/// <list type="bullet">
+/// <item>client credentials for autonomous agents;</item>
+/// <item>RFC 8693 token exchange for agents acting for a user, where the user token comes from a trusted
+/// identity provider (Keycloak, Entra ID) or, in development, this STS; adds the nested <c>act</c> claim;</item>
+/// <item>RFC 8693 exchange with an <c>audience</c> parameter for enforcement points: a gateway token becomes a
+/// 60-second token for one downstream tool, bound to the decision that allowed the call.</item>
+/// </list>
+/// Production can replace this with Duende IdentityServer or the enterprise IdP's token exchange.
 /// </summary>
-public sealed class TokenService
+public sealed partial class TokenService
 {
     public const string TokenExchangeGrant = "urn:ietf:params:oauth:grant-type:token-exchange";
     public const string AccessTokenType = "urn:ietf:params:oauth:token-type:access_token";
+    public const string JwtTokenType = "urn:ietf:params:oauth:token-type:jwt";
 
     private readonly StsOptions _options;
-    private readonly RsaSecurityKey _key;
-    private readonly SigningCredentials _credentials;
+    private readonly SigningKeyStore _keys;
+    private readonly ExternalIssuers? _external;
     private readonly JsonWebTokenHandler _handler = new();
     private readonly TimeProvider _clock;
 
-    public TokenService(IOptions<StsOptions> options, TimeProvider clock)
+    public TokenService(IOptions<StsOptions> options, SigningKeyStore keys, TimeProvider clock, ExternalIssuers? external = null)
     {
         _options = options.Value;
+        _keys = keys;
         _clock = clock;
-        // Ephemeral key: tokens die with the process. Persist in Key Vault / HSM beyond Phase 0.
-        _key = new RsaSecurityKey(RSA.Create(2048)) { KeyId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8)) };
-        _credentials = new SigningCredentials(_key, SecurityAlgorithms.RsaSha256);
+        _external = external;
     }
 
-    public object Jwks()
-    {
-        var p = _key.Rsa.ExportParameters(false);
-        return new
-        {
-            keys = new[]
-            {
-                new { kty = "RSA", use = "sig", alg = "RS256", kid = _key.KeyId,
-                      n = Base64UrlEncoder.Encode(p.Modulus), e = Base64UrlEncoder.Encode(p.Exponent) }
-            }
-        };
-    }
+    public object Jwks() => _keys.Jwks();
 
     public StsClient AuthenticateClient(string? clientId, string? clientSecret)
     {
@@ -71,8 +67,9 @@ public sealed class TokenService
         {
             ["sub"] = $"user:{user.Username}",
             ["scope"] = scope,
+            ["groups"] = user.Groups.ToArray(),
             ["tid"] = _options.Tenant
-        }, _options.UserTokenAudience, scope);
+        }, _options.UserTokenAudience, scope, Lifetime);
     }
 
     public TokenResult ClientCredentials(StsClient client, string? requestedScope)
@@ -86,53 +83,149 @@ public sealed class TokenService
             ["client_id"] = client.ClientId,
             ["scope"] = scope,
             ["tid"] = _options.Tenant
-        }, _options.GatewayAudience, scope);
+        }, _options.GatewayAudience, scope, Lifetime);
     }
 
     /// <summary>
-    /// RFC 8693: the calling agent (actor) exchanges a user's token (subject) for a gateway token.
-    /// Granted scope = requested ∩ agent's scopes ∩ subject token's scopes. If the subject token
-    /// already has an actor (agent-to-agent), the chain is nested and can only narrow.
+    /// RFC 8693 with no <c>audience</c>: the calling agent (actor) exchanges a user's token (subject) for a
+    /// gateway token. Granted scope = requested ∩ agent's scopes ∩ subject token's scopes. If the subject
+    /// token already has an actor (agent-to-agent), the chain is nested and can only narrow.
     /// </summary>
     public async Task<TokenResult> ExchangeAsync(StsClient actor, string? subjectToken, string? subjectTokenType, string? requestedScope, string? taskId)
     {
         if (!actor.GrantTypes.Contains("token-exchange"))
             throw new TokenError("unauthorized_client", "Client may not use token exchange.");
-        if (subjectTokenType != AccessTokenType || string.IsNullOrEmpty(subjectToken))
-            throw new TokenError("invalid_request", "subject_token of type access_token is required.");
+        var subject = await ValidateSubjectAsync(subjectToken, subjectTokenType);
 
-        var validation = await _handler.ValidateTokenAsync(subjectToken, new TokenValidationParameters
-        {
-            ValidIssuer = _options.Issuer,
-            ValidAudiences = [_options.UserTokenAudience, _options.GatewayAudience],
-            IssuerSigningKey = _key,
-            ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
-            ClockSkew = TimeSpan.FromSeconds(30)
-        });
-        if (!validation.IsValid) throw new TokenError("invalid_grant", "subject_token is invalid or expired.");
-
-        var subject = (JsonWebToken)validation.SecurityToken;
-        var sub = subject.Subject;
-        if (!sub.StartsWith("user:", StringComparison.Ordinal))
-            throw new TokenError("invalid_grant", "Delegation must start from a user.");
-
-        var subjectScopes = subject.TryGetPayloadValue<string>("scope", out var s) ? s.Split(' ', StringSplitOptions.RemoveEmptyEntries) : [];
-        var scope = Narrow(requestedScope, actor.Scopes.Intersect(subjectScopes).ToList());
-
+        var scope = Narrow(requestedScope, actor.Scopes.Intersect(subject.Scopes).ToList());
         var act = new Dictionary<string, object> { ["sub"] = $"agent:{actor.ClientId}" };
-        if (subject.TryGetPayloadValue<JsonElement>("act", out var previousAct))
+        if (subject.Act is { } previousAct)
             act["act"] = previousAct; // nested chain, current actor outermost
 
         var claims = new Dictionary<string, object>
         {
-            ["sub"] = sub,
+            ["sub"] = subject.Sub,
             ["act"] = act,
             ["client_id"] = actor.ClientId,
             ["scope"] = scope,
-            ["tid"] = subject.TryGetPayloadValue<string>("tid", out var tid) ? tid : _options.Tenant,
+            ["tid"] = subject.Tenant,
             ["task_id"] = string.IsNullOrWhiteSpace(taskId) ? "task_" + Guid.CreateVersion7().ToString("N")[..12] : taskId
         };
-        return Issue(claims, _options.GatewayAudience, scope);
+        if (subject.Groups.Count > 0) claims["groups"] = subject.Groups.ToArray();
+        return Issue(claims, _options.GatewayAudience, scope, Lifetime);
+    }
+
+    /// <summary>
+    /// RFC 8693 with <c>audience</c>: an enforcement point (proxy) that holds a gateway token and a Permit
+    /// for one call exchanges it for a short-lived token only that tool accepts. Tools never see the
+    /// gateway token, so a token stolen from one tool cannot be replayed at another or at the gateway.
+    /// </summary>
+    public async Task<TokenResult> ToolTokenAsync(StsClient pep, string? subjectToken, string? subjectTokenType, string? audience,
+                                                  string? requestedScope, string? decisionId, int? ttlSeconds)
+    {
+        if (!pep.GrantTypes.Contains("tool-token"))
+            throw new TokenError("unauthorized_client", "Client may not mint tool tokens.");
+        if (string.IsNullOrWhiteSpace(audience) || !pep.AllowedAudiences.Contains(audience))
+            throw new TokenError("invalid_target", "Client may not mint tokens for this audience.");
+        if (string.IsNullOrWhiteSpace(decisionId) || !DecisionIdPattern().IsMatch(decisionId))
+            throw new TokenError("invalid_request", "decision_id is required.");
+        if (subjectTokenType != AccessTokenType || string.IsNullOrEmpty(subjectToken))
+            throw new TokenError("invalid_request", "subject_token of type access_token is required.");
+
+        // Only gateway tokens from this STS: user tokens from the IdP must first go through the gateway.
+        var validation = await _handler.ValidateTokenAsync(subjectToken, OwnParameters([_options.GatewayAudience]));
+        if (!validation.IsValid) throw new TokenError("invalid_grant", "subject_token is invalid or expired.");
+        var gw = (JsonWebToken)validation.SecurityToken;
+
+        var subjectScopes = ScopesOf(gw);
+        var scope = string.IsNullOrWhiteSpace(requestedScope) ? string.Join(' ', subjectScopes) : Narrow(requestedScope, subjectScopes);
+        if (scope.Length == 0) throw new TokenError("invalid_scope", "The subject token carries no scope.");
+
+        var claims = new Dictionary<string, object>
+        {
+            ["sub"] = gw.Subject,
+            ["client_id"] = pep.ClientId,
+            ["scope"] = scope,
+            ["decision_id"] = decisionId,
+            ["tid"] = gw.TryGetPayloadValue<string>("tid", out var tid) ? tid : _options.Tenant
+        };
+        if (gw.TryGetPayloadValue<JsonElement>("act", out var act)) claims["act"] = act;
+        if (gw.TryGetPayloadValue<string>("task_id", out var task)) claims["task_id"] = task;
+
+        var max = _options.ToolTokenLifetimeSeconds;
+        var ttl = TimeSpan.FromSeconds(Math.Clamp(ttlSeconds ?? max, 5, max));
+        return Issue(claims, audience, scope, ttl);
+    }
+
+    private sealed record Subject(string Sub, IReadOnlyList<string> Scopes, IReadOnlyList<string> Groups, string Tenant, JsonElement? Act);
+
+    private async Task<Subject> ValidateSubjectAsync(string? token, string? tokenType)
+    {
+        if (tokenType is not (AccessTokenType or JwtTokenType) || string.IsNullOrEmpty(token))
+            throw new TokenError("invalid_request", "subject_token of type access_token is required.");
+
+        string issuer;
+        try { issuer = _handler.ReadJsonWebToken(token).Issuer; }
+        catch (ArgumentException) { throw new TokenError("invalid_grant", "subject_token is not a JWT."); }
+
+        if (issuer == _options.Issuer)
+        {
+            var own = await _handler.ValidateTokenAsync(token, OwnParameters([_options.UserTokenAudience, _options.GatewayAudience]));
+            if (!own.IsValid) throw new TokenError("invalid_grant", "subject_token is invalid or expired.");
+            var jwt = (JsonWebToken)own.SecurityToken;
+            if (!jwt.Subject.StartsWith("user:", StringComparison.Ordinal))
+                throw new TokenError("invalid_grant", "Delegation must start from a user.");
+            return new Subject(jwt.Subject, ScopesOf(jwt), StringsOf(jwt, "groups"),
+                jwt.TryGetPayloadValue<string>("tid", out var t) ? t : _options.Tenant,
+                jwt.TryGetPayloadValue<JsonElement>("act", out var a) ? a : null);
+        }
+
+        var trusted = _external?.Find(issuer) ?? throw new TokenError("invalid_grant", "subject_token issuer is not trusted.");
+        var keys = await _external.GetKeysAsync(trusted, _handler.ReadJsonWebToken(token).Kid);
+        var result = await _handler.ValidateTokenAsync(token, new TokenValidationParameters
+        {
+            ValidIssuer = trusted.Issuer,
+            ValidAudience = trusted.Audience,
+            IssuerSigningKeys = keys,
+            ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+            ClockSkew = TimeSpan.FromSeconds(30)
+        });
+        if (!result.IsValid) throw new TokenError("invalid_grant", "subject_token is invalid or expired.");
+        var ext = (JsonWebToken)result.SecurityToken;
+        if (ext.TryGetPayloadValue<JsonElement>("act", out _))
+            throw new TokenError("invalid_grant", "External tokens may not carry an actor chain.");
+
+        var username = ext.TryGetPayloadValue<string>(trusted.UsernameClaim, out var u) ? u : null;
+        if (string.IsNullOrWhiteSpace(username) || !UsernamePattern().IsMatch(username))
+            throw new TokenError("invalid_grant", $"subject_token has no usable '{trusted.UsernameClaim}' claim.");
+        return new Subject($"user:{username}", ScopesOf(ext), StringsOf(ext, trusted.GroupsClaim),
+            trusted.Tenant ?? _options.Tenant, null);
+    }
+
+    private TokenValidationParameters OwnParameters(IEnumerable<string> audiences) => new()
+    {
+        ValidIssuer = _options.Issuer,
+        ValidAudiences = audiences,
+        IssuerSigningKeys = _keys.All,
+        ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+        ClockSkew = TimeSpan.FromSeconds(30)
+    };
+
+    private TimeSpan Lifetime => TimeSpan.FromMinutes(_options.TokenLifetimeMinutes);
+
+    private static List<string> ScopesOf(JsonWebToken jwt) =>
+        jwt.TryGetPayloadValue<string>("scope", out var s) ? s.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList() : [];
+
+    private static List<string> StringsOf(JsonWebToken jwt, string claim)
+    {
+        if (!jwt.TryGetPayloadValue<JsonElement>(claim, out var e)) return [];
+        var values = e.ValueKind switch
+        {
+            JsonValueKind.Array => e.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!),
+            JsonValueKind.String => [e.GetString()!],
+            _ => []
+        };
+        return values.Select(v => v.TrimStart('/')).Where(v => UsernamePattern().IsMatch(v)).Distinct().ToList();
     }
 
     private static string Narrow(string? requested, IReadOnlyCollection<string> allowed)
@@ -144,10 +237,9 @@ public sealed class TokenService
         return string.Join(' ', granted.Distinct());
     }
 
-    private TokenResult Issue(Dictionary<string, object> claims, string audience, string scope)
+    private TokenResult Issue(Dictionary<string, object> claims, string audience, string scope, TimeSpan lifetime)
     {
         var now = _clock.GetUtcNow().UtcDateTime;
-        var lifetime = TimeSpan.FromMinutes(_options.TokenLifetimeMinutes);
         claims["jti"] = Guid.NewGuid().ToString("N");
         var token = _handler.CreateToken(new SecurityTokenDescriptor
         {
@@ -157,9 +249,16 @@ public sealed class TokenService
             NotBefore = now,
             Expires = now + lifetime,
             Claims = claims,
-            SigningCredentials = _credentials,
+            SigningCredentials = new SigningCredentials(_keys.Current, SecurityAlgorithms.RsaSha256),
             TokenType = "at+jwt"
         });
         return new TokenResult(token, (int)lifetime.TotalSeconds, scope);
     }
+
+    // Identifiers become FGA object ids (user:<name>, group:<name>): no spaces, '#', ':' or '/'.
+    [GeneratedRegex(@"^[A-Za-z0-9._@\-]{1,128}$")]
+    private static partial Regex UsernamePattern();
+
+    [GeneratedRegex(@"^[A-Za-z0-9_\-]{1,64}$")]
+    private static partial Regex DecisionIdPattern();
 }

@@ -26,12 +26,13 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs in 3 users, exchanges tokens for 3 agents, runs 19 scenarios across 5 tools, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 19 scenarios returned the expected decision.`
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 19 scenarios across 5 tools, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 19 scenarios returned the expected decision.`
 
 | Service | URL on your machine |
 |---|---|
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
+| Keycloak (users alice/bob/carol, passwords `dev-only-<name>`; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
 | OpenFGA HTTP API | http://localhost:18080 |
 
 Stop with `docker compose down`.
@@ -77,7 +78,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-25 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and STS token exchange.
+33 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
 
 ## Test data: 3 agents, 5 tools
 
@@ -102,7 +103,8 @@ Change them in `policies/manifests/*.json` (registry) and `policies/fga/tuples.j
 ## Calling it yourself
 
 ```powershell
-$user  = (irm -Method Post http://localhost:5100/dev/login -ContentType application/json -Body '{"username":"alice"}').access_token
+$user  = (irm -Method Post http://localhost:8081/realms/gateway/protocol/openid-connect/token -Body @{
+  grant_type='password'; client_id='demo-cli'; username='alice'; password='dev-only-alice' }).access_token   # dev-only password grant
 $agent = (irm -Method Post http://localhost:5100/connect/token -ContentType application/x-www-form-urlencoded -Body @{
   grant_type='urn:ietf:params:oauth:grant-type:token-exchange'; client_id='invoice-assistant'
   client_secret='dev-only-invoice-assistant-secret'; subject_token=$user
@@ -110,6 +112,8 @@ $agent = (irm -Method Post http://localhost:5100/connect/token -ContentType appl
 irm -Method Post http://localhost:5200/v1/decisions -Headers @{Authorization="Bearer $agent"} -ContentType application/json `
   -Body '{"tool":"payments.pay","arguments":{"invoiceId":"INV-42","amount":1200,"currency":"USD"}}'
 ```
+
+An enforcement point (the `gateway-proxy` client) swaps a gateway token plus a Permit for a 60-second token only one tool accepts: the same token-exchange call with `audience=tool:invoices-api` and `decision_id=<id>`. Tools never see gateway or user tokens.
 
 Admin endpoints (`/v1/killswitch`, `/v1/audit/...`, `/v1/admin/...`) need a token with the `gateway.admin` scope. Get one with the `gateway-admin` client (client credentials).
 
@@ -122,17 +126,17 @@ src/
   DecisionGateway.Decision.Fga     OpenFGA adapter, HybridCache decorator, store/model/tuple bootstrapper
   DecisionGateway.Infrastructure   JSON registry, in-memory/Postgres audit, in-memory/Redis kill switch, cache wiring
   DecisionGateway.Decision.Api     PDP host (JWT validation, endpoints)        + Dockerfile
-  DecisionGateway.Sts              dev Gateway STS (client credentials, RFC 8693) + Dockerfile
+  DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration
-policies/   fga model + seed tuples, agent and tool manifests
+deploy/     Keycloak realm, Postgres init`npolicies/   fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
 tests/      unit tests
 ```
 
-## Deliberate Phase 0 shortcuts
+## Deliberate shortcuts (Phase 0/1)
 
-- **Dev STS instead of a real IdP.** `/dev/login` stands in for OIDC sign-in and works only in Development. Client secrets are throwaway values in `appsettings.Development.json`. The signing key is created fresh each time the STS starts, so restarting it invalidates outstanding tokens. Phase 1 replaces this with Entra ID / Keycloak plus Duende.
+- **Users come from Keycloak; agents from the STS config.** The STS trusts user tokens from the issuers in `Sts:TrustedIssuers` (Keycloak in compose) and maps `preferred_username` to `user:<name>`. Agent client secrets are throwaway values in `appsettings.Development.json`; `/dev/login` remains as an offline stand-in (`demo.ps1 -UseDevLogin`), Development only. Signing keys are PEM files in a volume (`Sts:KeysPath`), rotated every 30 days, not yet in Key Vault / an HSM.
 - **No enforcement proxy yet.** Agents call the PDP directly; the YARP and MCP proxies come in Phase 1.
 - **`RequireApproval` is a decision only.** There is no approval workflow or signed approval grant yet (Phase 2).
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
