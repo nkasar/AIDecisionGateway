@@ -1,7 +1,7 @@
 using DecisionGateway.Abstractions;
 using DecisionGateway.Infrastructure.Audit;
 using DecisionGateway.Infrastructure.KillSwitch;
-using DecisionGateway.Infrastructure.Registry;
+using DecisionGateway.Registry.Client;
 using Microsoft.Extensions.Caching.StackExchangeRedis;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,7 +14,7 @@ namespace DecisionGateway.Infrastructure;
 public static class ServiceCollectionExtensions
 {
     /// <summary>
-    /// Registry, audit store, kill switch and caching, each with an in-memory and a durable provider:
+    /// Registry (<c>Gateway:Registry:Provider</c> = <c>File</c> | <c>Http</c>), audit store, kill switch and caching, each with an in-memory and a durable provider:
     /// <list type="bullet">
     /// <item><c>Gateway:Audit:Provider</c> = <c>InMemory</c> (default) | <c>Postgres</c> (needs <c>ConnectionStrings:auditdb</c>)</item>
     /// <item><c>Gateway:KillSwitch:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
@@ -23,8 +23,7 @@ public static class ServiceCollectionExtensions
     /// </summary>
     public static IServiceCollection AddGatewayInfrastructure(this IServiceCollection services, IConfiguration configuration)
     {
-        services.Configure<RegistryOptions>(configuration.GetSection(RegistryOptions.Section));
-        services.AddSingleton<IRegistry, JsonFileRegistry>();
+        services.AddGatewayRegistry(configuration);
 
         var redisConnection = configuration.GetConnectionString("redis");
         if (!string.IsNullOrWhiteSpace(redisConnection))

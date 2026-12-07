@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Registry providers for gateway services: the live HTTP registry (polls the registry service) and the file registry (git manifests, tests and offline runs).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.Abstractions\DecisionGateway.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />
+    <InternalsVisibleTo Include="DecisionGateway.Registry.Tests" />
+  </ItemGroup>
+</Project>

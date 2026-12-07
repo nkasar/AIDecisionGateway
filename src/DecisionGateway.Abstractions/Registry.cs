@@ -6,7 +6,7 @@ namespace DecisionGateway.Abstractions;
 public enum AgentAutonomy { Delegated, Autonomous }
 
 [JsonConverter(typeof(JsonStringEnumConverter<LifecycleStatus>))]
-public enum LifecycleStatus { Draft, Approved, Suspended, Retired }
+public enum LifecycleStatus { Draft, PendingReview, Approved, Suspended, Retired }
 
 [JsonConverter(typeof(JsonStringEnumConverter<SideEffect>))]
 public enum SideEffect { None, Reversible, Irreversible }
@@ -131,3 +131,22 @@ public interface IRegistry
     ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default);
     ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default);
 }
+
+/// <summary>
+/// Raised by registry providers that can change while the process runs (the HTTP registry polling the registry
+/// service). Consumers that derive state from the registry (FGA grants, proxy routes, MCP catalogue) rebuild on
+/// <see cref="Changed"/>. File-based registries never change.
+/// </summary>
+public interface IRegistryChangeFeed
+{
+    /// <summary>Opaque version of the current snapshot (the registry service's ETag), or <c>file</c>.</summary>
+    string Revision { get; }
+
+    /// <summary>False until the first snapshot has loaded; lookups then find nothing (fail closed).</summary>
+    bool IsLoaded { get; }
+
+    event Action<string>? Changed;
+}
+
+/// <summary>What the registry service publishes at <c>GET /v1/snapshot</c>: everything enforcement needs.</summary>
+public sealed record RegistrySnapshot(string Revision, IReadOnlyList<AgentDescriptor> Agents, IReadOnlyList<ToolDescriptor> Tools);

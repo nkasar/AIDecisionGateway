@@ -5,6 +5,7 @@ using DecisionGateway.Abstractions;
 using DecisionGateway.Decision.Api;
 using DecisionGateway.Decision.Fga;
 using DecisionGateway.Infrastructure.Registry;
+using DecisionGateway.Registry.Client;
 using Json.Schema;
 using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.Extensions.DependencyInjection;

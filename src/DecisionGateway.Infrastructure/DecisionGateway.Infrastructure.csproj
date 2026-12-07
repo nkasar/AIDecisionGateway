@@ -10,6 +10,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DecisionGateway.Abstractions\DecisionGateway.Abstractions.csproj" />
+    <ProjectReference Include="..\DecisionGateway.Registry.Client\DecisionGateway.Registry.Client.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />

@@ -1,0 +1,55 @@
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+
+namespace DecisionGateway.Registry.Client;
+
+/// <summary>
+/// Agent and tool manifests loaded once from the JSON files in git. Used by unit tests, offline runs and as the
+/// registry service's seed. Never changes while the process runs; live changes need the HTTP registry.
+/// </summary>
+public sealed class JsonFileRegistry : IRegistry, IRegistryChangeFeed
+{
+    public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { ReadCommentHandling = JsonCommentHandling.Skip };
+
+    private readonly SnapshotIndex _index;
+
+    public JsonFileRegistry(IOptions<RegistryOptions> options, IHostEnvironment env)
+    {
+        var o = options.Value;
+        var agentsPath = Resolve(env.ContentRootPath, o.AgentsPath);
+        // Enforcement points ship only the tool manifest; an absent agent file is an empty agent list.
+        var agents = File.Exists(agentsPath) ? Load<AgentDescriptor>(agentsPath) : [];
+        _index = new SnapshotIndex("file", agents, Load<ToolDescriptor>(Resolve(env.ContentRootPath, o.ToolsPath)));
+    }
+
+    internal JsonFileRegistry(IEnumerable<AgentDescriptor> agents, IEnumerable<ToolDescriptor> tools) =>
+        _index = new SnapshotIndex("file", agents, tools);
+
+    public string Revision => _index.Revision;
+    public bool IsLoaded => true;
+    public event Action<string>? Changed { add { } remove { } }
+
+    public ValueTask<AgentDescriptor?> GetAgentAsync(string agentId, CancellationToken ct = default) =>
+        ValueTask.FromResult(_index.Agents.GetValueOrDefault(agentId));
+
+    public ValueTask<ToolDescriptor?> GetToolAsync(string toolId, CancellationToken ct = default) =>
+        ValueTask.FromResult(_index.Tools.GetValueOrDefault(toolId));
+
+    public ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.AgentList);
+
+    public ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.ToolList);
+
+    public static string Resolve(string contentRoot, string path) =>
+        Path.IsPathRooted(path) ? path
+            : File.Exists(Path.Combine(contentRoot, path)) ? Path.Combine(contentRoot, path)
+            : Path.Combine(AppContext.BaseDirectory, path);
+
+    public static List<T> Load<T>(string path)
+    {
+        if (!File.Exists(path)) throw new FileNotFoundException($"Manifest file not found: {path}", path);
+        return JsonSerializer.Deserialize<List<T>>(File.ReadAllText(path), Json)
+               ?? throw new InvalidOperationException($"Manifest file is empty: {path}");
+    }
+}

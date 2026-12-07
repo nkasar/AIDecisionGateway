@@ -14,7 +14,7 @@
       "owner": { "type": "string", "pattern": "^group:[a-z0-9-]+$" },
       "riskTier": { "type": "integer", "minimum": 0, "maximum": 3 },
       "sideEffect": { "enum": [ "None", "Reversible", "Irreversible" ] },
-      "status": { "enum": [ "Draft", "Approved", "Suspended", "Retired" ] },
+      "status": { "enum": [ "Draft", "PendingReview", "Approved", "Suspended", "Retired" ] },
       "enforcement": { "enum": [ "Enforce", "Shadow" ] },
       "requiredScopes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]*$" } },
       "requiredArguments": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/argumentName" } },

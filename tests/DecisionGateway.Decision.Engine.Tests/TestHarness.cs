@@ -4,6 +4,7 @@ using DecisionGateway.Decision.Engine;
 using DecisionGateway.Infrastructure.Audit;
 using DecisionGateway.Infrastructure.KillSwitch;
 using DecisionGateway.Infrastructure.Registry;
+using DecisionGateway.Registry.Client;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DecisionGateway.Decision.Engine.Tests;

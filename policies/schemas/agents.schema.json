@@ -14,7 +14,7 @@
       "owner": { "type": "string", "pattern": "^group:[a-z0-9-]+$", "description": "Accountable team." },
       "autonomy": { "enum": [ "Delegated", "Autonomous" ] },
       "riskTier": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Highest tool tier the agent may use." },
-      "status": { "enum": [ "Draft", "Approved", "Suspended", "Retired" ] },
+      "status": { "enum": [ "Draft", "PendingReview", "Approved", "Suspended", "Retired" ] },
       "enforcement": { "enum": [ "Enforce", "Shadow" ] },
       "tools": {
         "type": "array",
