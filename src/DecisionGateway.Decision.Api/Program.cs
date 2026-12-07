@@ -18,9 +18,8 @@ builder.Services.AddProblemDetails();
 
 // ---- Authentication: access tokens from the Gateway STS ----
 var auth = builder.Configuration.GetSection("Gateway:Auth");
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(o =>
-    {
+void ConfigureJwt(JwtBearerOptions o)
+{
         o.MapInboundClaims = false;
         o.MetadataAddress = auth["MetadataAddress"] ?? "http://localhost:5100/.well-known/openid-configuration";
         o.RequireHttpsMetadata = auth.GetValue("RequireHttpsMetadata", true);
@@ -30,6 +29,24 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         o.TokenValidationParameters.ValidAlgorithms = ["RS256"];
         o.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
         o.TokenValidationParameters.NameClaimType = "sub";
+}
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(ConfigureJwt)
+    // An enforcement point (proxy) asking for an agent sends the agent's token as Authorization and its
+    // own token (scope gateway.pep) as X-Pep-Authorization, so the audit records who enforced the call.
+    .AddJwtBearer(PepAuth.Scheme, o =>
+    {
+        ConfigureJwt(o);
+        o.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = m =>
+            {
+                var h = m.Request.Headers[PepAuth.Header].ToString();
+                m.Token = h.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? h[7..].Trim() : null;
+                if (m.Token is null) m.NoResult();
+                return Task.CompletedTask;
+            }
+        };
     });
 builder.Services.AddAuthorizationBuilder()
     .AddPolicy("agent", p => p.RequireAuthenticatedUser().RequireAssertion(c =>
@@ -47,11 +64,25 @@ app.MapDefaultEndpoints();
 app.MapGet("/", () => Results.Ok(new { service = "decision-gateway-pdp", docs = "/openapi/v1.json" }));
 
 // ---- Decisions ----
-app.MapPost("/v1/decisions", async (DecisionRequest request, ClaimsPrincipal user, IDecisionEngine engine, CancellationToken ct) =>
+app.MapPost("/v1/decisions", async (DecisionRequest request, HttpContext http, IDecisionEngine engine, CancellationToken ct) =>
 {
-    var principal = PrincipalFactory.FromClaims(user)!;
-    return Results.Ok(await engine.DecideAsync(request, principal, ct));
+    var (pepOk, pep) = await PepAuth.ResolveAsync(http);
+    if (!pepOk) return PepAuth.Rejected();
+    var principal = PrincipalFactory.FromClaims(http.User)!;
+    return Results.Ok(await engine.DecideAsync(request, principal, pep, ct));
 }).RequireAuthorization("agent").WithName("Decide");
+
+// Several tool calls planned by one agent turn, decided together (results in request order).
+app.MapPost("/v1/decisions:batch", async (BatchDecisionRequest batch, HttpContext http, IDecisionEngine engine, CancellationToken ct) =>
+{
+    if (batch.Requests is not { Count: > 0 and <= BatchDecisionRequest.MaxItems })
+        return Results.BadRequest(new { error = $"requests must hold 1 to {BatchDecisionRequest.MaxItems} items" });
+    var (pepOk, pep) = await PepAuth.ResolveAsync(http);
+    if (!pepOk) return PepAuth.Rejected();
+    var principal = PrincipalFactory.FromClaims(http.User)!;
+    var results = await Task.WhenAll(batch.Requests.Select(r => engine.DecideAsync(r, principal, pep, ct)));
+    return Results.Ok(new { results });
+}).RequireAuthorization("agent").WithName("DecideBatch");
 
 app.MapGet("/v1/whoami", (ClaimsPrincipal user) => Results.Ok(PrincipalFactory.FromClaims(user)))
     .RequireAuthorization();
@@ -92,5 +123,10 @@ app.MapGet("/v1/admin/fga", (FgaState s) => Results.Ok(new { s.Ready, s.StoreId,
 app.Run();
 
 public sealed record KillSwitchRequest(KillSwitchScope Scope, string? Target, string? Reason);
+
+public sealed record BatchDecisionRequest(List<DecisionRequest>? Requests)
+{
+    public const int MaxItems = 50;
+}
 
 public partial class Program;

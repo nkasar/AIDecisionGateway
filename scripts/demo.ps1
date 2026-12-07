@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   End-to-end walk through the decision gateway: sign in -> token exchange -> decision -> audit.
-  Runs 3 agents against 5 tools and prints each decision. Works in Windows PowerShell 5.1 and PowerShell 7.
+  Runs 3 agents against 6 tools (one in shadow mode), a batch, and a call through an enforcement point and prints each decision. Works in Windows PowerShell 5.1 and PowerShell 7.
 
 .EXAMPLE
   docker compose up --build -d
@@ -26,6 +26,7 @@ $Secrets = @{
     "support-copilot"   = "dev-only-support-copilot-secret"
     "report-bot"        = "dev-only-report-bot-secret"
     "gateway-admin"     = "dev-only-gateway-admin-secret"
+    "gateway-proxy"     = "dev-only-gateway-proxy-secret"
 }
 
 function Wait-Ready {
@@ -65,19 +66,26 @@ function Get-AgentToken([string]$Agent) {
 
 $Results = New-Object System.Collections.Generic.List[object]
 
-function Invoke-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Expect) {
-    $body = @{ tool = $Tool; arguments = $Arguments } | ConvertTo-Json -Depth 5
-    $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $body
+function Add-Result([string]$Label, $r, [string]$Expect, [string]$ExpectShadow) {
     $relationship = ($r.stages | Where-Object { $_.stage -eq "Relationship" }).detail
+    $ok = ($r.decision -eq $Expect) -and ("$($r.shadowDecision)" -eq $ExpectShadow)
+    $decision = if ($r.shadowDecision) { "$($r.decision) (shadow: $($r.shadowDecision))" } else { $r.decision }
     $Results.Add([pscustomobject]@{
         Scenario = $Label
-        Decision = $r.decision
-        Expected = $Expect
-        OK       = if ($r.decision -eq $Expect) { "yes" } else { "NO" }
+        Decision = $decision
+        Expected = if ($ExpectShadow) { "$Expect (shadow: $ExpectShadow)" } else { $Expect }
+        OK       = if ($ok) { "yes" } else { "NO" }
         Reason   = $r.reasons[0].code
         FGA      = $relationship
         Ms       = [math]::Round($r.durationMs, 1)
     })
+}
+
+function Invoke-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Expect, [string]$ExpectShadow = "", [hashtable]$Headers = @{}) {
+    $body = @{ tool = $Tool; arguments = $Arguments } | ConvertTo-Json -Depth 5
+    $Headers["Authorization"] = "Bearer $Token"
+    $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers $Headers -ContentType "application/json" -Body $body
+    Add-Result $Label $r $Expect $ExpectShadow
     return $r
 }
 
@@ -90,6 +98,7 @@ $bobSupport   = Get-DelegatedToken "bob"   "support-copilot"
 $carolSupport = Get-DelegatedToken "carol" "support-copilot"
 $reportBot    = Get-AgentToken "report-bot"
 $admin        = Get-AgentToken "gateway-admin"
+$proxy        = Get-AgentToken "gateway-proxy"
 
 Write-Host "Asking the decision service ($Pdp)..." -ForegroundColor Cyan
 # invoice-assistant (delegated, tier 3) for alice (finance)
@@ -113,6 +122,29 @@ Invoke-Decision "report-bot: read INV-42"                        $reportBot    "
 Invoke-Decision "report-bot: read INV-42 again (cached)"         $reportBot    "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
 Invoke-Decision "report-bot: read INV-77 (no access)"            $reportBot    "invoices.get" @{ invoiceId = "INV-77" } "Deny" | Out-Null
 Invoke-Decision "report-bot: pay (tier too low)"                 $reportBot    "payments.pay" @{ invoiceId = "INV-42"; amount = 10; currency = "USD" } "Deny" | Out-Null
+
+# Shadow mode: analytics.query is newly onboarded and has no grants yet; calls go through, the audit shows what would be denied.
+Invoke-Decision "bob/support-copilot: analytics.query (shadow)" $bobSupport "analytics.query" @{ query = "tickets per week" } "Permit" "Deny" | Out-Null
+
+# Batch: three tool calls planned in one agent turn, decided in one round trip.
+$batchBody = @{ requests = @(
+    @{ tool = "invoices.get"; arguments = @{ invoiceId = "INV-42" } },
+    @{ tool = "payments.pay"; arguments = @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } },
+    @{ tool = "kb.search";    arguments = @{ query = "vpn" } }
+) } | ConvertTo-Json -Depth 6
+$batch = Invoke-RestMethod -Method Post "$Pdp/v1/decisions:batch" -Headers @{ Authorization = "Bearer $aliceInvoice" } -ContentType "application/json" -Body $batchBody
+$expectBatch = "Permit", "RequireApproval", "Deny"
+for ($i = 0; $i -lt 3; $i++) { Add-Result ("batch[{0}] alice/invoice-assistant: {1}" -f $i, $batch.results[$i].reasons[0].code) $batch.results[$i] $expectBatch[$i] "" }
+
+# Enforcement point identity: the proxy asks for the agent and is recorded in the audit.
+$viaPep = Invoke-Decision "report-bot via gateway-proxy: read INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit" "" @{ "X-Pep-Authorization" = "Bearer $proxy" }
+$pepRecord = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($viaPep.decisionId)" -Headers @{ Authorization = "Bearer $admin" }
+$pepOk = $pepRecord.enforcementPoint -eq "pep:gateway-proxy"
+$Results.Add([pscustomobject]@{ Scenario = "audit names the PEP"; Decision = "$($pepRecord.enforcementPoint)"; Expected = "pep:gateway-proxy"; OK = $(if ($pepOk) { "yes" } else { "NO" }) })
+$status = 0
+try { Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $reportBot"; "X-Pep-Authorization" = "Bearer $reportBot" } -ContentType "application/json" -Body '{"tool":"kb.search","arguments":{"query":"x"}}' | Out-Null; $status = 200 }
+catch { $status = [int]$_.Exception.Response.StatusCode }
+$Results.Add([pscustomobject]@{ Scenario = "agent token as PEP token is refused"; Decision = "HTTP $status"; Expected = "HTTP 401"; OK = $(if ($status -eq 401) { "yes" } else { "NO" }) })
 
 # Kill switch: stop support-copilot everywhere, then restore it.
 $adminHeaders = @{ Authorization = "Bearer $admin" }

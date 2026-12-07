@@ -61,6 +61,15 @@ public sealed record AuditRecord
     public double DurationMs { get; init; }
     public string? TraceId { get; init; }
     public string? TaskId { get; init; }
+
+    // Added in Phase 1. Omitted when null so records written before them still hash the same.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DecisionOutcome? ShadowDecision { get; init; }
+
+    /// <summary>Enforcement point that asked on the agent's behalf (e.g. <c>pep:gateway-proxy</c>); null when the agent asked directly.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? EnforcementPoint { get; init; }
+
     public string PrevHash { get; init; } = "";
     public string Hash { get; init; } = "";
 }

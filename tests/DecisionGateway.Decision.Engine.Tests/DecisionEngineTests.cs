@@ -212,6 +212,52 @@ public sealed class DecisionEngineTests
         Assert.Equal(DecisionOutcome.Permit, read.Decision);
     }
 
+    [Fact]
+    public async Task Shadow_tool_lets_the_call_through_and_records_what_enforcement_would_do()
+    {
+        var audit = new InMemoryAuditSink();
+        var h = new TestHarness { Audit = audit };
+        h.Fga.Deny.Add("agent:support-copilot allowed_agent tool:analytics.query");
+
+        var r = await h.Engine.DecideAsync(Call("analytics.query", new { query = "select 1" }),
+            Delegated("bob", "support-copilot", "kb.search"), "pep:gateway-proxy", Ct);
+
+        Assert.Equal(DecisionOutcome.Permit, r.Decision);
+        Assert.Equal(DecisionOutcome.Deny, r.ShadowDecision);
+        Assert.Equal("SHADOW.NOT_ENFORCED", r.Reasons[0].Code);
+        Assert.Equal("FGA.RELATIONSHIP_MISSING", r.Reasons[1].Code);
+
+        var stored = (await audit.GetAsync(r.DecisionId, Ct))!;
+        Assert.Equal(DecisionOutcome.Deny, stored.ShadowDecision);
+        Assert.Equal("pep:gateway-proxy", stored.EnforcementPoint);
+        Assert.True((await audit.VerifyAsync(Ct)).Valid);
+    }
+
+    [Fact]
+    public async Task Shadow_mode_never_overrides_the_kill_switch_or_an_unknown_agent()
+    {
+        var h = new TestHarness();
+        var unknown = await h.Engine.DecideAsync(Call("analytics.query", new { query = "x" }), Delegated("bob", "rogue-agent", "kb.search"), Ct);
+        Assert.Equal(DecisionOutcome.Deny, unknown.Decision);
+        Assert.Null(unknown.ShadowDecision);
+
+        await h.KillSwitch.ActivateAsync(new KillSwitchEntry(KillSwitchScope.Tool, "analytics.query", "incident", "user:secops", DateTimeOffset.UtcNow), Ct);
+        var killed = await h.Engine.DecideAsync(Call("analytics.query", new { query = "x" }), Delegated("bob", "support-copilot", "kb.search"), Ct);
+        Assert.Equal(DecisionOutcome.Deny, killed.Decision);
+        Assert.Null(killed.ShadowDecision);
+    }
+
+    [Fact]
+    public void Records_written_before_phase_1_fields_still_verify()
+    {
+        // Phase 0 payloads had no shadowDecision/enforcementPoint; null fields must not change the hash.
+        var sealedRecord = AuditHasher.Seal(Record("d1", DecisionOutcome.Deny), 1, AuditHasher.Genesis);
+        var json = AuditHasher.Serialize(sealedRecord);
+        Assert.DoesNotContain("shadowDecision", json);
+        Assert.DoesNotContain("enforcementPoint", json);
+        Assert.True(AuditHasher.Verify([AuditHasher.Deserialize(json)]).Valid);
+    }
+
     private static AuditRecord Record(string id, DecisionOutcome outcome) => new()
     {
         DecisionId = id, Timestamp = DateTimeOffset.UnixEpoch, Tenant = "t", Subject = "user:a",

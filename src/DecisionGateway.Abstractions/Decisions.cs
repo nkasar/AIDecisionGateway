@@ -46,4 +46,11 @@ public sealed record DecisionResponse
     public IReadOnlyList<StageTrace> Stages { get; init; } = [];
     public double DurationMs { get; init; }
     public string? Resource { get; init; }
+
+    /// <summary>
+    /// Set when the tool or agent is in shadow mode and the real outcome was not a permit: the caller
+    /// gets <see cref="Decision"/> = Permit and this holds what enforcement would have returned.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DecisionOutcome? ShadowDecision { get; init; }
 }

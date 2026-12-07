@@ -21,11 +21,15 @@ public sealed class DecisionEngine(
 
     private readonly IDecisionStage[] _stages = stages.OrderBy(s => s.Order).ToArray();
 
-    public async Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default)
+    public Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default) =>
+        DecideAsync(request, principal, null, ct);
+
+    public async Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, string? enforcementPoint, CancellationToken ct = default)
     {
         using var activity = ActivitySource.StartActivity("gateway.decide");
         activity?.SetTag("gateway.tool", request.Tool);
         activity?.SetTag("gateway.subject", principal.Subject);
+        if (enforcementPoint is not null) activity?.SetTag("gateway.pep", enforcementPoint);
 
         var started = Stopwatch.GetTimestamp();
         var decisionId = "dec_" + Guid.CreateVersion7().ToString("N");
@@ -67,6 +71,13 @@ public sealed class DecisionEngine(
         }
 
         var (outcome, reasons) = Combine(denial, ctx);
+        DecisionOutcome? shadow = null;
+        if (IsShadowed(ctx, outcome, reasons))
+        {
+            shadow = outcome;
+            reasons = [new Reason("SHADOW.NOT_ENFORCED", $"Shadow mode: enforcement would have returned {outcome}."), .. reasons];
+            outcome = DecisionOutcome.Permit;
+        }
         AddDefaultObligations(ctx, outcome);
         if (outcome == DecisionOutcome.Permit && ctx.Obligations.Count > 0)
             outcome = DecisionOutcome.PermitWithObligations;
@@ -79,11 +90,13 @@ public sealed class DecisionEngine(
             Obligations = outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations ? ctx.Obligations : [],
             Stages = traces,
             Resource = ctx.ResourceObject,
-            DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+            DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+            ShadowDecision = shadow
         };
 
-        response = await AuditAsync(response, ctx, ct);
+        response = await AuditAsync(response, ctx, enforcementPoint, ct);
         activity?.SetTag("gateway.decision", response.Decision.ToString());
+        if (response.ShadowDecision is { } sd) activity?.SetTag("gateway.shadow_decision", sd.ToString());
         activity?.SetTag("gateway.decision_id", decisionId);
         return response;
     }
@@ -99,6 +112,20 @@ public sealed class DecisionEngine(
         return (DecisionOutcome.Permit, [new Reason("PERMIT", "All checks passed.")]);
     }
 
+    /// <summary>
+    /// Shadow mode lets a call through that enforcement would stop, so a new tool or agent can be watched
+    /// before it is enforced. It never overrides the kill switch, engine failures or a missing tool, and
+    /// both the tool and the calling agent must be known (unknown callers are always enforced).
+    /// </summary>
+    internal static bool IsShadowed(DecisionContext ctx, DecisionOutcome outcome, IReadOnlyList<Reason> reasons)
+    {
+        if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations) return false;
+        if (ctx.Tool is null || ctx.Agent is null) return false;
+        if (ctx.Tool.Enforcement != EnforcementMode.Shadow && ctx.Agent.Enforcement != EnforcementMode.Shadow) return false;
+        return !reasons.Any(r => r.Code.StartsWith("KILLSWITCH.", StringComparison.Ordinal) ||
+                                 r.Code.StartsWith("ENGINE.", StringComparison.Ordinal));
+    }
+
     private static void AddDefaultObligations(DecisionContext ctx, DecisionOutcome outcome)
     {
         if (ctx.Tool is null || outcome is DecisionOutcome.Deny) return;
@@ -107,7 +134,7 @@ public sealed class DecisionEngine(
         if (ctx.Tool.SideEffect != SideEffect.None) ctx.Obligations.Add(new Obligation("idempotency", "required"));
     }
 
-    private async Task<DecisionResponse> AuditAsync(DecisionResponse response, DecisionContext ctx, CancellationToken ct)
+    private async Task<DecisionResponse> AuditAsync(DecisionResponse response, DecisionContext ctx, string? enforcementPoint, CancellationToken ct)
     {
         var record = new AuditRecord
         {
@@ -125,7 +152,9 @@ public sealed class DecisionEngine(
             Stages = response.Stages,
             DurationMs = response.DurationMs,
             TraceId = ctx.Request.TraceId ?? Activity.Current?.TraceId.ToString(),
-            TaskId = ctx.Principal.TaskId
+            TaskId = ctx.Principal.TaskId,
+            ShadowDecision = response.ShadowDecision,
+            EnforcementPoint = enforcementPoint
         };
 
         try
@@ -142,6 +171,7 @@ public sealed class DecisionEngine(
             return response with
             {
                 Decision = DecisionOutcome.Deny,
+                ShadowDecision = null, // no audit is enforced even in shadow mode
                 Obligations = [],
                 Reasons = [new Reason("AUDIT.UNAVAILABLE", "Decision could not be audited; failing closed for a tier 2+ tool.")]
             };

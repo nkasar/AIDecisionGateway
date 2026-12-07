@@ -41,5 +41,10 @@ public interface IDecisionStage
 
 public interface IDecisionEngine
 {
-    Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default);
+    /// <param name="enforcementPoint">Authenticated PEP asking on the agent's behalf, if any; recorded in the audit.</param>
+    Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, string? enforcementPoint, CancellationToken ct = default);
+
+    /// <summary>A decision asked for by the agent itself (no enforcement point).</summary>
+    Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default) =>
+        DecideAsync(request, principal, null, ct);
 }

@@ -11,6 +11,10 @@ public enum LifecycleStatus { Draft, Approved, Suspended, Retired }
 [JsonConverter(typeof(JsonStringEnumConverter<SideEffect>))]
 public enum SideEffect { None, Reversible, Irreversible }
 
+/// <summary>Shadow: decide and audit, but always let the call through (for onboarding a new tool or agent).</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<EnforcementMode>))]
+public enum EnforcementMode { Enforce, Shadow }
+
 [JsonConverter(typeof(JsonStringEnumConverter<RuleViolation>))]
 public enum RuleViolation { Deny, RequireApproval }
 
@@ -22,6 +26,7 @@ public sealed record AgentDescriptor
     public AgentAutonomy Autonomy { get; init; }
     public int RiskTier { get; init; }
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Draft;
+    public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
 }
 
 /// <summary>Maps tool arguments to the FGA object the call acts on.</summary>
@@ -67,6 +72,7 @@ public sealed record ToolDescriptor
     public ResourceBinding? Resource { get; init; }
     public ArgumentRule[] ArgumentRules { get; init; } = [];
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Approved;
+    public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
 }
 
 public interface IRegistry

@@ -65,5 +65,15 @@
     "argumentRules": [
       { "argument": "to", "type": "emailDomain", "allowed": [ "contoso.com" ], "onViolation": "RequireApproval", "message": "Email outside contoso.com needs human approval." }
     ]
+  },
+  {
+    "id": "analytics.query",
+    "description": "Runs a read-only query on the reporting warehouse. Newly onboarded: in shadow mode until its grants are in place.",
+    "owner": "group:data-platform",
+    "riskTier": 1,
+    "sideEffect": "None",
+    "enforcement": "Shadow",
+    "requiredScopes": [ "kb.search" ],
+    "requiredArguments": [ "query" ]
   }
 ]

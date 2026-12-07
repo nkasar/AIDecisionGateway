@@ -26,7 +26,7 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 19 scenarios across 5 tools, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 19 scenarios returned the expected decision.`
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 26 scenarios across 6 tools (including shadow mode, a batch, and a call through an enforcement point), turns the kill switch on and off, and checks the audit chain. Expected last line: `All 26 scenarios returned the expected decision.`
 
 | Service | URL on your machine |
 |---|---|
@@ -78,9 +78,9 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-33 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
+36 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
 
-## Test data: 3 agents, 5 tools
+## Test data: 3 agents, 6 tools
 
 | Agent | Mode | Tier | Tools granted |
 |---|---|---|---|
@@ -95,6 +95,7 @@ dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 | `tickets.create` | 2 | `can_create_ticket` on the queue; queue must be support or finance |
 | `payments.pay` | 3 | `can_pay` on the invoice, up to the approver's limit; approval over 1,000; hard maximum 25,000 |
 | `email.send` | 3 | approval for recipients outside contoso.com |
+| `analytics.query` | 1 | **shadow mode**: no grants yet, so every call would be denied; calls go through and the audit records `shadowDecision: Deny` |
 
 Users: **alice** (finance; payment limit 5,000 on INV-42), **bob** (support), **carol** (her consent to support-copilot has expired).
 
@@ -112,6 +113,11 @@ $agent = (irm -Method Post http://localhost:5100/connect/token -ContentType appl
 irm -Method Post http://localhost:5200/v1/decisions -Headers @{Authorization="Bearer $agent"} -ContentType application/json `
   -Body '{"tool":"payments.pay","arguments":{"invoiceId":"INV-42","amount":1200,"currency":"USD"}}'
 ```
+
+More decision API:
+- `POST /v1/decisions:batch` with `{"requests": [...]}` (up to 50) decides several planned tool calls in one round trip; results come back in request order.
+- Set `"enforcement": "Shadow"` on a tool or agent manifest to watch it before enforcing: callers get `Permit` plus `shadowDecision`. The kill switch, unknown agents and audit failures are always enforced.
+- An enforcement point sends its own token (scope `gateway.pep`) in `X-Pep-Authorization` next to the agent's token; the audit record names it in `enforcementPoint`.
 
 An enforcement point (the `gateway-proxy` client) swaps a gateway token plus a Permit for a 60-second token only one tool accepts: the same token-exchange call with `audience=tool:invoices-api` and `decision_id=<id>`. Tools never see gateway or user tokens.
 
