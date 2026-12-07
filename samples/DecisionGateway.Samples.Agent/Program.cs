@@ -5,13 +5,28 @@
 //
 // DEVELOPMENT ONLY: uses the throwaway test clients and users from appsettings.Development.json and
 // deploy/keycloak/gateway-realm.json, and Keycloak's dev-only password-grant client 'demo-cli'.
+using System.Diagnostics;
 using System.Net.Http.Json;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using System.Text.Json;
 using DecisionGateway.Samples.Agent;
 using DecisionGateway.Sdk;
 using DecisionGateway.Sdk.ExtensionsAI;
 using Microsoft.Extensions.AI;
 using ModelContextProtocol.Client;
+
+// Tracing: with OTEL_EXPORTER_OTLP_ENDPOINT set (compose sets it), each scenario is one trace that runs
+// agent -> proxy -> PDP -> OpenFGA -> STS -> tool. View it in the Aspire dashboard (http://localhost:18888).
+var agentSource = new ActivitySource("DecisionGateway.Samples.Agent");
+using var tracing = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT") is { Length: > 0 }
+    ? OpenTelemetry.Sdk.CreateTracerProviderBuilder()
+        .ConfigureResource(r => r.AddService(Environment.GetEnvironmentVariable("OTEL_SERVICE_NAME") ?? "sample-agent"))
+        .AddSource(agentSource.Name, GatewayToolGuard.ActivitySource.Name)
+        .AddHttpClientInstrumentation()
+        .AddOtlpExporter()
+        .Build()
+    : null;
 
 var settings = Session.Settings;
 var runId = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
@@ -102,6 +117,8 @@ async Task<JsonElement> Run(Session s, string ask, string tool, Dictionary<strin
     string? callId = null, IEnumerable<AIFunction>? tools = null)
 {
     callId ??= $"call-{Guid.NewGuid():N}";
+    using var scenario = agentSource.StartActivity($"agent {s.Name}: {ask}");
+    scenario?.SetTag("gateway.agent_session", s.Name);
     using var chat = new ScriptedChatClient(new ScriptedCall(tool, args, callId))
         .AsBuilder()
         .UseDecisionGateway(s.Gateway)

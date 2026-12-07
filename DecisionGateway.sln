@@ -47,6 +47,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DecisionGateway.Sdk.Semanti
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DecisionGateway.Samples.Agent", "samples\DecisionGateway.Samples.Agent\DecisionGateway.Samples.Agent.csproj", "{3B1C08FF-9425-42BE-9188-73D745AC7AE4}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DecisionGateway.IntegrationTests", "tests\DecisionGateway.IntegrationTests\DecisionGateway.IntegrationTests.csproj", "{187C121A-AF68-424B-8B18-59EF417D4D8B}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -285,6 +287,18 @@ Global
 		{3B1C08FF-9425-42BE-9188-73D745AC7AE4}.Release|x64.Build.0 = Release|Any CPU
 		{3B1C08FF-9425-42BE-9188-73D745AC7AE4}.Release|x86.ActiveCfg = Release|Any CPU
 		{3B1C08FF-9425-42BE-9188-73D745AC7AE4}.Release|x86.Build.0 = Release|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Debug|x64.Build.0 = Debug|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Debug|x86.Build.0 = Debug|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Release|x64.ActiveCfg = Release|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Release|x64.Build.0 = Release|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Release|x86.ActiveCfg = Release|Any CPU
+		{187C121A-AF68-424B-8B18-59EF417D4D8B}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -309,5 +323,6 @@ Global
 		{2C9FCD16-DD1C-4E35-8DC3-9294E5BDB8DB} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{E68C48DA-32DE-4F78-BD4D-7F4B0E0D1D63} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{3B1C08FF-9425-42BE-9188-73D745AC7AE4} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
+		{187C121A-AF68-424B-8B18-59EF417D4D8B} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 	EndGlobalSection
 EndGlobal

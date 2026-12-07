@@ -19,10 +19,13 @@ public static class ServiceDefaultsExtensions
         builder.Logging.AddOpenTelemetry(o => { o.IncludeFormattedMessage = true; o.IncludeScopes = true; });
 
         builder.Services.AddOpenTelemetry()
-            .WithMetrics(m => m.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddRuntimeInstrumentation())
+            .WithMetrics(m => m
+                .AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddRuntimeInstrumentation()
+                .AddMeter("DecisionGateway.*"))   // decisions, stages, FGA cache, enforcement overhead
             .WithTracing(t => t
                 .AddSource(builder.Environment.ApplicationName)
                 .AddSource("DecisionGateway.*")
+                .AddSource("Experimental.ModelContextProtocol")   // MCP SDK spans (proxy and sample servers)
                 .AddAspNetCoreInstrumentation(o => o.Filter = ctx =>
                     !ctx.Request.Path.StartsWithSegments("/health") && !ctx.Request.Path.StartsWithSegments("/alive"))
                 .AddHttpClientInstrumentation());

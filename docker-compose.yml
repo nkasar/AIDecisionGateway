@@ -11,7 +11,23 @@
 
 name: decision-gateway
 
+# Every .NET service (and OpenFGA) sends traces, metrics and logs to the Aspire dashboard: http://localhost:18888
+x-otel: &otel
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://aspire-dashboard:18889
+  OTEL_METRIC_EXPORT_INTERVAL: "5000"
+
 services:
+  # Traces, metrics and logs (DEVELOPMENT ONLY: no sign-in). Open http://localhost:18888.
+  aspire-dashboard:
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:13.6.5
+    environment:
+      ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+      DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+    networks: [ default, tools ]   # tool services export from the internal network too
+    ports:
+      - "18888:18888"   # dashboard UI
+    restart: unless-stopped
+
   keycloak:
     image: quay.io/keycloak/keycloak:26.8.2
     command: [ "start-dev", "--import-realm" ]
@@ -41,6 +57,10 @@ services:
       OPENFGA_DATASTORE_ENGINE: memory
       OPENFGA_PLAYGROUND_ENABLED: "false"
       OPENFGA_LOG_FORMAT: json
+      OPENFGA_TRACE_ENABLED: "true"
+      OPENFGA_TRACE_OTLP_ENDPOINT: aspire-dashboard:18889
+      OPENFGA_TRACE_OTLP_TLS_ENABLED: "false"
+      OPENFGA_TRACE_SAMPLE_RATIO: "1"
     ports:
       - "18080:8080"   # OpenFGA HTTP API, for inspection with the fga CLI
     restart: unless-stopped
@@ -51,6 +71,8 @@ services:
       dockerfile: src/DecisionGateway.Sts/Dockerfile
     image: decision-gateway/sts:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: sts
       ASPNETCORE_ENVIRONMENT: Development
       Sts__TrustedIssuers__0__Issuer: http://localhost:8081/realms/gateway
       Sts__TrustedIssuers__0__JwksUri: http://keycloak:8080/realms/gateway/protocol/openid-connect/certs
@@ -70,6 +92,8 @@ services:
       dockerfile: src/DecisionGateway.Decision.Api/Dockerfile
     image: decision-gateway/pdp:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: pdp
       ASPNETCORE_ENVIRONMENT: Development
       Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration
       Gateway__OpenFga__ApiUrl: http://openfga:8080
@@ -88,6 +112,8 @@ services:
       dockerfile: src/DecisionGateway.Proxy/Dockerfile
     image: decision-gateway/proxy:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: gateway-proxy
       ASPNETCORE_ENVIRONMENT: Development
       Gateway__Enforcement__PdpUrl: http://pdp:8080
       Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
@@ -110,6 +136,8 @@ services:
       dockerfile: samples/DecisionGateway.Samples.ToolApis/Dockerfile
     image: decision-gateway/sample-tools:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: invoices-api
       Sample__Api: invoices
       Gateway__Tool__Audience: tool:invoices-api
       Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
@@ -123,6 +151,8 @@ services:
       dockerfile: samples/DecisionGateway.Samples.ToolApis/Dockerfile
     image: decision-gateway/sample-tools:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: tickets-api
       Sample__Api: tickets
       Gateway__Tool__Audience: tool:tickets-api
       Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
@@ -136,6 +166,8 @@ services:
       dockerfile: src/DecisionGateway.McpProxy/Dockerfile
     image: decision-gateway/mcp-proxy:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: gateway-mcp-proxy
       ASPNETCORE_ENVIRONMENT: Development
       Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration
       Gateway__Auth__RequireHttpsMetadata: "false"
@@ -162,6 +194,8 @@ services:
       dockerfile: samples/DecisionGateway.Samples.McpServers/Dockerfile
     image: decision-gateway/sample-mcp:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: payments-mcp
       Sample__Server: payments
       Gateway__Tool__Audience: tool:payments-mcp
       Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
@@ -175,6 +209,8 @@ services:
       dockerfile: samples/DecisionGateway.Samples.McpServers/Dockerfile
     image: decision-gateway/sample-mcp:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: email-mcp
       Sample__Server: email
       Gateway__Tool__Audience: tool:email-mcp
       Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
@@ -192,6 +228,8 @@ services:
       dockerfile: samples/DecisionGateway.Samples.Agent/Dockerfile
     image: decision-gateway/sample-agent:dev
     environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: sample-agent
       AGENT_STS_URL: http://sts:8080
       AGENT_PDP_URL: http://pdp:8080
       AGENT_PROXY_URL: http://proxy:8080

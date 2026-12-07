@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <Description>Integration tests: the STS and the decision service in-process (WebApplicationFactory) against real Keycloak and OpenFGA containers (Testcontainers). Needs Docker.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Testcontainers" />
+    <PackageReference Include="Testcontainers.Keycloak" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Both hosts have a top-level Program: aliases keep them apart. -->
+    <ProjectReference Include="..\..\src\DecisionGateway.Decision.Api\DecisionGateway.Decision.Api.csproj" Aliases="pdp" />
+    <ProjectReference Include="..\..\src\DecisionGateway.Sts\DecisionGateway.Sts.csproj" Aliases="sts" />
+    <ProjectReference Include="..\..\src\DecisionGateway.Abstractions\DecisionGateway.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.Decision.Fga\DecisionGateway.Decision.Fga.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.Infrastructure\DecisionGateway.Infrastructure.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="..\..\policies\**\*.json" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\deploy\keycloak\gateway-realm.json" Link="keycloak\gateway-realm.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

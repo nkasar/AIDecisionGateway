@@ -44,8 +44,37 @@ Expected last line: `All 23 agent scenarios behaved as expected.`
 | Gateway STS | http://localhost:5100 |
 | Keycloak (users alice/bob/carol, passwords `dev-only-<name>`; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
 | OpenFGA HTTP API | http://localhost:18080 |
+| Aspire dashboard (traces, metrics, logs; no sign-in, development only) | http://localhost:18888 |
 
 Stop with `docker compose down`.
+
+## Observability
+
+Every service (STS, PDP, both proxies, the sample tools and MCP servers, the sample agent) and OpenFGA send OpenTelemetry to the **Aspire dashboard** in compose. A tool call is **one trace** from the agent to the tool, for example for `payments.pay`:
+
+```
+sample-agent        agent alice/invoice-assistant: pay 500 USD on INV-42
+                    └ gateway.tool_call payments.pay
+gateway-mcp-proxy     └ tools/call payments.pay └ gateway.enforce payments.pay
+pdp                       ├ POST /v1/decisions └ gateway.decide └ gateway.stage KillSwitch ... Relationship ... ArgumentRules
+openfga                   │                                          └ BatchCheck └ ResolveCheck ...
+sts                       ├ POST /connect/token   (60 s tool token)
+payments-mcp              └ POST /mcp └ tools/call pay_invoice
+```
+
+Gateway metrics (dashboard → Metrics):
+
+| Meter | Instrument | Tags |
+|---|---|---|
+| `DecisionGateway.Decision` (pdp) | `gateway.decisions` | outcome, tool, agent, via_pep |
+| | `gateway.decisions.shadowed` ("would deny" in shadow mode) | would_be, tool, agent |
+| | `gateway.decision.duration`, `gateway.decision.stage.duration` (ms) | outcome, tool / stage, stage_result |
+| `DecisionGateway.Fga` (pdp) | `gateway.fga.checks` (cache hit rate) | cache_result: hit, miss, bypass |
+| | `gateway.fga.batch.duration` (ms) | failed |
+| `DecisionGateway.Enforcement` (proxies) | `gateway.enforcement.calls` | pep (http, mcp), tool, result (forwarded or refusal code) |
+| | `gateway.enforcement.overhead` (ms): time added before forwarding | same |
+
+Tool and agent tags only hold registered ids (anything else is `unknown`), so callers can't inflate metric cardinality. Outside compose, set `OTEL_EXPORTER_OTLP_ENDPOINT` to send telemetry anywhere OTLP is accepted; without it nothing is exported. Agents using the SDK get the `DecisionGateway.Sdk` activity source for their side of the trace.
 
 ## How a tool call flows
 
@@ -151,7 +180,15 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-85 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter).
+88 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter).
+
+Integration tests need Docker:
+
+```powershell
+dotnet test --project tests/DecisionGateway.IntegrationTests
+```
+
+They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain. About 40 seconds, most of it Keycloak starting.
 
 ## Test data: 3 agents, 6 tools
 
@@ -231,7 +268,7 @@ samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, 
 deploy/     Keycloak realm, Postgres init
 policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
-tests/      unit tests
+tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration tests with containers (DecisionGateway.IntegrationTests)
 ```
 
 ## Deliberate shortcuts (Phase 0/1)
@@ -242,4 +279,5 @@ tests/      unit tests
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples and syncs agent grants itself. In production the model ships through policy CI/CD and the grant sync runs as a deploy step. Tool owners approve grants by reviewing `agents.json` (add CODEOWNERS per tool owner group).
 - **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.
+- **Telemetry is local and open.** The Aspire dashboard runs without sign-in and keeps data in memory; production would export OTLP to a collector or Azure Monitor. The p99 latency target (under 25 ms with a warm cache) has a histogram (`gateway.enforcement.overhead`) but no load test yet.
 - **The sample agent's model is scripted.** No real LLM is wired in yet; any `IChatClient` drops in. Its users sign in through Keycloak's dev-only password grant, not device code or PKCE. In-process checks (`EnforcedInProcess`) are only as strong as the agent process: use them for tools that live inside the agent, and put real tools behind a proxy.

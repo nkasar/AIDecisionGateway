@@ -87,6 +87,12 @@ public sealed record GatewayToolOutcome(
 /// </summary>
 public sealed class GatewayToolGuard(GatewayAgentClient gateway)
 {
+    /// <summary>
+    /// Spans for agent tool calls. Listen to it (e.g. OpenTelemetry <c>AddSource("DecisionGateway.Sdk")</c>) and
+    /// the trace continues through the proxy, the decision service, OpenFGA, the STS and the tool.
+    /// </summary>
+    public static readonly System.Diagnostics.ActivitySource ActivitySource = new("DecisionGateway.Sdk");
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> InProcessObligations = ["audit.level", "downstream.token.ttl", "idempotency"];
 
@@ -139,7 +145,23 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
             ? GatewayCall.WithIdempotencyKey(GatewayCall.KeyFrom(callId))
             : null;
         var tool = binding?.ToolId ?? toolName;
+        using var span = ActivitySource.StartActivity("gateway.tool_call " + tool, System.Diagnostics.ActivityKind.Client);
+        span?.SetTag("gateway.tool", tool);
+        span?.SetTag("gateway.enforcement", (binding?.Enforcement ?? GatewayEnforcement.Proxy).ToString());
 
+        var outcome = await RunAsync(tool, binding, arguments, invoke, ct);
+        if (span is not null)
+        {
+            var refused = GatewayToolOutcome.TryRead(outcome, out var o);
+            span.SetTag("gateway.result", refused ? o.Status : "ok");
+            if (refused && o.DecisionId is { } id) span.SetTag("gateway.decision_id", id);
+        }
+        return outcome;
+    }
+
+    private async Task<object?> RunAsync(string tool, GatewayToolBinding? binding, IEnumerable<KeyValuePair<string, object?>> arguments,
+        Func<CancellationToken, Task<object?>> invoke, CancellationToken ct)
+    {
         if (binding?.Enforcement == GatewayEnforcement.InProcess && await CheckAsync(tool, arguments, ct) is { } stop)
             return stop.ToJson();
 

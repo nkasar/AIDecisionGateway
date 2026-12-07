@@ -1,0 +1,53 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using DecisionGateway.Abstractions;
+
+namespace DecisionGateway.Decision.Engine;
+
+/// <summary>
+/// Decision metrics (meter <c>DecisionGateway.Decision</c>). Tool and agent tags only carry registered ids
+/// (anything else is <c>unknown</c>), so a caller cannot blow up metric cardinality with made-up names.
+/// </summary>
+public sealed class DecisionMetrics
+{
+    public const string MeterName = "DecisionGateway.Decision";
+
+    private readonly Counter<long> _decisions;
+    private readonly Counter<long> _shadowed;
+    private readonly Histogram<double> _duration;
+    private readonly Histogram<double> _stageDuration;
+
+    public DecisionMetrics(IMeterFactory meters)
+    {
+        var meter = meters.Create(MeterName);
+        _decisions = meter.CreateCounter<long>("gateway.decisions", "{decision}",
+            "Decisions returned, by outcome, tool and agent.");
+        _shadowed = meter.CreateCounter<long>("gateway.decisions.shadowed", "{decision}",
+            "Shadow-mode calls let through that enforcement would have stopped (\"would deny\"), by the outcome enforcement would have returned.");
+        _duration = meter.CreateHistogram<double>("gateway.decision.duration", "ms",
+            "Time to decide, including audit.",
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000] });
+        _stageDuration = meter.CreateHistogram<double>("gateway.decision.stage.duration", "ms",
+            "Time spent in each decision stage.",
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100] });
+    }
+
+    internal void Record(DecisionResponse response, ToolDescriptor? tool, AgentDescriptor? agent, string? enforcementPoint)
+    {
+        var toolTag = tool?.Id ?? "unknown";
+        var agentTag = agent?.Id ?? "unknown";
+        var tags = new TagList
+        {
+            { "gateway.outcome", response.Decision.ToString() },
+            { "gateway.tool", toolTag },
+            { "gateway.agent", agentTag },
+            { "gateway.via_pep", enforcementPoint is not null }
+        };
+        _decisions.Add(1, tags);
+        _duration.Record(response.DurationMs, new TagList { { "gateway.outcome", response.Decision.ToString() }, { "gateway.tool", toolTag } });
+        foreach (var s in response.Stages)
+            _stageDuration.Record(s.DurationMs, new TagList { { "gateway.stage", s.Stage }, { "gateway.stage_result", s.Result } });
+        if (response.ShadowDecision is { } shadow)
+            _shadowed.Add(1, new TagList { { "gateway.would_be", shadow.ToString() }, { "gateway.tool", toolTag }, { "gateway.agent", agentTag } });
+    }
+}

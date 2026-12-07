@@ -42,6 +42,7 @@ public sealed class TestHarness
     public InMemoryKillSwitch KillSwitch { get; } = new();
     public IAuditSink Audit { get; init; } = new InMemoryAuditSink();
     public IRegistry Registry { get; } = LoadRegistry();
+    public DecisionMetrics? Metrics { get; init; }
 
     public DecisionEngine Engine => new(
         [
@@ -52,7 +53,7 @@ public sealed class TestHarness
             new RelationshipStage(Fga),
             new ArgumentRuleStage()
         ],
-        Audit, TimeProvider.System, NullLogger<DecisionEngine>.Instance);
+        Audit, TimeProvider.System, NullLogger<DecisionEngine>.Instance, Metrics);
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
     public static IRegistry LoadRegistry()

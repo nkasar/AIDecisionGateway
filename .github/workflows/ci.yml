@@ -23,8 +23,20 @@ jobs:
         run: dotnet build DecisionGateway.sln --no-restore -c Release
       - name: Validate policy files (schemas, grants, FGA model, seed tuples)
         run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build -- --filter-trait "Category=Policy"
-      - name: Unit tests
+      - name: Unit tests (no Docker needed)
         run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build
+
+  integration:
+    # STS and PDP in-process against real Keycloak and OpenFGA containers (Testcontainers; the runner has Docker).
+    needs: build-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Integration tests
+        run: dotnet test --project tests/DecisionGateway.IntegrationTests -c Release
 
   end-to-end:
     needs: build-test

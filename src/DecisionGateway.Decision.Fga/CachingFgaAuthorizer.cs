@@ -16,7 +16,8 @@ public sealed class CachingFgaAuthorizer(
     IFgaAuthorizer inner,
     HybridCache cache,
     FgaState state,
-    IOptions<OpenFgaOptions> options) : IFgaAuthorizer
+    IOptions<OpenFgaOptions> options,
+    FgaMetrics? metrics = null) : IFgaAuthorizer
 {
     public const string CacheTag = "fga";
 
@@ -34,23 +35,32 @@ public sealed class CachingFgaAuthorizer(
     {
         var results = new FgaCheckResult?[checks.Count];
         var misses = new List<int>();
+        int hits = 0, bypassed = 0;
 
         for (var i = 0; i < checks.Count; i++)
         {
             if (!checks[i].Cacheable || consistency == FgaConsistency.HigherConsistency || !state.Ready)
             {
                 misses.Add(i);
+                bypassed++;
                 continue;
             }
             var hit = await cache.GetOrCreateAsync<CachedCheck?>(
                 Key(checks[i]), _ => ValueTask.FromResult<CachedCheck?>(null), ReadOnly, cancellationToken: ct);
             if (hit is null) misses.Add(i);
-            else results[i] = new FgaCheckResult(checks[i], hit.Allowed, FromCache: true);
+            else { results[i] = new FgaCheckResult(checks[i], hit.Allowed, FromCache: true); hits++; }
         }
+        metrics?.Check("hit", hits);
+        metrics?.Check("bypass", bypassed);
+        metrics?.Check("miss", misses.Count - bypassed);
 
         if (misses.Count > 0)
         {
-            var fresh = await inner.CheckAsync(misses.Select(i => checks[i]).ToList(), consistency, ct);
+            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            IReadOnlyList<FgaCheckResult> fresh;
+            try { fresh = await inner.CheckAsync(misses.Select(i => checks[i]).ToList(), consistency, ct); }
+            catch { metrics?.Batch(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, failed: true); throw; }
+            metrics?.Batch(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, fresh.Any(r => r.Error is not null));
             var ttl = TimeSpan.FromSeconds(Math.Max(1, options.Value.CacheSeconds));
             var entry = new HybridCacheEntryOptions { Expiration = ttl, LocalCacheExpiration = ttl };
             for (var j = 0; j < misses.Count; j++)

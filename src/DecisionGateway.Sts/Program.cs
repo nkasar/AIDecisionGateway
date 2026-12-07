@@ -103,3 +103,6 @@ static (string? Id, string? Secret) ClientAuth(HttpRequest req, IFormCollection 
 }
 
 public sealed record DevLoginRequest(string Username);
+
+// Entry point for integration tests (WebApplicationFactory).
+public partial class Program;

@@ -15,7 +15,8 @@ public sealed class DecisionEngine(
     IEnumerable<IDecisionStage> stages,
     IAuditSink audit,
     TimeProvider clock,
-    ILogger<DecisionEngine> logger) : IDecisionEngine
+    ILogger<DecisionEngine> logger,
+    DecisionMetrics? metrics = null) : IDecisionEngine
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
@@ -41,14 +42,25 @@ public sealed class DecisionEngine(
         {
             var t0 = Stopwatch.GetTimestamp();
             StageResult result;
-            try
+            // One span per stage, so a trace shows where the time went (OpenFGA calls nest under "Relationship").
+            using (var stageSpan = ActivitySource.StartActivity("gateway.stage " + stage.Name))
             {
-                result = await stage.EvaluateAsync(ctx, ct);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger.LogError(ex, "Decision stage {Stage} failed", stage.Name);
-                result = StageResult.Deny("ENGINE.STAGE_ERROR", $"Stage {stage.Name} failed; failing closed.", stage.Name);
+                try
+                {
+                    result = await stage.EvaluateAsync(ctx, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogError(ex, "Decision stage {Stage} failed", stage.Name);
+                    stageSpan?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
+                    result = StageResult.Deny("ENGINE.STAGE_ERROR", $"Stage {stage.Name} failed; failing closed.", stage.Name);
+                }
+                stageSpan?.SetTag("gateway.stage_result", result switch
+                {
+                    StageResult.DenyResult => "deny",
+                    StageResult.EscalateResult e => e.Kind.ToString(),
+                    _ => "pass"
+                });
             }
             var ms = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
@@ -98,6 +110,8 @@ public sealed class DecisionEngine(
         activity?.SetTag("gateway.decision", response.Decision.ToString());
         if (response.ShadowDecision is { } sd) activity?.SetTag("gateway.shadow_decision", sd.ToString());
         activity?.SetTag("gateway.decision_id", decisionId);
+        if (ctx.Agent is not null) activity?.SetTag("gateway.agent", ctx.Agent.Id);
+        metrics?.Record(response, ctx.Tool, ctx.Agent, enforcementPoint);
         return response;
     }
 

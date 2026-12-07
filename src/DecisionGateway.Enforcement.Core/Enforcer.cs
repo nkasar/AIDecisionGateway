@@ -13,8 +13,12 @@ public sealed record EnforcementPlan(int? TokenTtlSeconds, string? IdempotencyKe
 /// <summary>Outcome of enforcement: forward with a tool token, or answer the agent with this status and body.</summary>
 public sealed record EnforcementResult(bool Forward, int StatusCode, object? Body, string? ToolToken, DecisionResponse? Decision)
 {
+    /// <summary>The refusal code (<c>access_denied</c>, <c>approval_required</c>...); null when forwarded.</summary>
+    public string? Error { get; init; }
+
     public static EnforcementResult Stop(int status, string error, string message, DecisionResponse? decision = null) =>
-        new(false, status, new { error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons }, null, decision);
+        new(false, status, new { error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons }, null, decision)
+        { Error = error };
 }
 
 public static partial class Obligations
@@ -128,9 +132,24 @@ public static class Arguments
 /// One enforcement cycle for a tool call: decide, check obligations, mint the downstream token.
 /// Every failure to reach the gateway is a refusal (fail closed).
 /// </summary>
-public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, IOptions<EnforcementOptions> options, ILogger<Enforcer> logger)
+public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, IOptions<EnforcementOptions> options, ILogger<Enforcer> logger,
+    EnforcementMetrics? metrics = null)
 {
     public async Task<EnforcementResult> EnforceAsync(HttpContext http, ToolDescriptor tool, IEnumerable<string> routeParameters)
+    {
+        using var span = EnforcementMetrics.ActivitySource.StartActivity("gateway.enforce " + tool.Id);
+        span?.SetTag("gateway.pep", "http");
+        span?.SetTag("gateway.tool", tool.Id);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var result = await EnforceCoreAsync(http, tool, routeParameters);
+        var outcome = result.Forward ? "forwarded" : result.Error ?? "refused";
+        span?.SetTag("gateway.result", outcome);
+        if (result.Decision is { } d) span?.SetTag("gateway.decision_id", d.DecisionId);
+        metrics?.Record("http", tool.Id, outcome, System.Diagnostics.Stopwatch.GetElapsedTime(started));
+        return result;
+    }
+
+    private async Task<EnforcementResult> EnforceCoreAsync(HttpContext http, ToolDescriptor tool, IEnumerable<string> routeParameters)
     {
         var ct = http.RequestAborted;
         var auth = http.Request.Headers.Authorization.ToString();

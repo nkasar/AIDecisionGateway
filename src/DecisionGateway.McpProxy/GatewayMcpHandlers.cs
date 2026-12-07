@@ -17,7 +17,8 @@ public sealed class GatewayMcpHandlers(
     DecisionClient decisions,
     ToolTokenClient tokens,
     IHttpContextAccessor httpAccessor,
-    ILogger<GatewayMcpHandlers> logger)
+    ILogger<GatewayMcpHandlers> logger,
+    EnforcementMetrics? metrics = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -48,13 +49,39 @@ public sealed class GatewayMcpHandlers(
 
     public async ValueTask<CallToolResult> CallToolAsync(RequestContext<CallToolRequestParams> request, CancellationToken ct)
     {
-        var agentToken = AgentToken();
         var name = request.Params?.Name ?? throw new McpException("Tool name is required.");
+        using var span = EnforcementMetrics.ActivitySource.StartActivity("gateway.enforce " + name);
+        span?.SetTag("gateway.pep", "mcp");
+        var call = new CallTelemetry();
+        var result = await CallCoreAsync(request, name, call, ct);
+        span?.SetTag("gateway.tool", call.Tool);
+        span?.SetTag("gateway.result", call.Outcome);
+        if (call.DecisionId is not null) span?.SetTag("gateway.decision_id", call.DecisionId);
+        metrics?.Record("mcp", call.Tool, call.Outcome, call.Overhead ?? call.Elapsed);
+        return result;
+    }
+
+    /// <summary>What one call did, for metrics: the overhead stops when the upstream call starts.</summary>
+    private sealed class CallTelemetry
+    {
+        private readonly long _started = System.Diagnostics.Stopwatch.GetTimestamp();
+        public string Tool { get; set; } = "unknown";
+        public string Outcome { get; set; } = "refused";
+        public string? DecisionId { get; set; }
+        public TimeSpan? Overhead { get; private set; }
+        public TimeSpan Elapsed => System.Diagnostics.Stopwatch.GetElapsedTime(_started);
+        public void Forwarding() { Overhead = Elapsed; Outcome = "forwarded"; }
+    }
+
+    private async Task<CallToolResult> CallCoreAsync(RequestContext<CallToolRequestParams> request, string name, CallTelemetry call, CancellationToken ct)
+    {
+        var agentToken = AgentToken();
         var entries = await catalog.GetAsync(ct);
         if (!entries.TryGetValue(name, out var entry) || !entry.Offered)
-            return Refused("tool_unavailable", $"Tool '{name}' is not offered by this gateway.");
+            return Refused(call, "tool_unavailable", $"Tool '{name}' is not offered by this gateway.");
+        call.Tool = entry.Tool.Id;
 
-        var args = request.Params.Arguments is { } a
+        var args = request.Params!.Arguments is { } a
             ? a.ToDictionary(kv => kv.Key, kv => kv.Value)
             : new Dictionary<string, JsonElement>();
 
@@ -70,16 +97,18 @@ public sealed class GatewayMcpHandlers(
                 TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString()
             }, ct);
         }
-        catch (AgentUnauthorizedException) { return Refused("invalid_token", "The agent token was not accepted."); }
-        catch (GatewayUnavailableException) { return Refused("gateway_unavailable", "The decision gateway is unavailable; the call was not executed."); }
+        catch (AgentUnauthorizedException) { return Refused(call, "invalid_token", "The agent token was not accepted."); }
+        catch (GatewayUnavailableException) { return Refused(call, "gateway_unavailable", "The decision gateway is unavailable; the call was not executed."); }
+        call.DecisionId = decision.DecisionId;
 
-        if (Outcomes.ForNonPermit(decision) is { } stop) return Refused(stop);
+        if (Outcomes.ForNonPermit(decision) is { } stop) return Refused(call, stop);
         var (plan, failure) = Obligations.Plan(decision, http.Request.Headers);
-        if (failure is not null) return Refused(failure);
+        if (failure is not null) return Refused(call, failure);
 
         try
         {
             var toolToken = await tokens.ExchangeAsync(agentToken, entry.Tool.Mcp!.Audience, decision.DecisionId, plan!.TokenTtlSeconds, ct);
+            call.Forwarding();
             await using var upstream = await catalog.ConnectAsync(entry.Tool.Mcp.Server, toolToken, plan.IdempotencyKey, ct);
             var upstreamArgs = args.ToDictionary(kv => kv.Key, kv => (object?)kv.Value);
             var result = await upstream.CallToolAsync(entry.Tool.Mcp.Tool, upstreamArgs, cancellationToken: ct);
@@ -90,12 +119,25 @@ public sealed class GatewayMcpHandlers(
             result.Meta["io.decisiongateway/decisionId"] = decision.DecisionId;
             return result;
         }
-        catch (GatewayUnavailableException) { return Refused("gateway_unavailable", "Could not obtain a tool token; the call was not executed."); }
+        catch (GatewayUnavailableException) { return Refused(call, "gateway_unavailable", "Could not obtain a tool token; the call was not executed."); }
         catch (Exception ex) when (ex is HttpRequestException or McpException && !ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "Upstream call for {Tool} failed", entry.Tool.Id);
+            call.Outcome = "upstream_error";
             return Refused("upstream_error", $"The tool server failed: {ex.Message}", decision);
         }
+    }
+
+    private static CallToolResult Refused(CallTelemetry call, string error, string message)
+    {
+        call.Outcome = error;
+        return Refused(error, message);
+    }
+
+    private static CallToolResult Refused(CallTelemetry call, EnforcementResult r)
+    {
+        call.Outcome = r.Error ?? "refused";
+        return Refused(r);
     }
 
     private string AgentToken()
