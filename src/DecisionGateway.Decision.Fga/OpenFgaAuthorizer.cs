@@ -25,6 +25,9 @@ public sealed class OpenFgaOptions
 
     /// <summary>How long cacheable (tier 0-1) check results are kept.</summary>
     public int CacheSeconds { get; set; } = 30;
+
+    /// <summary>Make the store's <c>allowed_agent</c> grants match the agent manifests at startup.</summary>
+    public bool SyncAgentGrants { get; set; } = true;
 }
 
 /// <summary>Store and model the PDP is pinned to. Set by the bootstrapper or from configuration.</summary>
@@ -57,6 +60,9 @@ public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILog
                 Relation = c.Relation,
                 Object = c.Object,
                 Context = c.Context,
+                ContextualTuples = c.ContextualTuples is { Count: > 0 } extra
+                    ? new ContextualTupleKeys { TupleKeys = extra.Select(t => new TupleKey { User = t.User, Relation = t.Relation, Object = t.Object }).ToList() }
+                    : null,
                 CorrelationId = i.ToString()
             }).ToList()
         };

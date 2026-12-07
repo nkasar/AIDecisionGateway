@@ -1,21 +1,9 @@
 [
-  { "user": "user:alice", "relation": "member", "object": "group:finance" },
-  { "user": "user:bob",   "relation": "member", "object": "group:support" },
-
   { "user": "user:alice", "relation": "delegator", "object": "agent:invoice-assistant", "condition": { "name": "consent_valid", "context": { "consent_expires": "2099-01-01T00:00:00Z" } } },
   { "user": "user:alice", "relation": "delegator", "object": "agent:support-copilot",   "condition": { "name": "consent_valid", "context": { "consent_expires": "2099-01-01T00:00:00Z" } } },
   { "user": "user:bob",   "relation": "delegator", "object": "agent:invoice-assistant", "condition": { "name": "consent_valid", "context": { "consent_expires": "2099-01-01T00:00:00Z" } } },
   { "user": "user:bob",   "relation": "delegator", "object": "agent:support-copilot",   "condition": { "name": "consent_valid", "context": { "consent_expires": "2099-01-01T00:00:00Z" } } },
   { "user": "user:carol", "relation": "delegator", "object": "agent:support-copilot",   "condition": { "name": "consent_valid", "context": { "consent_expires": "2020-01-01T00:00:00Z" } } },
-
-  { "user": "agent:invoice-assistant", "relation": "allowed_agent", "object": "tool:invoices.get" },
-  { "user": "agent:invoice-assistant", "relation": "allowed_agent", "object": "tool:payments.pay" },
-  { "user": "agent:invoice-assistant", "relation": "allowed_agent", "object": "tool:email.send" },
-  { "user": "agent:support-copilot",   "relation": "allowed_agent", "object": "tool:kb.search" },
-  { "user": "agent:support-copilot",   "relation": "allowed_agent", "object": "tool:tickets.create" },
-  { "user": "agent:support-copilot",   "relation": "allowed_agent", "object": "tool:invoices.get" },
-  { "user": "agent:report-bot",        "relation": "allowed_agent", "object": "tool:kb.search" },
-  { "user": "agent:report-bot",        "relation": "allowed_agent", "object": "tool:invoices.get" },
 
   { "user": "group:finance#member", "relation": "allowed_user", "object": "tool:invoices.get" },
   { "user": "group:finance#member", "relation": "allowed_user", "object": "tool:payments.pay" },

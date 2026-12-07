@@ -17,6 +17,8 @@ namespace DecisionGateway.Decision.Fga;
 public sealed class OpenFgaBootstrapper(
     OpenFgaClient client,
     FgaState state,
+    GrantSync grants,
+    DecisionGateway.Abstractions.IRegistry registry,
     IOptions<OpenFgaOptions> options,
     IHostEnvironment env,
     ILogger<OpenFgaBootstrapper> logger) : BackgroundService
@@ -30,7 +32,11 @@ public sealed class OpenFgaBootstrapper(
         {
             if (o.StoreId is null || o.AuthorizationModelId is null)
                 logger.LogError("OpenFGA bootstrap is off but StoreId/AuthorizationModelId are not configured; all checks will be denied.");
-            else state.Set(o.StoreId, o.AuthorizationModelId);
+            else
+            {
+                if (o.SyncAgentGrants) await SyncGrantsWithRetryAsync(o.StoreId, o.AuthorizationModelId, stoppingToken);
+                state.Set(o.StoreId, o.AuthorizationModelId);
+            }
             return;
         }
 
@@ -91,8 +97,24 @@ public sealed class OpenFgaBootstrapper(
                     f.TupleKey.User, f.TupleKey.Relation, f.TupleKey.Object, f.Error?.Message);
         }
 
+        if (o.SyncAgentGrants)
+            await grants.SyncAsync(storeId, modelId, await registry.ListAgentsAsync(ct), ct);
+
         state.Set(storeId, modelId);
         logger.LogInformation("OpenFGA ready: store {StoreId}, model {ModelId}, {Count} seed tuples", storeId, modelId, tuples.Count);
+    }
+
+    private async Task SyncGrantsWithRetryAsync(string storeId, string modelId, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try { await grants.SyncAsync(storeId, modelId, await registry.ListAgentsAsync(ct), ct); return; }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning("Agent grant sync attempt {Attempt} failed ({Error})", attempt, ex.Message);
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(10, attempt * 2)), ct);
+            }
+        }
     }
 
     private string Resolve(string path) => Path.IsPathRooted(path) ? path

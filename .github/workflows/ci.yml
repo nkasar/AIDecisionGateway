@@ -21,6 +21,8 @@ jobs:
         run: dotnet restore DecisionGateway.sln
       - name: Build
         run: dotnet build DecisionGateway.sln --no-restore -c Release
+      - name: Validate policy files (schemas, grants, FGA model, seed tuples)
+        run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build -- --filter-trait "Category=Policy"
       - name: Unit tests
         run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build
 

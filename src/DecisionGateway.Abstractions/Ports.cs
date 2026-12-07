@@ -6,13 +6,21 @@ namespace DecisionGateway.Abstractions;
 
 public enum FgaConsistency { MinimizeLatency, HigherConsistency }
 
+/// <summary>A relationship tuple, e.g. <c>user:alice member group:finance</c>.</summary>
+public sealed record FgaTuple(string User, string Relation, string Object)
+{
+    public override string ToString() => $"{User} {Relation} {Object}";
+}
+
 /// <param name="Cacheable">May the result be served from cache (low-risk, no time-dependent context).</param>
+/// <param name="ContextualTuples">Facts true for this check only and never stored, e.g. group memberships from the user's token.</param>
 public sealed record FgaCheck(
     string User,
     string Relation,
     string Object,
     IReadOnlyDictionary<string, object>? Context = null,
-    bool Cacheable = false)
+    bool Cacheable = false,
+    IReadOnlyList<FgaTuple>? ContextualTuples = null)
 {
     public override string ToString() => $"{User} {Relation} {Object}";
 }

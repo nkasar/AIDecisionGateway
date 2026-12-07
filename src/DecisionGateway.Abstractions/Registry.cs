@@ -27,6 +27,13 @@ public sealed record AgentDescriptor
     public int RiskTier { get; init; }
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Draft;
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
+
+    /// <summary>
+    /// Tools this agent is granted (OpenFGA <c>agent:x allowed_agent tool:y</c>). The manifest is the source of
+    /// truth: the PDP syncs these grants at startup, adding missing ones and removing any not listed here.
+    /// Only Approved agents get grants.
+    /// </summary>
+    public string[] Tools { get; init; } = [];
 }
 
 /// <summary>Maps tool arguments to the FGA object the call acts on.</summary>

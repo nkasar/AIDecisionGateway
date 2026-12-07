@@ -69,6 +69,10 @@ public sealed class CachingFgaAuthorizer(
         var ctx = c.Context is { Count: > 0 }
             ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(c.Context.OrderBy(k => k.Key)))))[..16]
             : "-";
-        return $"fga:{state.StoreId}:{state.ModelId}:{c.User}|{c.Relation}|{c.Object}|{ctx}";
+        // Contextual tuples change the answer (a user in different groups), so they are part of the key.
+        var tuples = c.ContextualTuples is { Count: > 0 }
+            ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", c.ContextualTuples.Select(t => t.ToString()).Order(StringComparer.Ordinal)))))[..16]
+            : "-";
+        return $"fga:{state.StoreId}:{state.ModelId}:{c.User}|{c.Relation}|{c.Object}|{ctx}|{tuples}";
     }
 }

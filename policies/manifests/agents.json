@@ -5,7 +5,8 @@
     "owner": "group:finance-engineering",
     "autonomy": "Delegated",
     "riskTier": 3,
-    "status": "Approved"
+    "status": "Approved",
+    "tools": [ "invoices.get", "payments.pay", "email.send" ]
   },
   {
     "id": "support-copilot",
@@ -13,7 +14,8 @@
     "owner": "group:support-engineering",
     "autonomy": "Delegated",
     "riskTier": 2,
-    "status": "Approved"
+    "status": "Approved",
+    "tools": [ "kb.search", "tickets.create", "invoices.get" ]
   },
   {
     "id": "report-bot",
@@ -21,6 +23,7 @@
     "owner": "group:data-platform",
     "autonomy": "Autonomous",
     "riskTier": 1,
-    "status": "Approved"
+    "status": "Approved",
+    "tools": [ "kb.search", "invoices.get" ]
   }
 ]

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://decision-gateway.local/schemas/tools.schema.json",
+  "title": "Decision gateway tool manifests",
+  "description": "policies/manifests/tools.json: every tool the gateway decides on, how it is reached, and its rules.",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [ "id", "owner", "riskTier", "sideEffect", "requiredScopes" ],
+    "properties": {
+      "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$" },
+      "description": { "type": "string" },
+      "owner": { "type": "string", "pattern": "^group:[a-z0-9-]+$" },
+      "riskTier": { "type": "integer", "minimum": 0, "maximum": 3 },
+      "sideEffect": { "enum": [ "None", "Reversible", "Irreversible" ] },
+      "status": { "enum": [ "Draft", "Approved", "Suspended", "Retired" ] },
+      "enforcement": { "enum": [ "Enforce", "Shadow" ] },
+      "requiredScopes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]*$" } },
+      "requiredArguments": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/argumentName" } },
+      "resource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "type", "idArgument", "relation" ],
+        "properties": {
+          "type": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$", "description": "OpenFGA type." },
+          "idArgument": { "$ref": "#/$defs/argumentName" },
+          "relation": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+          "conditionArguments": { "type": "object", "additionalProperties": { "$ref": "#/$defs/argumentName" } }
+        }
+      },
+      "argumentRules": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [ "argument", "type" ],
+          "properties": {
+            "argument": { "$ref": "#/$defs/argumentName" },
+            "type": { "enum": [ "number", "string", "emailDomain" ] },
+            "min": { "type": "number" },
+            "max": { "type": "number" },
+            "allowed": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+            "onViolation": { "enum": [ "Deny", "RequireApproval" ] },
+            "message": { "type": "string" }
+          }
+        }
+      },
+      "http": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "cluster", "path", "audience" ],
+        "properties": {
+          "cluster": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "method": { "enum": [ "GET", "POST", "PUT", "PATCH", "DELETE" ] },
+          "path": { "type": "string", "pattern": "^/[A-Za-z0-9_\\-/{}.]*$" },
+          "audience": { "$ref": "#/$defs/audience" }
+        }
+      },
+      "mcp": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [ "server", "tool", "audience", "pin" ],
+        "properties": {
+          "server": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+          "tool": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+          "audience": { "$ref": "#/$defs/audience" },
+          "pin": {
+            "type": [ "string", "null" ],
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "Hash of the reviewed upstream name, description and input schema (see the MCP proxy's GET /). null = not reviewed: the tool is not offered."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "argumentName": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$" },
+    "audience": { "type": "string", "pattern": "^tool:[a-z0-9-]+$" }
+  }
+}

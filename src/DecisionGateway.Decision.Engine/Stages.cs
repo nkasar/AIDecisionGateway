@@ -146,12 +146,17 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
             checks.Add(new FgaCheck(actor, "allowed_agent", toolObj, Cacheable: cacheable));
 
         var principalForResource = p.PrimaryAgent!;
+        // Group membership comes from the user's token on every request instead of being stored in OpenFGA,
+        // so it is exactly as fresh as the identity provider's token.
+        IReadOnlyList<FgaTuple>? membership = p.IsDelegated && p.Groups is { Count: > 0 } groups
+            ? groups.Select(g => new FgaTuple(p.Subject, "member", $"group:{g}")).ToList()
+            : null;
         if (p.IsDelegated)
         {
             // Consent depends on the current time, so it is never cached.
             checks.Add(new FgaCheck(p.Subject, "delegator", p.PrimaryAgent!,
                 new Dictionary<string, object> { ["current_time"] = ctx.Now.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) }));
-            checks.Add(new FgaCheck(p.Subject, "allowed_user", toolObj, Cacheable: cacheable));
+            checks.Add(new FgaCheck(p.Subject, "allowed_user", toolObj, Cacheable: cacheable, ContextualTuples: membership));
             principalForResource = p.Subject;
         }
 
@@ -164,7 +169,7 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
                     condition[param] = v.GetDouble();
             }
             checks.Add(new FgaCheck(principalForResource, binding.Relation, ctx.ResourceObject,
-                condition.Count > 0 ? condition : null, Cacheable: cacheable && condition.Count == 0));
+                condition.Count > 0 ? condition : null, Cacheable: cacheable && condition.Count == 0, ContextualTuples: membership));
         }
         return checks;
     }

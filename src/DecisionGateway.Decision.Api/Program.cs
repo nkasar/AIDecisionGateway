@@ -55,6 +55,22 @@ builder.Services.AddAuthorizationBuilder()
         c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("gateway.admin"))));
 
 var app = builder.Build();
+
+// Refuse to start on inconsistent policy files (the same checks run in CI).
+{
+    var registry = app.Services.GetRequiredService<IRegistry>();
+    var fga = app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<OpenFgaOptions>>().Value;
+    string Policy(string path) => Path.IsPathRooted(path) ? path
+        : File.Exists(Path.Combine(app.Environment.ContentRootPath, path)) ? Path.Combine(app.Environment.ContentRootPath, path)
+        : Path.Combine(AppContext.BaseDirectory, path);
+    var errors = DecisionGateway.Infrastructure.Registry.ManifestValidator.Validate(
+        await registry.ListAgentsAsync(), await registry.ListToolsAsync(),
+        File.ReadAllText(Policy(fga.ModelPath)),
+        fga.Bootstrap ? File.ReadAllText(Policy(fga.TuplesPath)) : null);
+    if (errors.Count > 0)
+        throw new InvalidOperationException("Policy files are invalid:" + Environment.NewLine + " - " + string.Join(Environment.NewLine + " - ", errors));
+}
+
 app.UseExceptionHandler();
 app.UseAuthentication();
 app.UseAuthorization();

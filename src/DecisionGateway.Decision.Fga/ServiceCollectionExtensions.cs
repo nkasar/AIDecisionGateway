@@ -25,6 +25,7 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<HybridCache>(),
             sp.GetRequiredService<FgaState>(),
             sp.GetRequiredService<IOptions<OpenFgaOptions>>()));
+        services.AddSingleton<GrantSync>();
         services.AddHostedService<OpenFgaBootstrapper>();
         return services;
     }

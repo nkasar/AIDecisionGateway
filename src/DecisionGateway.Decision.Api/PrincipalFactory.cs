@@ -21,7 +21,24 @@ public static class PrincipalFactory
             Actors: ParseActorChain(user.FindFirstValue("act")),
             TenantId: user.FindFirstValue("tid") ?? "default",
             Scopes: scopes,
-            TaskId: user.FindFirstValue("task_id"));
+            TaskId: user.FindFirstValue("task_id"),
+            Groups: GroupsOf(user));
+    }
+
+    /// <summary>
+    /// The <c>groups</c> claim (one claim per value). Names become FGA object ids, so anything that could
+    /// smuggle FGA syntax is dropped. Beyond <see cref="GatewayPrincipal.MaxGroups"/> only the first (ordinal order)
+    /// are used: dropping a membership can only remove access, never add it.
+    /// </summary>
+    public static IReadOnlyList<string> GroupsOf(ClaimsPrincipal user)
+    {
+        var groups = user.FindAll("groups").Select(c => c.Value)
+            .Where(g => g.Length is > 0 and <= 128 && g.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.'))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .Take(GatewayPrincipal.MaxGroups)
+            .ToList();
+        return groups;
     }
 
     /// <summary>RFC 8693 <c>act</c>: {"sub":"agent:b","act":{"sub":"agent:a"}} becomes [agent:b, agent:a].</summary>

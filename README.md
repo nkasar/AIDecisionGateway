@@ -112,7 +112,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-54 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
+63 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
 
 ## Test data: 3 agents, 6 tools
 
@@ -131,9 +131,21 @@ dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 | `email.send` | 3 | approval for recipients outside contoso.com |
 | `analytics.query` | 1 | **shadow mode**: no grants yet, so every call would be denied; calls go through and the audit records `shadowDecision: Deny` |
 
-Users: **alice** (finance; payment limit 5,000 on INV-42), **bob** (support), **carol** (her consent to support-copilot has expired).
+Users: **alice** (Keycloak group finance; payment limit 5,000 on INV-42), **bob** (group support), **carol** (no group; her consent to support-copilot has expired).
 
-Change them in `policies/manifests/*.json` (registry) and `policies/fga/tuples.json` (relationships). Keep `policies/fga/model.fga` and `model.json` in step.
+## Who owns which relationships
+
+| Relationship | Source of truth | How it reaches OpenFGA |
+|---|---|---|
+| Agent tool grants (`agent:x allowed_agent tool:y`) | `tools` list in `policies/manifests/agents.json` | The PDP syncs them at startup: missing grants are written, any other `allowed_agent` tuple is **deleted**. Only Approved agents get grants. |
+| User group membership (`user:alice member group:finance`) | the identity provider (Keycloak groups) | Never stored. The `groups` claim travels user token → gateway token, and each check sends it as **contextual tuples**. Membership is as fresh as the token. |
+| Everything else (consent, user grants, invoice and queue rights) | `policies/fga/tuples.json` (seed data for now) | Written at startup. |
+
+Policy files are checked in two layers, in CI (`Validate policy files` step: `dotnet test ... -- --filter-trait "Category=Policy"`) and again by the PDP at startup, which refuses to start on any error:
+- **JSON Schemas** in `policies/schemas/` catch misspelled fields, wrong types, out-of-range tiers and malformed pins.
+- **Cross-file rules** (`ManifestValidator`): grants point at registered tools within the agent's tier; resource types and relations exist in the FGA model; HTTP routes use only declared arguments; one audience per MCP server; seed tuples don't touch `allowed_agent` or user group membership, and reference known tools and agents.
+
+Keep `policies/fga/model.fga` and `model.json` in step.
 
 ## Calling it yourself
 
@@ -174,7 +186,7 @@ src/
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration
 samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers
-deploy/     Keycloak realm, Postgres init`npolicies/   fga model + seed tuples, agent and tool manifests
+deploy/     Keycloak realm, Postgres init`npolicies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
 tests/      unit tests
 ```
@@ -185,5 +197,5 @@ tests/      unit tests
 - **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
 - **`RequireApproval` is a decision only.** There is no approval workflow or signed approval grant yet (Phase 2).
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
-- **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself. In production these come from policy CI/CD and sync workers.
+- **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples and syncs agent grants itself. In production the model ships through policy CI/CD and the grant sync runs as a deploy step. Tool owners approve grants by reviewing `agents.json` (add CODEOWNERS per tool owner group).
 - **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.

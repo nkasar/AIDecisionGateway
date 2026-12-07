@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://decision-gateway.local/schemas/agents.schema.json",
+  "title": "Decision gateway agent manifests",
+  "description": "policies/manifests/agents.json: every agent the gateway knows, and the tools it is granted.",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [ "id", "owner", "autonomy", "riskTier", "status" ],
+    "properties": {
+      "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$", "description": "Agent id; tokens name it agent:<id>." },
+      "description": { "type": "string" },
+      "owner": { "type": "string", "pattern": "^group:[a-z0-9-]+$", "description": "Accountable team." },
+      "autonomy": { "enum": [ "Delegated", "Autonomous" ] },
+      "riskTier": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Highest tool tier the agent may use." },
+      "status": { "enum": [ "Draft", "Approved", "Suspended", "Retired" ] },
+      "enforcement": { "enum": [ "Enforce", "Shadow" ] },
+      "tools": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$" },
+        "description": "Tool grants (allowed_agent). Synced to OpenFGA at startup; tool owners review changes."
+      }
+    }
+  }
+}
