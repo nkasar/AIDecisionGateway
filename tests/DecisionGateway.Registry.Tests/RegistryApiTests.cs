@@ -71,6 +71,18 @@ public sealed class RegistryApiTests(RegistryHost host)
     }
 
     [Fact]
+    public async Task The_requester_may_withdraw_their_own_request()
+    {
+        var request = await Bob.PostAsJsonAsync("/v1/grants", new { agentId = "invoice-assistant", toolId = "kb.search", reason = "try" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, request.StatusCode);
+        var id = (await Json(request)).GetProperty("id").GetString();
+
+        var rejected = await Bob.PostAsJsonAsync($"/v1/grants/{id}:reject", new { reason = "not needed" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, rejected.StatusCode);
+        Assert.Equal("Rejected", (await Json(rejected)).GetProperty("status").GetString());
+    }
+
+    [Fact]
     public async Task Agent_lifecycle_with_versioning_and_review_of_expanding_edits()
     {
         var created = await Alice.PostAsJsonAsync("/v1/agents", new { id = "test-agent", description = "t", owner = "group:qa", autonomy = "Delegated", riskTier = 1 }, Ct);

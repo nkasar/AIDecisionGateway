@@ -106,6 +106,16 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  registry-ui:
+    build:
+      context: ui/registry-admin
+    image: decision-gateway/registry-ui:dev
+    ports:
+      - "5600:8080"   # registry admin UI (sign in with Keycloak)
+    depends_on:
+      - registry
+    restart: unless-stopped
+
   sts:
     build:
       context: .

@@ -1,0 +1,97 @@
+// Shapes returned by the registry API (DecisionGateway.Registry.Api).
+
+export type Lifecycle = "Draft" | "PendingReview" | "Approved" | "Suspended" | "Retired";
+export type Enforcement = "Enforce" | "Shadow";
+export type GrantStatus = "Requested" | "Approved" | "Rejected" | "Revoked";
+
+export interface Agent {
+  id: string;
+  description: string;
+  owner: string;
+  autonomy: "Delegated" | "Autonomous";
+  riskTier: number;
+  status: Lifecycle;
+  enforcement: Enforcement;
+  reviewBy?: string | null;
+  version: number;
+  lastChangedBy: string;
+  updatedAt: string;
+  tools: string[];
+}
+
+export interface ToolManifest {
+  id: string;
+  description: string;
+  owner: string;
+  riskTier: number;
+  sideEffect: "None" | "Reversible" | "Irreversible";
+  enforcement: Enforcement;
+  status?: Lifecycle;
+  requiredScopes?: string[];
+  requiredArguments?: string[];
+  [key: string]: unknown;
+}
+
+export interface Tool {
+  id: string;
+  description: string;
+  owner: string;
+  riskTier: number;
+  sideEffect: "None" | "Reversible" | "Irreversible";
+  status: Lifecycle;
+  enforcement: Enforcement;
+  version: number;
+  lastChangedBy: string;
+  updatedAt: string;
+  manifest: ToolManifest;
+  agents: string[];
+}
+
+export type ToolSummary = Pick<Tool, "id" | "description" | "owner" | "riskTier" | "sideEffect" | "status" | "enforcement">;
+
+export interface Grant {
+  id: string;
+  agentId: string;
+  toolId: string;
+  status: GrantStatus;
+  reason?: string | null;
+  requestedBy: string;
+  requestedAt: string;
+  decidedBy?: string | null;
+  decidedAt?: string | null;
+  decisionReason?: string | null;
+  expiresAt?: string | null;
+}
+
+export interface AccessMatrix {
+  agents: Agent[];
+  tools: ToolSummary[];
+  grants: Grant[];
+}
+
+export interface Version {
+  version: number;
+  manifest: Record<string, unknown>;
+  manifestHash: string;
+  createdBy: string;
+  createdAt: string;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+}
+
+export interface RegistryEvent {
+  revision: number;
+  at: string;
+  actor: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  version?: number | null;
+  reason?: string | null;
+  details?: string | null;
+}
+
+export interface Me {
+  actor: string;
+  roles: string[];
+}

@@ -41,6 +41,7 @@ Expected last line: `All 23 agent scenarios behaved as expected.`
 | Gateway proxy (agents call HTTP tools here) | http://localhost:5300/tools/... |
 | Gateway MCP proxy (agents connect MCP clients here) | http://localhost:5400/mcp (catalogue status: `/`) |
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
+| Registry admin UI (sign in as alice, bob or carol) | http://localhost:5600 |
 | Agent and tool registry API | http://localhost:5500 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
 | Keycloak (users alice/bob/carol, passwords `dev-only-<name>`; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
@@ -148,7 +149,7 @@ Agents, tools and access live in the **registry service** (`DecisionGateway.Regi
 - **Versions.** Every edit (`PUT`) creates a new version with a sha256 manifest hash. Send `If-Match: "<version>"` and a stale write gets `412`.
 - **Expanding edits need review.** An edit that could widen access sends an approved item back to `PendingReview`. For agents that is a higher tier, delegated→autonomous, or Enforce→Shadow. For tools it is a lower tier, a changed side effect, removed scopes, arguments or rules, a changed binding or pin, or Enforce→Shadow. Tightening (Shadow→Enforce, a higher tool tier, a new rule) stays approved.
 - **Access is a grant:** one agent's access to one tool. It is requested (`POST /v1/grants`), then approved, rejected or revoked. It can only be approved when agent and tool are both Approved and the agent's tier covers the tool's.
-- **Four-eyes.** Nobody approves their own change or access request (`Registry:RequireFourEyes`, on by default).
+- **Four-eyes.** Nobody approves their own change or access request (`Registry:RequireFourEyes`, on by default). Requesters may reject (withdraw) their own request.
 - **Whole-registry validation.** Every write is checked by the same validator as policy CI, against the FGA model, before it commits. A change that would break the registry is refused with `422` and nothing is saved.
 - **Change log.** Every write appends to a hash-chained log: `GET /v1/events`, `GET /v1/events:verify`.
 - **GitOps.** `POST /v1/manifests:validate` and `:apply` (makes the registry match the files; the pull request is the review), and `GET /v1/manifests:export`.
@@ -158,6 +159,14 @@ Agents, tools and access live in the **registry service** (`DecisionGateway.Regi
 | `registry.viewer` | read | carol |
 | `registry.editor` | create and edit agents and tools, submit, request and revoke access | alice, bob |
 | `registry.approver` | approve, suspend, reactivate, retire, decide access requests, apply manifests | alice, bob |
+
+**Admin UI** (`ui/registry-admin`, React + Vite + TypeScript, http://localhost:5600). Sign in with Keycloak (PKCE, no secret in the browser):
+- **Access matrix** (home): agents × tools. ✓ granted, … requested, hatched = cannot be granted (tier too low or retired). Click a cell to request access with a reason and optional expiry, approve or reject a request, or revoke access.
+- **Agents / Tools**: status, tier, mode; edit an agent, switch a tool between Shadow and Enforce, lifecycle buttons, granted tools or agents, version history and recent changes.
+- **Approvals**: agents and tools waiting for review, and open access requests.
+- **Change log**: every change, with a "verify hash chain" check.
+
+Buttons follow your roles (carol sees everything read-only). Approve is disabled, with the reason, on a change or request you made yourself; the server enforces the same rules. Changes reach the gateway within about 2 seconds. Develop with `npm run dev` (port 5173) in `ui/registry-admin`; `npm test` runs the vitest suite.
 
 **Live propagation, no restarts.** The decision service, both proxies and the STS poll `GET /v1/snapshot` every 2 seconds with `If-None-Match`; an unchanged registry costs one `304`. On a change:
 - The decision service re-syncs OpenFGA's agent grants and flushes its FGA cache.
@@ -236,6 +245,12 @@ dotnet test --project tests/DecisionGateway.Registry.Tests
 ```
 
 Registry tests need Docker as well. They cover the lifecycle and capability-expansion rules and the live HTTP client: ETags, fail static, fail closed. They also run the registry API against **PostgreSQL** with migrations and seed, roles, four-eyes, versioning and `If-Match`, the access flow, whole-registry validation, retirement revoking grants, GitOps round-trips and change-log tamper detection.
+
+The admin UI has its own tests (access-matrix rules, four-eyes and role-based buttons): `npm test` in `ui/registry-admin`, or without Node installed:
+
+```powershell
+docker run --rm -v ${PWD}/ui/registry-admin:/app -w /app node:22-alpine sh -c "npm ci && npm test && npm run build"
+```
 
 ## Test data: 3 agents, 6 tools
 
@@ -317,6 +332,7 @@ samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, 
 deploy/     Keycloak realm, Postgres init
 policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
+ui/         registry-admin: React admin UI for agents, tools and access
 tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration tests with containers (DecisionGateway.IntegrationTests,
             DecisionGateway.Registry.Tests)
 ```

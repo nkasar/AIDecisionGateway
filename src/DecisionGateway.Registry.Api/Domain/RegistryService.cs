@@ -296,9 +296,10 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         var grant = await db.Grants.FirstOrDefaultAsync(g => g.Id == id, ct) ?? throw RegistryException.NotFound($"Grant '{id}'");
         if (grant.Status != GrantStatus.Requested)
             throw RegistryException.Conflict("INVALID_TRANSITION", $"Grant is {grant.Status}; only a Requested grant can be approved or rejected.");
-        CheckFourEyes(grant.RequestedBy, actor, "requested this access");
+        // Four eyes guard widening access only: the requester may reject (withdraw) their own request.
         if (approve)
         {
+            CheckFourEyes(grant.RequestedBy, actor, "requested this access");
             var agent = await db.Agents.FirstAsync(a => a.Id == grant.AgentId, ct);
             var tool = await db.Tools.FirstAsync(t => t.Id == grant.ToolId, ct);
             if (agent.Status != LifecycleStatus.Approved) throw RegistryException.Conflict("AGENT_NOT_APPROVED", $"Agent '{agent.Id}' is {agent.Status}.");
