@@ -18,7 +18,8 @@
     "riskTier": 1,
     "sideEffect": "None",
     "requiredScopes": [ "invoices.read" ],
-    "resource": { "type": "invoice", "idArgument": "invoiceId", "relation": "can_read" }
+    "resource": { "type": "invoice", "idArgument": "invoiceId", "relation": "can_read" },
+    "http": { "cluster": "invoices-api", "method": "GET", "path": "/invoices/{invoiceId}", "audience": "tool:invoices-api" }
   },
   {
     "id": "tickets.create",
@@ -32,7 +33,8 @@
     "argumentRules": [
       { "argument": "queue", "type": "string", "allowed": [ "support", "finance" ], "onViolation": "Deny" },
       { "argument": "title", "type": "string", "onViolation": "Deny" }
-    ]
+    ],
+    "http": { "cluster": "tickets-api", "method": "POST", "path": "/queues/{queue}/tickets", "audience": "tool:tickets-api" }
   },
   {
     "id": "payments.pay",

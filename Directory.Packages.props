@@ -12,6 +12,8 @@
     <PackageVersion Include="OpenFga.Sdk" Version="0.10.5" />
     <!-- Identity -->
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
+    <!-- Enforcement -->
+    <PackageVersion Include="Yarp.ReverseProxy" Version="2.3.0" />
     <!-- Data & caching -->
     <PackageVersion Include="Npgsql" Version="10.0.4" />
     <PackageVersion Include="Microsoft.Extensions.Caching.Hybrid" Version="10.11.1" />

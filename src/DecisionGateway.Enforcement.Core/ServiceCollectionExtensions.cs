@@ -1,0 +1,20 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+namespace DecisionGateway.Enforcement.Core;
+
+public static class ServiceCollectionExtensions
+{
+    public static IServiceCollection AddGatewayEnforcement(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.Configure<EnforcementOptions>(configuration.GetSection(EnforcementOptions.Section));
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddHttpClient(nameof(PepTokenProvider));
+        services.AddSingleton<PepTokenProvider>(); // caches its token across requests
+        services.AddHttpClient<DecisionClient>();
+        services.AddHttpClient<ToolTokenClient>();
+        services.AddTransient<Enforcer>();
+        return services;
+    }
+}

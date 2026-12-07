@@ -26,16 +26,39 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 26 scenarios across 6 tools (including shadow mode, a batch, and a call through an enforcement point), turns the kill switch on and off, and checks the audit chain. Expected last line: `All 26 scenarios returned the expected decision.`
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 37 scenarios: decisions across 6 tools (including shadow mode and a batch) and real tool calls through the gateway proxy, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 37 scenarios returned the expected decision.`
 
 | Service | URL on your machine |
 |---|---|
+| Gateway proxy (agents call tools here) | http://localhost:5300/tools/... |
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
 | Keycloak (users alice/bob/carol, passwords `dev-only-<name>`; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
 | OpenFGA HTTP API | http://localhost:18080 |
 
 Stop with `docker compose down`.
+
+## How a tool call flows
+
+```
+agent ──Bearer gateway token──▶ proxy :5300 /tools/invoices/INV-42
+                                  │ 1. POST /v1/decisions (agent token + proxy's own token)  ──▶ PDP
+                                  │ 2. obligations: Idempotency-Key present? token TTL? audit level?
+                                  │ 3. token exchange, audience=tool:invoices-api, 60 s          ──▶ STS
+                                  ▼ 4. forward with the tool token only
+                       invoices-api (internal network, no published port, accepts only its own tool tokens)
+```
+
+| Outcome | Agent gets |
+|---|---|
+| Permit / PermitWithObligations | the tool's response, plus `X-Gateway-Decision-Id` |
+| Deny | 403 with reason codes |
+| RequireApproval | 202, not executed (approval workflow comes in Phase 2) |
+| RequireStepUp | 401 `insufficient_user_authentication` |
+| side-effecting tool without `Idempotency-Key` | 428 |
+| gateway unreachable | 503 (fail closed) |
+
+Routes come from the `http` binding in each tool manifest (`policies/manifests/tools.json`); tools without one (payments, email) are not reachable through the HTTP proxy. Route values and top-level JSON body fields become decision arguments; a body field that repeats a path value is refused. Tool APIs use `DecisionGateway.Sdk.AspNetCore` (`AddGatewayToolAuthentication` + `RequireGatewayTool()`) and read the caller with `HttpContext.Caller()`.
 
 ## Durable mode (PostgreSQL + Redis)
 
@@ -78,7 +101,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-36 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
+48 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
 
 ## Test data: 3 agents, 6 tools
 
@@ -132,9 +155,13 @@ src/
   DecisionGateway.Decision.Fga     OpenFGA adapter, HybridCache decorator, store/model/tuple bootstrapper
   DecisionGateway.Infrastructure   JSON registry, in-memory/Postgres audit, in-memory/Redis kill switch, cache wiring
   DecisionGateway.Decision.Api     PDP host (JWT validation, endpoints)        + Dockerfile
+  DecisionGateway.Enforcement.Core enforcement point library: decision/tool-token clients, obligations, outcome mapping
+  DecisionGateway.Proxy            YARP gateway proxy for HTTP tools                + Dockerfile
+  DecisionGateway.Sdk.AspNetCore   for tool APIs: accept only gateway tool tokens, read the caller
   DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration
+samples/    mock Invoice and Tickets APIs (one image, two instances)
 deploy/     Keycloak realm, Postgres init`npolicies/   fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
 tests/      unit tests
@@ -143,7 +170,7 @@ tests/      unit tests
 ## Deliberate shortcuts (Phase 0/1)
 
 - **Users come from Keycloak; agents from the STS config.** The STS trusts user tokens from the issuers in `Sts:TrustedIssuers` (Keycloak in compose) and maps `preferred_username` to `user:<name>`. Agent client secrets are throwaway values in `appsettings.Development.json`; `/dev/login` remains as an offline stand-in (`demo.ps1 -UseDevLogin`), Development only. Signing keys are PEM files in a volume (`Sts:KeysPath`), rotated every 30 days, not yet in Key Vault / an HSM.
-- **No enforcement proxy yet.** Agents call the PDP directly; the YARP and MCP proxies come in Phase 1.
+- **HTTP proxy only.** The MCP proxy (payments, email) comes in P1.4. The proxy trusts the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
 - **`RequireApproval` is a decision only.** There is no approval workflow or signed approval grant yet (Phase 2).
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself. In production these come from policy CI/CD and sync workers.

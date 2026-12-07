@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <Description>Mock Invoice and Tickets APIs. They accept only gateway tool tokens, so agents can reach them only through the proxy.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AspNetCore\DecisionGateway.Sdk.AspNetCore.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
+  </ItemGroup>
+</Project>

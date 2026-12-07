@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   End-to-end walk through the decision gateway: sign in -> token exchange -> decision -> audit.
-  Runs 3 agents against 6 tools (one in shadow mode), a batch, and a call through an enforcement point and prints each decision. Works in Windows PowerShell 5.1 and PowerShell 7.
+  Runs 3 agents against 6 tools (one in shadow mode), a batch, and real tool calls through the gateway proxy, and prints each result. Works in Windows PowerShell 5.1 and PowerShell 7.
 
 .EXAMPLE
   docker compose up --build -d
@@ -15,6 +15,7 @@
 param(
     [string]$Sts = "http://localhost:5100",
     [string]$Pdp = "http://localhost:5200",
+    [string]$Proxy = "http://localhost:5300",
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
     [switch]$UseDevLogin
 )
@@ -30,7 +31,7 @@ $Secrets = @{
 }
 
 function Wait-Ready {
-    $urls = @("$Sts/health", "$Pdp/health")
+    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health")
     if (-not $UseDevLogin) { $urls += $Keycloak }
     foreach ($url in $urls) {
         for ($i = 0; $i -lt 120; $i++) {
@@ -98,7 +99,7 @@ $bobSupport   = Get-DelegatedToken "bob"   "support-copilot"
 $carolSupport = Get-DelegatedToken "carol" "support-copilot"
 $reportBot    = Get-AgentToken "report-bot"
 $admin        = Get-AgentToken "gateway-admin"
-$proxy        = Get-AgentToken "gateway-proxy"
+$pepToken     = Get-AgentToken "gateway-proxy"
 
 Write-Host "Asking the decision service ($Pdp)..." -ForegroundColor Cyan
 # invoice-assistant (delegated, tier 3) for alice (finance)
@@ -137,7 +138,7 @@ $expectBatch = "Permit", "RequireApproval", "Deny"
 for ($i = 0; $i -lt 3; $i++) { Add-Result ("batch[{0}] alice/invoice-assistant: {1}" -f $i, $batch.results[$i].reasons[0].code) $batch.results[$i] $expectBatch[$i] "" }
 
 # Enforcement point identity: the proxy asks for the agent and is recorded in the audit.
-$viaPep = Invoke-Decision "report-bot via gateway-proxy: read INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit" "" @{ "X-Pep-Authorization" = "Bearer $proxy" }
+$viaPep = Invoke-Decision "report-bot via gateway-proxy: read INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit" "" @{ "X-Pep-Authorization" = "Bearer $pepToken" }
 $pepRecord = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($viaPep.decisionId)" -Headers @{ Authorization = "Bearer $admin" }
 $pepOk = $pepRecord.enforcementPoint -eq "pep:gateway-proxy"
 $Results.Add([pscustomobject]@{ Scenario = "audit names the PEP"; Decision = "$($pepRecord.enforcementPoint)"; Expected = "pep:gateway-proxy"; OK = $(if ($pepOk) { "yes" } else { "NO" }) })
@@ -145,6 +146,32 @@ $status = 0
 try { Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $reportBot"; "X-Pep-Authorization" = "Bearer $reportBot" } -ContentType "application/json" -Body '{"tool":"kb.search","arguments":{"query":"x"}}' | Out-Null; $status = 200 }
 catch { $status = [int]$_.Exception.Response.StatusCode }
 $Results.Add([pscustomobject]@{ Scenario = "agent token as PEP token is refused"; Decision = "HTTP $status"; Expected = "HTTP 401"; OK = $(if ($status -eq 401) { "yes" } else { "NO" }) })
+
+# Through the gateway proxy: the agent calls /tools/..., the proxy decides, swaps the agent token for a
+# 60-second token only that tool accepts, and forwards. The tool APIs have no published ports.
+function Invoke-Tool([string]$Label, [string]$Method, [string]$Path, [string]$Token, $Body, [int]$Expect, [hashtable]$Headers = @{}) {
+    if ($Token) { $Headers["Authorization"] = "Bearer $Token" }
+    $params = @{ Method = $Method; Uri = "$Proxy$Path"; Headers = $Headers; UseBasicParsing = $true }
+    if ($null -ne $Body) { $params.ContentType = "application/json"; $params.Body = ($Body | ConvertTo-Json -Depth 5) }
+    $status = 0; $content = $null
+    try { $resp = Invoke-WebRequest @params; $status = [int]$resp.StatusCode; $content = $resp.Content | ConvertFrom-Json }
+    catch { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } else { throw } }
+    $Results.Add([pscustomobject]@{ Scenario = $Label; Decision = "HTTP $status"; Expected = "HTTP $Expect"; OK = $(if ($status -eq $Expect) { "yes" } else { "NO" }) })
+    return $content
+}
+
+$inv = Invoke-Tool "proxy: alice/invoice-assistant GET invoice INV-42" GET "/tools/invoices/INV-42" $aliceInvoice $null 200
+$seenOk = $inv.seenBy.subject -eq "user:alice" -and $inv.seenBy.actors[0] -eq "agent:invoice-assistant" -and $inv.seenBy.decisionId -like "dec_*"
+$Results.Add([pscustomobject]@{ Scenario = "tool saw user + agent + decision"; Decision = "$($inv.seenBy.subject) via $($inv.seenBy.actors -join ",")"; Expected = "user:alice via agent:invoice-assistant"; OK = $(if ($seenOk) { "yes" } else { "NO" }) })
+Invoke-Tool "proxy: bob/support-copilot GET INV-77 (no access)" GET "/tools/invoices/INV-77" $bobSupport $null 403 | Out-Null
+Invoke-Tool "proxy: no agent token"                      GET  "/tools/invoices/INV-42" $null $null 401 | Out-Null
+Invoke-Tool "proxy: ticket without Idempotency-Key"      POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 428 | Out-Null
+$t1 = Invoke-Tool "proxy: ticket in support queue"       POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 201 @{ "Idempotency-Key" = "demo-vpn-1" }
+$t2 = Invoke-Tool "proxy: same ticket retried (same key)" POST "/tools/queues/support/tickets" $bobSupport @{ title = "VPN down" } 200 @{ "Idempotency-Key" = "demo-vpn-1" }
+$Results.Add([pscustomobject]@{ Scenario = "retry returned the same ticket"; Decision = "$($t1.id) / $($t2.id)"; Expected = "same id"; OK = $(if ($t1.id -and $t1.id -eq $t2.id) { "yes" } else { "NO" }) })
+Invoke-Tool "proxy: ticket in finance queue"             POST "/tools/queues/finance/tickets" $bobSupport @{ title = "Refund" } 403 @{ "Idempotency-Key" = "demo-refund-1" } | Out-Null
+Invoke-Tool "proxy: body tries to change the queue"      POST "/tools/queues/support/tickets" $bobSupport @{ queue = "finance"; title = "x" } 400 @{ "Idempotency-Key" = "demo-x-1" } | Out-Null
+Invoke-Tool "proxy: tool with no HTTP route"             POST "/tools/payments" $aliceInvoice @{ amount = 10 } 404 | Out-Null
 
 # Kill switch: stop support-copilot everywhere, then restore it.
 $adminHeaders = @{ Authorization = "Bearer $admin" }

@@ -60,6 +60,24 @@ public sealed record ArgumentRule
     public string? Message { get; init; }
 }
 
+/// <summary>
+/// How an HTTP tool is reached through the gateway proxy. Agents call <c>/tools{Path}</c> on the proxy;
+/// it forwards to <see cref="Path"/> on <see cref="Cluster"/> with a token for <see cref="Audience"/>.
+/// Route values (e.g. <c>{invoiceId}</c>) and top-level JSON body properties become decision arguments.
+/// </summary>
+public sealed record HttpBinding
+{
+    /// <summary>Upstream cluster name, configured on the proxy (<c>ReverseProxy:Clusters</c>).</summary>
+    public required string Cluster { get; init; }
+    public string Method { get; init; } = "GET";
+
+    /// <summary>Upstream route template, e.g. <c>/invoices/{invoiceId}</c>.</summary>
+    public required string Path { get; init; }
+
+    /// <summary>Audience of the downstream tool token, e.g. <c>tool:invoices-api</c>.</summary>
+    public required string Audience { get; init; }
+}
+
 public sealed record ToolDescriptor
 {
     public required string Id { get; init; }
@@ -71,6 +89,7 @@ public sealed record ToolDescriptor
     public string[] RequiredArguments { get; init; } = [];
     public ResourceBinding? Resource { get; init; }
     public ArgumentRule[] ArgumentRules { get; init; } = [];
+    public HttpBinding? Http { get; init; }
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Approved;
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
 }

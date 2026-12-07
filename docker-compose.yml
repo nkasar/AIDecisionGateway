@@ -1,4 +1,6 @@
-# Decision gateway, all in memory: Keycloak (users), OpenFGA (memory datastore), Gateway STS and the decision service (PDP).
+# Decision gateway, all in memory: Keycloak (users), OpenFGA (memory datastore), Gateway STS, the decision service (PDP),
+# the gateway proxy (enforcement point) and two mock tool APIs. The tool APIs sit on an internal network with no published
+# ports: agents can reach them only through the proxy, and they accept only gateway tool tokens.
 #   docker compose up --build
 # Durable variant (PostgreSQL audit + OpenFGA store, Redis kill switch + L2 cache):
 #   docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build
@@ -55,6 +57,7 @@ services:
       Sts__TrustedIssuers__0__Audience: agent-apps
     volumes:
       - sts-keys:/keys   # signing keys survive container re-creation
+    networks: [ default, tools ]   # tool APIs fetch its signing keys
     ports:
       - "5100:8080"
     depends_on:
@@ -78,6 +81,58 @@ services:
       - sts
       - openfga
     restart: unless-stopped
+
+  proxy:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.Proxy/Dockerfile
+    image: decision-gateway/proxy:dev
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      Gateway__Enforcement__PdpUrl: http://pdp:8080
+      Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
+      Gateway__Enforcement__ClientSecret: dev-only-gateway-proxy-secret   # throwaway test value
+      Proxy__Clusters__invoices-api: http://invoices-api:8080
+      Proxy__Clusters__tickets-api: http://tickets-api:8080
+    networks: [ default, tools ]
+    ports:
+      - "5300:8080"   # agents call http://localhost:5300/tools/...
+    depends_on:
+      - pdp
+      - sts
+      - invoices-api
+      - tickets-api
+    restart: unless-stopped
+
+  invoices-api:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.ToolApis/Dockerfile
+    image: decision-gateway/sample-tools:dev
+    environment:
+      Sample__Api: invoices
+      Gateway__Tool__Audience: tool:invoices-api
+      Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      Gateway__Tool__RequireHttpsMetadata: "false"
+    networks: [ tools ]   # no ports, no route from the host or the default network
+    restart: unless-stopped
+
+  tickets-api:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.ToolApis/Dockerfile
+    image: decision-gateway/sample-tools:dev
+    environment:
+      Sample__Api: tickets
+      Gateway__Tool__Audience: tool:tickets-api
+      Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      Gateway__Tool__RequireHttpsMetadata: "false"
+    networks: [ tools ]
+    restart: unless-stopped
+
+networks:
+  tools:
+    internal: true
 
 volumes:
   sts-keys:
