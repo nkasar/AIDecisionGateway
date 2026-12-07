@@ -1,0 +1,104 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using OpenFga.Sdk.Client;
+using OpenFga.Sdk.Client.Model;
+using OpenFga.Sdk.Model;
+
+namespace DecisionGateway.Decision.Fga;
+
+/// <summary>
+/// Walking-skeleton helper: makes sure the OpenFGA store exists, writes the authorization model
+/// and seeds the relationship tuples. In production, the model ships through policy CI/CD and
+/// tuples come from the registry and identity-provider sync workers.
+/// </summary>
+public sealed class OpenFgaBootstrapper(
+    OpenFgaClient client,
+    FgaState state,
+    IOptions<OpenFgaOptions> options,
+    IHostEnvironment env,
+    ILogger<OpenFgaBootstrapper> logger) : BackgroundService
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var o = options.Value;
+        if (!o.Bootstrap)
+        {
+            if (o.StoreId is null || o.AuthorizationModelId is null)
+                logger.LogError("OpenFGA bootstrap is off but StoreId/AuthorizationModelId are not configured; all checks will be denied.");
+            else state.Set(o.StoreId, o.AuthorizationModelId);
+            return;
+        }
+
+        for (var attempt = 1; !stoppingToken.IsCancellationRequested; attempt++)
+        {
+            try
+            {
+                await BootstrapAsync(o, stoppingToken);
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var delay = TimeSpan.FromSeconds(Math.Min(10, attempt * 2));
+                logger.LogWarning("OpenFGA bootstrap attempt {Attempt} failed ({Error}); retrying in {Delay}s",
+                    attempt, ex.Message, delay.TotalSeconds);
+                await Task.Delay(delay, stoppingToken);
+            }
+        }
+    }
+
+    private async Task BootstrapAsync(OpenFgaOptions o, CancellationToken ct)
+    {
+        var stores = await client.ListStores(new ClientListStoresRequest { Name = o.StoreName }, null, ct);
+        var storeId = stores.Stores.FirstOrDefault(s => s.Name == o.StoreName)?.Id
+                      ?? (await client.CreateStore(new ClientCreateStoreRequest { Name = o.StoreName }, null, ct)).Id;
+
+        var modelJson = await File.ReadAllTextAsync(Resolve(o.ModelPath), ct);
+        var model = JsonSerializer.Deserialize<ClientWriteAuthorizationModelRequest>(modelJson)
+                    ?? throw new InvalidOperationException("Empty authorization model.");
+        if (model.TypeDefinitions is not { Count: > 0 })
+            throw new InvalidOperationException("Authorization model has no type definitions.");
+
+        var written = await client.WriteAuthorizationModel(model, new ClientWriteOptions { StoreId = storeId }, ct);
+        var modelId = written.AuthorizationModelId;
+
+        var tuples = JsonSerializer.Deserialize<List<SeedTuple>>(await File.ReadAllTextAsync(Resolve(o.TuplesPath), ct), Json) ?? [];
+        if (tuples.Count > 0)
+        {
+            var writes = tuples.Select(t => new ClientTupleKey
+            {
+                User = t.User,
+                Relation = t.Relation,
+                Object = t.Object,
+                Condition = t.Condition is null ? null : new RelationshipCondition { Name = t.Condition.Name, Context = t.Condition.Context }
+            }).ToList();
+
+            var result = await client.Write(new ClientWriteRequest { Writes = writes }, new ClientWriteOptions
+            {
+                StoreId = storeId,
+                AuthorizationModelId = modelId,
+                Conflict = new ConflictOptions { OnDuplicateWrites = OnDuplicateWrites.Ignore },
+                Transaction = new TransactionOptions { Disable = true, MaxPerChunk = 50 }
+            }, ct);
+
+            var failures = result.Writes.Where(w => w.Status == ClientWriteStatus.FAILURE).ToList();
+            foreach (var f in failures)
+                logger.LogWarning("Seed tuple failed: {User} {Relation} {Object}: {Error}",
+                    f.TupleKey.User, f.TupleKey.Relation, f.TupleKey.Object, f.Error?.Message);
+        }
+
+        state.Set(storeId, modelId);
+        logger.LogInformation("OpenFGA ready: store {StoreId}, model {ModelId}, {Count} seed tuples", storeId, modelId, tuples.Count);
+    }
+
+    private string Resolve(string path) => Path.IsPathRooted(path) ? path
+            : File.Exists(Path.Combine(env.ContentRootPath, path)) ? Path.Combine(env.ContentRootPath, path)
+            : Path.Combine(AppContext.BaseDirectory, path);
+
+    private sealed record SeedTuple(string User, string Relation, string Object, SeedCondition? Condition);
+    private sealed record SeedCondition(string Name, Dictionary<string, object>? Context);
+}

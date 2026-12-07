@@ -1,0 +1,157 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using Microsoft.Extensions.Logging;
+
+namespace DecisionGateway.Decision.Engine;
+
+/// <summary>
+/// Runs the ordered decision stages, combines their results and always writes an audit record.
+/// Fails closed: any stage error is a deny.
+/// </summary>
+public sealed class DecisionEngine(
+    IEnumerable<IDecisionStage> stages,
+    IAuditSink audit,
+    TimeProvider clock,
+    ILogger<DecisionEngine> logger) : IDecisionEngine
+{
+    public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
+
+    private readonly IDecisionStage[] _stages = stages.OrderBy(s => s.Order).ToArray();
+
+    public async Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default)
+    {
+        using var activity = ActivitySource.StartActivity("gateway.decide");
+        activity?.SetTag("gateway.tool", request.Tool);
+        activity?.SetTag("gateway.subject", principal.Subject);
+
+        var started = Stopwatch.GetTimestamp();
+        var decisionId = "dec_" + Guid.CreateVersion7().ToString("N");
+        var ctx = new DecisionContext { Request = request, Principal = principal, Now = clock.GetUtcNow() };
+        var traces = new List<StageTrace>(_stages.Length);
+        Reason? denial = null;
+
+        foreach (var stage in _stages)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            StageResult result;
+            try
+            {
+                result = await stage.EvaluateAsync(ctx, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex, "Decision stage {Stage} failed", stage.Name);
+                result = StageResult.Deny("ENGINE.STAGE_ERROR", $"Stage {stage.Name} failed; failing closed.", stage.Name);
+            }
+            var ms = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
+            switch (result)
+            {
+                case StageResult.DenyResult d:
+                    traces.Add(new StageTrace(stage.Name, "deny", ms, d.Reason.Code));
+                    denial = d.Reason with { Source = d.Reason.Source ?? stage.Name };
+                    break;
+                case StageResult.EscalateResult e:
+                    traces.Add(new StageTrace(stage.Name, e.Kind.ToString(), ms, e.Reason.Code));
+                    ctx.EscalationKinds.Add(e.Kind);
+                    ctx.Escalations.Add(e.Reason with { Source = e.Reason.Source ?? stage.Name });
+                    break;
+                case StageResult.ContinueResult c:
+                    traces.Add(new StageTrace(stage.Name, "pass", ms, c.Detail));
+                    break;
+            }
+            if (denial is not null) break; // deny short-circuits
+        }
+
+        var (outcome, reasons) = Combine(denial, ctx);
+        AddDefaultObligations(ctx, outcome);
+        if (outcome == DecisionOutcome.Permit && ctx.Obligations.Count > 0)
+            outcome = DecisionOutcome.PermitWithObligations;
+
+        var response = new DecisionResponse
+        {
+            DecisionId = decisionId,
+            Decision = outcome,
+            Reasons = reasons,
+            Obligations = outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations ? ctx.Obligations : [],
+            Stages = traces,
+            Resource = ctx.ResourceObject,
+            DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds
+        };
+
+        response = await AuditAsync(response, ctx, ct);
+        activity?.SetTag("gateway.decision", response.Decision.ToString());
+        activity?.SetTag("gateway.decision_id", decisionId);
+        return response;
+    }
+
+    /// <summary>Deny &gt; RequireStepUp &gt; RequireApproval &gt; Permit.</summary>
+    internal static (DecisionOutcome, IReadOnlyList<Reason>) Combine(Reason? denial, DecisionContext ctx)
+    {
+        if (denial is not null) return (DecisionOutcome.Deny, [denial]);
+        if (ctx.EscalationKinds.Contains(DecisionOutcome.RequireStepUp)) return (DecisionOutcome.RequireStepUp, ctx.Escalations);
+        if (ctx.EscalationKinds.Contains(DecisionOutcome.RequireApproval)) return (DecisionOutcome.RequireApproval, ctx.Escalations);
+        if (ctx.Tool is null) // nothing evaluated a tool: never permit by default
+            return (DecisionOutcome.Deny, [new Reason("ENGINE.NO_APPLICABLE_PERMIT", "No stage produced an applicable permit.")]);
+        return (DecisionOutcome.Permit, [new Reason("PERMIT", "All checks passed.")]);
+    }
+
+    private static void AddDefaultObligations(DecisionContext ctx, DecisionOutcome outcome)
+    {
+        if (ctx.Tool is null || outcome is DecisionOutcome.Deny) return;
+        if (ctx.Tool.RiskTier >= 2) ctx.Obligations.Add(new Obligation("audit.level", "full"));
+        if (ctx.Tool.RiskTier >= 3) ctx.Obligations.Add(new Obligation("downstream.token.ttl", "60"));
+        if (ctx.Tool.SideEffect != SideEffect.None) ctx.Obligations.Add(new Obligation("idempotency", "required"));
+    }
+
+    private async Task<DecisionResponse> AuditAsync(DecisionResponse response, DecisionContext ctx, CancellationToken ct)
+    {
+        var record = new AuditRecord
+        {
+            DecisionId = response.DecisionId,
+            Timestamp = ctx.Now,
+            Tenant = ctx.Principal.TenantId,
+            Subject = ctx.Principal.Subject,
+            Actors = ctx.Principal.Actors,
+            Tool = ctx.Request.Tool,
+            Resource = ctx.ResourceObject,
+            ArgumentsHash = HashArguments(ctx.Request.Arguments),
+            Decision = response.Decision,
+            Reasons = response.Reasons,
+            Obligations = response.Obligations,
+            Stages = response.Stages,
+            DurationMs = response.DurationMs,
+            TraceId = ctx.Request.TraceId ?? Activity.Current?.TraceId.ToString(),
+            TaskId = ctx.Principal.TaskId
+        };
+
+        try
+        {
+            await audit.AppendAsync(record, ct);
+            return response;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Audit must not be lossy for risky tools: no audit, no permit.
+            var risky = ctx.Tool is null || ctx.Tool.RiskTier >= 2;
+            logger.LogError(ex, "Audit write failed for {DecisionId} (risky tool: {Risky})", response.DecisionId, risky);
+            if (!risky || response.Decision == DecisionOutcome.Deny) return response;
+            return response with
+            {
+                Decision = DecisionOutcome.Deny,
+                Obligations = [],
+                Reasons = [new Reason("AUDIT.UNAVAILABLE", "Decision could not be audited; failing closed for a tier 2+ tool.")]
+            };
+        }
+    }
+
+    public static string HashArguments(IReadOnlyDictionary<string, JsonElement> args)
+    {
+        var canonical = JsonSerializer.Serialize(args.OrderBy(k => k.Key, StringComparer.Ordinal)
+            .ToDictionary(k => k.Key, k => k.Value));
+        return "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
+    }
+}

@@ -1,0 +1,45 @@
+namespace DecisionGateway.Abstractions;
+
+/// <summary>Mutable state passed through the decision pipeline for one request.</summary>
+public sealed class DecisionContext
+{
+    public required DecisionRequest Request { get; init; }
+    public required GatewayPrincipal Principal { get; init; }
+    public required DateTimeOffset Now { get; init; }
+
+    public AgentDescriptor? Agent { get; set; }
+    public ToolDescriptor? Tool { get; set; }
+
+    /// <summary>FGA object the call acts on, e.g. <c>invoice:INV-42</c>.</summary>
+    public string? ResourceObject { get; set; }
+
+    public List<Obligation> Obligations { get; } = [];
+    public List<Reason> Escalations { get; } = [];
+    public HashSet<DecisionOutcome> EscalationKinds { get; } = [];
+}
+
+public abstract record StageResult
+{
+    public static readonly StageResult Continue = new ContinueResult();
+
+    public sealed record ContinueResult(string? Detail = null) : StageResult;
+    public sealed record DenyResult(Reason Reason) : StageResult;
+
+    /// <summary>Does not stop the pipeline: later stages may still deny.</summary>
+    public sealed record EscalateResult(DecisionOutcome Kind, Reason Reason) : StageResult;
+
+    public static StageResult Deny(string code, string message, string? source = null) => new DenyResult(new Reason(code, message, source));
+    public static StageResult Ok(string detail) => new ContinueResult(detail);
+}
+
+public interface IDecisionStage
+{
+    string Name { get; }
+    int Order { get; }
+    ValueTask<StageResult> EvaluateAsync(DecisionContext context, CancellationToken ct);
+}
+
+public interface IDecisionEngine
+{
+    Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default);
+}

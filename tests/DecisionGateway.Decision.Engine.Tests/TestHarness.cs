@@ -1,0 +1,77 @@
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using DecisionGateway.Decision.Engine;
+using DecisionGateway.Infrastructure.Audit;
+using DecisionGateway.Infrastructure.KillSwitch;
+using DecisionGateway.Infrastructure.Registry;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace DecisionGateway.Decision.Engine.Tests;
+
+/// <summary>FGA stand-in: allows everything except checks listed in <see cref="Deny"/>; records what was asked.</summary>
+public sealed class FakeFga : IFgaAuthorizer
+{
+    public HashSet<string> Deny { get; } = [];
+    public bool Fail { get; set; }
+    public List<FgaCheck> Received { get; } = [];
+    public int Calls { get; private set; }
+
+    public Task<IReadOnlyList<FgaCheckResult>> CheckAsync(IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
+    {
+        Calls++;
+        Received.AddRange(checks);
+        return Task.FromResult<IReadOnlyList<FgaCheckResult>>(checks
+            .Select(c => Fail ? new FgaCheckResult(c, false, "boom") : new FgaCheckResult(c, !Deny.Contains(c.ToString())))
+            .ToList());
+    }
+}
+
+public sealed class FailingAudit : IAuditSink
+{
+    public ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default) => throw new IOException("audit down");
+    public ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default) => ValueTask.FromResult<AuditRecord?>(null);
+    public ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<AuditRecord>>([]);
+    public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => ValueTask.FromResult(new AuditVerification(false, 0, null, null));
+}
+
+public sealed class TestHarness
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public FakeFga Fga { get; } = new();
+    public InMemoryKillSwitch KillSwitch { get; } = new();
+    public IAuditSink Audit { get; init; } = new InMemoryAuditSink();
+    public IRegistry Registry { get; } = LoadRegistry();
+
+    public DecisionEngine Engine => new(
+        [
+            new KillSwitchStage(KillSwitch),
+            new RequestValidationStage(Registry),
+            new PrincipalStage(Registry),
+            new ScopeStage(),
+            new RelationshipStage(Fga),
+            new ArgumentRuleStage()
+        ],
+        Audit, TimeProvider.System, NullLogger<DecisionEngine>.Instance);
+
+    /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
+    public static IRegistry LoadRegistry()
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory, "policies", "manifests");
+        var agents = JsonSerializer.Deserialize<List<AgentDescriptor>>(File.ReadAllText(Path.Combine(dir, "agents.json")), Json)!;
+        var tools = JsonSerializer.Deserialize<List<ToolDescriptor>>(File.ReadAllText(Path.Combine(dir, "tools.json")), Json)!;
+        return new JsonFileRegistry(agents, tools);
+    }
+
+    public static GatewayPrincipal Delegated(string user, string agent, params string[] scopes) =>
+        new($"user:{user}", [$"agent:{agent}"], "contoso", scopes.ToHashSet());
+
+    public static GatewayPrincipal Autonomous(string agent, params string[] scopes) =>
+        new($"agent:{agent}", [], "contoso", scopes.ToHashSet());
+
+    public static DecisionRequest Call(string tool, object args) => new()
+    {
+        Tool = tool,
+        Arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(JsonSerializer.Serialize(args))!
+    };
+}

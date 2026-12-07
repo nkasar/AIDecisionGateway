@@ -1,0 +1,50 @@
+# Walking skeleton, all in memory: OpenFGA (memory datastore), Gateway STS and the decision service (PDP).
+#   docker compose up --build
+# Durable variant (PostgreSQL audit + OpenFGA store, Redis kill switch + L2 cache):
+#   docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build
+#
+# DEVELOPMENT ONLY: services run with ASPNETCORE_ENVIRONMENT=Development, which turns on the STS
+# dev login and the throwaway test clients in src/DecisionGateway.Sts/appsettings.Development.json.
+
+name: decision-gateway
+
+services:
+  openfga:
+    image: openfga/openfga:v1.23.0
+    command: run
+    environment:
+      OPENFGA_DATASTORE_ENGINE: memory
+      OPENFGA_PLAYGROUND_ENABLED: "false"
+      OPENFGA_LOG_FORMAT: json
+    ports:
+      - "18080:8080"   # OpenFGA HTTP API, for inspection with the fga CLI
+    restart: unless-stopped
+
+  sts:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.Sts/Dockerfile
+    image: decision-gateway/sts:dev
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+    ports:
+      - "5100:8080"
+    restart: unless-stopped
+
+  pdp:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.Decision.Api/Dockerfile
+    image: decision-gateway/pdp:dev
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      Gateway__OpenFga__ApiUrl: http://openfga:8080
+      Gateway__Audit__Provider: InMemory
+      Gateway__KillSwitch__Provider: InMemory
+    ports:
+      - "5200:8080"
+    depends_on:
+      - sts
+      - openfga
+    restart: unless-stopped

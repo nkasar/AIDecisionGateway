@@ -1,0 +1,69 @@
+[
+  {
+    "id": "kb.search",
+    "description": "Searches the internal knowledge base.",
+    "owner": "group:knowledge-platform",
+    "riskTier": 0,
+    "sideEffect": "None",
+    "requiredScopes": [ "kb.search" ],
+    "requiredArguments": [ "query" ],
+    "argumentRules": [
+      { "argument": "query", "type": "string", "onViolation": "Deny" }
+    ]
+  },
+  {
+    "id": "invoices.get",
+    "description": "Reads one invoice.",
+    "owner": "group:finance-platform",
+    "riskTier": 1,
+    "sideEffect": "None",
+    "requiredScopes": [ "invoices.read" ],
+    "resource": { "type": "invoice", "idArgument": "invoiceId", "relation": "can_read" }
+  },
+  {
+    "id": "tickets.create",
+    "description": "Creates a ticket in a support or finance queue.",
+    "owner": "group:itsm-platform",
+    "riskTier": 2,
+    "sideEffect": "Reversible",
+    "requiredScopes": [ "tickets.write" ],
+    "requiredArguments": [ "title" ],
+    "resource": { "type": "queue", "idArgument": "queue", "relation": "can_create_ticket" },
+    "argumentRules": [
+      { "argument": "queue", "type": "string", "allowed": [ "support", "finance" ], "onViolation": "Deny" },
+      { "argument": "title", "type": "string", "onViolation": "Deny" }
+    ]
+  },
+  {
+    "id": "payments.pay",
+    "description": "Initiates a supplier payment for an invoice.",
+    "owner": "group:treasury-platform",
+    "riskTier": 3,
+    "sideEffect": "Irreversible",
+    "requiredScopes": [ "payments.pay" ],
+    "requiredArguments": [ "amount", "currency" ],
+    "resource": {
+      "type": "invoice",
+      "idArgument": "invoiceId",
+      "relation": "can_pay",
+      "conditionArguments": { "amount": "amount" }
+    },
+    "argumentRules": [
+      { "argument": "amount", "type": "number", "min": 0.01, "max": 25000, "onViolation": "Deny", "message": "Payments must be between 0.01 and 25,000." },
+      { "argument": "currency", "type": "string", "allowed": [ "USD", "EUR", "GBP" ], "onViolation": "Deny" },
+      { "argument": "amount", "type": "number", "max": 1000, "onViolation": "RequireApproval", "message": "Payments over 1,000 need human approval." }
+    ]
+  },
+  {
+    "id": "email.send",
+    "description": "Sends an email on the user's behalf.",
+    "owner": "group:messaging-platform",
+    "riskTier": 3,
+    "sideEffect": "Irreversible",
+    "requiredScopes": [ "email.send" ],
+    "requiredArguments": [ "to", "subject" ],
+    "argumentRules": [
+      { "argument": "to", "type": "emailDomain", "allowed": [ "contoso.com" ], "onViolation": "RequireApproval", "message": "Email outside contoso.com needs human approval." }
+    ]
+  }
+]

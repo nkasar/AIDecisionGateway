@@ -1,0 +1,78 @@
+using System.Text.Json.Serialization;
+
+namespace DecisionGateway.Abstractions;
+
+[JsonConverter(typeof(JsonStringEnumConverter<AgentAutonomy>))]
+public enum AgentAutonomy { Delegated, Autonomous }
+
+[JsonConverter(typeof(JsonStringEnumConverter<LifecycleStatus>))]
+public enum LifecycleStatus { Draft, Approved, Suspended, Retired }
+
+[JsonConverter(typeof(JsonStringEnumConverter<SideEffect>))]
+public enum SideEffect { None, Reversible, Irreversible }
+
+[JsonConverter(typeof(JsonStringEnumConverter<RuleViolation>))]
+public enum RuleViolation { Deny, RequireApproval }
+
+public sealed record AgentDescriptor
+{
+    public required string Id { get; init; }
+    public string Description { get; init; } = "";
+    public string Owner { get; init; } = "";
+    public AgentAutonomy Autonomy { get; init; }
+    public int RiskTier { get; init; }
+    public LifecycleStatus Status { get; init; } = LifecycleStatus.Draft;
+}
+
+/// <summary>Maps tool arguments to the FGA object the call acts on.</summary>
+public sealed record ResourceBinding
+{
+    /// <summary>FGA type, e.g. <c>invoice</c>.</summary>
+    public required string Type { get; init; }
+
+    /// <summary>Argument that holds the object id, e.g. <c>invoiceId</c>.</summary>
+    public required string IdArgument { get; init; }
+
+    /// <summary>FGA relation the principal needs on the object, e.g. <c>can_pay</c>.</summary>
+    public required string Relation { get; init; }
+
+    /// <summary>FGA condition parameter name to argument name, e.g. <c>amount</c> to <c>amount</c>.</summary>
+    public Dictionary<string, string> ConditionArguments { get; init; } = new();
+}
+
+/// <summary>A declarative rule on one tool argument (Phase 0 stand-in for CEL rules).</summary>
+public sealed record ArgumentRule
+{
+    public required string Argument { get; init; }
+
+    /// <summary><c>number</c>, <c>string</c> or <c>emailDomain</c>.</summary>
+    public required string Type { get; init; }
+
+    public decimal? Min { get; init; }
+    public decimal? Max { get; init; }
+    public string[]? Allowed { get; init; }
+    public RuleViolation OnViolation { get; init; } = RuleViolation.Deny;
+    public string? Message { get; init; }
+}
+
+public sealed record ToolDescriptor
+{
+    public required string Id { get; init; }
+    public string Description { get; init; } = "";
+    public string Owner { get; init; } = "";
+    public int RiskTier { get; init; }
+    public SideEffect SideEffect { get; init; }
+    public string[] RequiredScopes { get; init; } = [];
+    public string[] RequiredArguments { get; init; } = [];
+    public ResourceBinding? Resource { get; init; }
+    public ArgumentRule[] ArgumentRules { get; init; } = [];
+    public LifecycleStatus Status { get; init; } = LifecycleStatus.Approved;
+}
+
+public interface IRegistry
+{
+    ValueTask<AgentDescriptor?> GetAgentAsync(string agentId, CancellationToken ct = default);
+    ValueTask<ToolDescriptor?> GetToolAsync(string toolId, CancellationToken ct = default);
+    ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default);
+    ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default);
+}

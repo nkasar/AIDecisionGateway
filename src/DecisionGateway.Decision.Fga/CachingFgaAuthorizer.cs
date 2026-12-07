@@ -1,0 +1,74 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using Microsoft.Extensions.Caching.Hybrid;
+using Microsoft.Extensions.Options;
+
+namespace DecisionGateway.Decision.Fga;
+
+/// <summary>
+/// Caches results of checks marked <see cref="FgaCheck.Cacheable"/> (tier 0-1 tools, no time-dependent context)
+/// in HybridCache: in-process L1, plus Redis L2 when configured. Misses are still sent as one batch.
+/// Errors are never cached. Keys include the store and model id, so a new model starts a fresh cache.
+/// </summary>
+public sealed class CachingFgaAuthorizer(
+    IFgaAuthorizer inner,
+    HybridCache cache,
+    FgaState state,
+    IOptions<OpenFgaOptions> options) : IFgaAuthorizer
+{
+    public const string CacheTag = "fga";
+
+    private static readonly HybridCacheEntryOptions ReadOnly = new()
+    {
+        Flags = HybridCacheEntryFlags.DisableUnderlyingData
+              | HybridCacheEntryFlags.DisableLocalCacheWrite
+              | HybridCacheEntryFlags.DisableDistributedCacheWrite
+    };
+
+    public sealed record CachedCheck(bool Allowed);
+
+    public async Task<IReadOnlyList<FgaCheckResult>> CheckAsync(
+        IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
+    {
+        var results = new FgaCheckResult?[checks.Count];
+        var misses = new List<int>();
+
+        for (var i = 0; i < checks.Count; i++)
+        {
+            if (!checks[i].Cacheable || consistency == FgaConsistency.HigherConsistency || !state.Ready)
+            {
+                misses.Add(i);
+                continue;
+            }
+            var hit = await cache.GetOrCreateAsync<CachedCheck?>(
+                Key(checks[i]), _ => ValueTask.FromResult<CachedCheck?>(null), ReadOnly, cancellationToken: ct);
+            if (hit is null) misses.Add(i);
+            else results[i] = new FgaCheckResult(checks[i], hit.Allowed, FromCache: true);
+        }
+
+        if (misses.Count > 0)
+        {
+            var fresh = await inner.CheckAsync(misses.Select(i => checks[i]).ToList(), consistency, ct);
+            var ttl = TimeSpan.FromSeconds(Math.Max(1, options.Value.CacheSeconds));
+            var entry = new HybridCacheEntryOptions { Expiration = ttl, LocalCacheExpiration = ttl };
+            for (var j = 0; j < misses.Count; j++)
+            {
+                var r = fresh[j];
+                results[misses[j]] = r;
+                if (r.Check.Cacheable && r.Error is null && state.Ready)
+                    await cache.SetAsync(Key(r.Check), new CachedCheck(r.Allowed), entry, [CacheTag], ct);
+            }
+        }
+        return results!;
+    }
+
+    private string Key(FgaCheck c)
+    {
+        var ctx = c.Context is { Count: > 0 }
+            ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(c.Context.OrderBy(k => k.Key)))))[..16]
+            : "-";
+        return $"fga:{state.StoreId}:{state.ModelId}:{c.User}|{c.Relation}|{c.Object}|{ctx}";
+    }
+}

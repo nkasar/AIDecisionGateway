@@ -1,0 +1,96 @@
+using System.Security.Claims;
+using DecisionGateway.Abstractions;
+using DecisionGateway.Decision.Api;
+using DecisionGateway.Decision.Engine;
+using DecisionGateway.Decision.Fga;
+using DecisionGateway.Infrastructure;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Extensions.Caching.Hybrid;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.AddServiceDefaults();
+
+builder.Services.AddGatewayInfrastructure(builder.Configuration);
+builder.Services.AddOpenFga(builder.Configuration);
+builder.Services.AddDecisionEngine();
+builder.Services.AddOpenApi();
+builder.Services.AddProblemDetails();
+
+// ---- Authentication: access tokens from the Gateway STS ----
+var auth = builder.Configuration.GetSection("Gateway:Auth");
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(o =>
+    {
+        o.MapInboundClaims = false;
+        o.MetadataAddress = auth["MetadataAddress"] ?? "http://localhost:5100/.well-known/openid-configuration";
+        o.RequireHttpsMetadata = auth.GetValue("RequireHttpsMetadata", true);
+        o.TokenValidationParameters.ValidIssuer = auth["Issuer"];
+        o.TokenValidationParameters.ValidAudience = auth["Audience"] ?? "decision-gateway";
+        o.TokenValidationParameters.ValidTypes = ["at+jwt"];
+        o.TokenValidationParameters.ValidAlgorithms = ["RS256"];
+        o.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
+        o.TokenValidationParameters.NameClaimType = "sub";
+    });
+builder.Services.AddAuthorizationBuilder()
+    .AddPolicy("agent", p => p.RequireAuthenticatedUser().RequireAssertion(c =>
+        PrincipalFactory.FromClaims(c.User) is { PrimaryAgent: not null }))
+    .AddPolicy("admin", p => p.RequireAuthenticatedUser().RequireAssertion(c =>
+        c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("gateway.admin"))));
+
+var app = builder.Build();
+app.UseExceptionHandler();
+app.UseAuthentication();
+app.UseAuthorization();
+if (app.Environment.IsDevelopment()) app.MapOpenApi();
+app.MapDefaultEndpoints();
+
+app.MapGet("/", () => Results.Ok(new { service = "decision-gateway-pdp", docs = "/openapi/v1.json" }));
+
+// ---- Decisions ----
+app.MapPost("/v1/decisions", async (DecisionRequest request, ClaimsPrincipal user, IDecisionEngine engine, CancellationToken ct) =>
+{
+    var principal = PrincipalFactory.FromClaims(user)!;
+    return Results.Ok(await engine.DecideAsync(request, principal, ct));
+}).RequireAuthorization("agent").WithName("Decide");
+
+app.MapGet("/v1/whoami", (ClaimsPrincipal user) => Results.Ok(PrincipalFactory.FromClaims(user)))
+    .RequireAuthorization();
+
+// ---- Registry (read-only in Phase 0) ----
+app.MapGet("/v1/registry/agents", async (IRegistry r, CancellationToken ct) => Results.Ok(await r.ListAgentsAsync(ct))).RequireAuthorization();
+app.MapGet("/v1/registry/tools", async (IRegistry r, CancellationToken ct) => Results.Ok(await r.ListToolsAsync(ct))).RequireAuthorization();
+
+// ---- Kill switch ----
+var ks = app.MapGroup("/v1/killswitch").RequireAuthorization("admin");
+ks.MapGet("/", async (IKillSwitch k, CancellationToken ct) => Results.Ok(await k.ListAsync(ct)));
+ks.MapPost("/", async (KillSwitchRequest body, ClaimsPrincipal user, IKillSwitch k, TimeProvider clock, CancellationToken ct) =>
+{
+    var target = body.Scope == KillSwitchScope.Global ? "*" : body.Target;
+    if (string.IsNullOrWhiteSpace(target)) return Results.BadRequest(new { error = "target is required unless scope is Global" });
+    var entry = new KillSwitchEntry(body.Scope, target, body.Reason ?? "not given", user.FindFirstValue("sub") ?? "unknown", clock.GetUtcNow());
+    await k.ActivateAsync(entry, ct);
+    return Results.Ok(entry);
+});
+ks.MapDelete("/{scope}/{target}", async (KillSwitchScope scope, string target, IKillSwitch k, CancellationToken ct) =>
+    await k.DeactivateAsync(scope, target, ct) ? Results.NoContent() : Results.NotFound());
+
+// ---- Audit ----
+var audit = app.MapGroup("/v1/audit").RequireAuthorization("admin");
+audit.MapGet("/decisions", async (IAuditSink a, int? limit, CancellationToken ct) => Results.Ok(await a.RecentAsync(Math.Clamp(limit ?? 50, 1, 500), ct)));
+audit.MapGet("/decisions/{id}", async (string id, IAuditSink a, CancellationToken ct) =>
+    await a.GetAsync(id, ct) is { } r ? Results.Ok(r) : Results.NotFound());
+audit.MapGet("/verify", async (IAuditSink a, CancellationToken ct) => Results.Ok(await a.VerifyAsync(ct)));
+
+// ---- Admin ----
+app.MapPost("/v1/admin/cache/flush", async (HybridCache cache, CancellationToken ct) =>
+{
+    await cache.RemoveByTagAsync(CachingFgaAuthorizer.CacheTag, ct);
+    return Results.NoContent();
+}).RequireAuthorization("admin");
+app.MapGet("/v1/admin/fga", (FgaState s) => Results.Ok(new { s.Ready, s.StoreId, s.ModelId })).RequireAuthorization("admin");
+
+app.Run();
+
+public sealed record KillSwitchRequest(KillSwitchScope Scope, string? Target, string? Reason);
+
+public partial class Program;

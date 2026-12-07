@@ -1,2 +1,140 @@
-# AIDecisionGateway
-Gentic AI Decision Gateway
+# Decision Gateway — Phase 0 walking skeleton (.NET 10)
+
+The thinnest end-to-end slice of the plan in `..\Plan`:
+
+```
+user sign-in ─► Gateway STS ─► token exchange (sub = user, act = agent)
+                                    │
+agent ── POST /v1/decisions + Bearer token ──► Decision service (PDP)
+                                                 ├─ kill switch            (in-memory | Redis)
+                                                 ├─ request validation     (tool registry)
+                                                 ├─ principal              (agent registry, tier, autonomy)
+                                                 ├─ scopes                 (token)
+                                                 ├─ relationships          (OpenFGA BatchCheck + HybridCache)
+                                                 ├─ argument rules         (tool manifest)
+                                                 └─ hash-chained audit     (in-memory | PostgreSQL)
+```
+
+It returns `Permit`, `PermitWithObligations`, `RequireApproval` or `Deny`, with reason codes and per-stage timings.
+
+## Quick start (containers, everything in memory)
+
+Needs Docker Desktop.
+
+```powershell
+docker compose up --build -d
+./scripts/demo.ps1
+```
+
+The demo signs in 3 users, exchanges tokens for 3 agents, runs 19 scenarios across 5 tools, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 19 scenarios returned the expected decision.`
+
+| Service | URL on your machine |
+|---|---|
+| Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
+| Gateway STS | http://localhost:5100 |
+| OpenFGA HTTP API | http://localhost:18080 |
+
+Stop with `docker compose down`.
+
+## Durable mode (PostgreSQL + Redis)
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build -d
+./scripts/demo.ps1
+docker compose -f docker-compose.yml -f docker-compose.durable.yml down      # add -v to delete the data volume
+```
+
+This keeps audit records and OpenFGA data in PostgreSQL, stores the kill switch in Redis, and uses Redis as the second-level cache.
+
+## Storage and caching options
+
+| Setting (env var form) | Values | Default |
+|---|---|---|
+| `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` |
+| `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`) | `InMemory` |
+| `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 | unset |
+| `Gateway__OpenFga__CacheSeconds` | TTL for cached FGA results | `30` |
+| `Gateway__KillSwitch__CacheSeconds` | How long a node reuses its Redis kill-switch snapshot | `1` |
+
+What is cached, and what never is:
+- **Cached:** FGA results for tier 0–1 tools whose checks carry no time-dependent context, keyed by store, model and check. A new model starts a fresh cache. Flush with `POST /v1/admin/cache/flush`.
+- **Never cached:** consent checks (they depend on the current time), checks with amount conditions, all tier 2–3 checks (run at higher consistency), and errors.
+- The agent/tool registry is loaded once into frozen in-memory dictionaries, so it needs no cache.
+- The kill switch keeps a 1-second snapshot per node. If Redis goes down, it uses the last known state.
+
+## Run without containers (Aspire)
+
+```powershell
+dotnet run --project src/DecisionGateway.AppHost                    # in memory
+dotnet run --project src/DecisionGateway.AppHost -- --Durable=true  # PostgreSQL + Redis
+```
+
+OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. The Aspire dashboard shows traces, logs and metrics.
+
+## Tests
+
+```powershell
+dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
+```
+
+25 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and STS token exchange.
+
+## Test data: 3 agents, 5 tools
+
+| Agent | Mode | Tier | Tools granted |
+|---|---|---|---|
+| `invoice-assistant` | delegated | 3 | invoices.get, payments.pay, email.send |
+| `support-copilot` | delegated | 2 | kb.search, tickets.create, invoices.get |
+| `report-bot` | autonomous | 1 | kb.search, invoices.get |
+
+| Tool | Tier | Rules |
+|---|---|---|
+| `kb.search` | 0 | — |
+| `invoices.get` | 1 | `can_read` on the invoice |
+| `tickets.create` | 2 | `can_create_ticket` on the queue; queue must be support or finance |
+| `payments.pay` | 3 | `can_pay` on the invoice, up to the approver's limit; approval over 1,000; hard maximum 25,000 |
+| `email.send` | 3 | approval for recipients outside contoso.com |
+
+Users: **alice** (finance; payment limit 5,000 on INV-42), **bob** (support), **carol** (her consent to support-copilot has expired).
+
+Change them in `policies/manifests/*.json` (registry) and `policies/fga/tuples.json` (relationships). Keep `policies/fga/model.fga` and `model.json` in step.
+
+## Calling it yourself
+
+```powershell
+$user  = (irm -Method Post http://localhost:5100/dev/login -ContentType application/json -Body '{"username":"alice"}').access_token
+$agent = (irm -Method Post http://localhost:5100/connect/token -ContentType application/x-www-form-urlencoded -Body @{
+  grant_type='urn:ietf:params:oauth:grant-type:token-exchange'; client_id='invoice-assistant'
+  client_secret='dev-only-invoice-assistant-secret'; subject_token=$user
+  subject_token_type='urn:ietf:params:oauth:token-type:access_token' }).access_token
+irm -Method Post http://localhost:5200/v1/decisions -Headers @{Authorization="Bearer $agent"} -ContentType application/json `
+  -Body '{"tool":"payments.pay","arguments":{"invoiceId":"INV-42","amount":1200,"currency":"USD"}}'
+```
+
+Admin endpoints (`/v1/killswitch`, `/v1/audit/...`, `/v1/admin/...`) need a token with the `gateway.admin` scope. Get one with the `gateway-admin` client (client credentials).
+
+## Layout
+
+```
+src/
+  DecisionGateway.Abstractions     contracts: requests, decisions, ports (FGA, audit, kill switch, registry)
+  DecisionGateway.Decision.Engine  pipeline + stages + combining (no infrastructure dependencies)
+  DecisionGateway.Decision.Fga     OpenFGA adapter, HybridCache decorator, store/model/tuple bootstrapper
+  DecisionGateway.Infrastructure   JSON registry, in-memory/Postgres audit, in-memory/Redis kill switch, cache wiring
+  DecisionGateway.Decision.Api     PDP host (JWT validation, endpoints)        + Dockerfile
+  DecisionGateway.Sts              dev Gateway STS (client credentials, RFC 8693) + Dockerfile
+  DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
+  DecisionGateway.AppHost          Aspire orchestration
+policies/   fga model + seed tuples, agent and tool manifests
+scripts/    demo.ps1
+tests/      unit tests
+```
+
+## Deliberate Phase 0 shortcuts
+
+- **Dev STS instead of a real IdP.** `/dev/login` stands in for OIDC sign-in and works only in Development. Client secrets are throwaway values in `appsettings.Development.json`. The signing key is created fresh each time the STS starts, so restarting it invalidates outstanding tokens. Phase 1 replaces this with Entra ID / Keycloak plus Duende.
+- **No enforcement proxy yet.** Agents call the PDP directly; the YARP and MCP proxies come in Phase 1.
+- **`RequireApproval` is a decision only.** There is no approval workflow or signed approval grant yet (Phase 2).
+- **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
+- **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself. In production these come from policy CI/CD and sync workers.
+- **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.

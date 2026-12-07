@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <UserSecretsId>decision-gateway-pdp</UserSecretsId>
+    <ContainerRepository>decision-gateway/pdp</ContainerRepository>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.Decision.Engine\DecisionGateway.Decision.Engine.csproj" />
+    <ProjectReference Include="..\DecisionGateway.Decision.Fga\DecisionGateway.Decision.Fga.csproj" />
+    <ProjectReference Include="..\DecisionGateway.Infrastructure\DecisionGateway.Infrastructure.csproj" />
+    <ProjectReference Include="..\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- FGA model, seed tuples and agent/tool manifests ship with the service. -->
+    <Content Include="..\..\policies\**\*.json" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

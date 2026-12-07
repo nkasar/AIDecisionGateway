@@ -1,0 +1,49 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace DecisionGateway.Abstractions;
+
+[JsonConverter(typeof(JsonStringEnumConverter<DecisionOutcome>))]
+public enum DecisionOutcome
+{
+    Permit,
+    PermitWithObligations,
+    RequireApproval,
+    RequireStepUp,
+    Deny
+}
+
+/// <summary>Machine-readable reason with a human-readable message.</summary>
+public sealed record Reason(string Code, string Message, string? Source = null);
+
+/// <summary>Something the enforcement point must do when it acts on a decision.</summary>
+public sealed record Obligation(string Type, string? Value = null);
+
+/// <summary>
+/// What a caller asks the decision service. The *who* (subject and actor chain) never comes
+/// from this body: it is taken from the validated access token.
+/// </summary>
+public sealed record DecisionRequest
+{
+    /// <summary>Tool id from the tool registry, e.g. <c>payments.pay</c>.</summary>
+    public required string Tool { get; init; }
+
+    /// <summary>Tool arguments exactly as the agent intends to send them.</summary>
+    public Dictionary<string, JsonElement> Arguments { get; init; } = new();
+
+    public string? RequestId { get; init; }
+    public string? TraceId { get; init; }
+}
+
+public sealed record StageTrace(string Stage, string Result, double DurationMs, string? Detail = null);
+
+public sealed record DecisionResponse
+{
+    public required string DecisionId { get; init; }
+    public required DecisionOutcome Decision { get; init; }
+    public IReadOnlyList<Reason> Reasons { get; init; } = [];
+    public IReadOnlyList<Obligation> Obligations { get; init; } = [];
+    public IReadOnlyList<StageTrace> Stages { get; init; } = [];
+    public double DurationMs { get; init; }
+    public string? Resource { get; init; }
+}

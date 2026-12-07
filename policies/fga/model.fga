@@ -1,0 +1,45 @@
+# Human-readable source of the walking-skeleton authorization model.
+# model.json is the same model in OpenFGA's JSON form (what the bootstrapper writes).
+# Keep both in step; Phase 1 generates model.json from this file in CI (`fga model transform`).
+
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user, group#member]
+
+type agent
+  relations
+    # users who consented to this agent acting for them, until consent_expires
+    define delegator: [user with consent_valid]
+
+type tool
+  relations
+    # agent-side grant (owned by the tool owner, requested in the agent manifest)
+    define allowed_agent: [agent]
+    # user-side grant: whose behalf the tool may be used on
+    define allowed_user: [user, group#member]
+
+type invoice
+  relations
+    define approver: [user with amount_within_limit, group#member with amount_within_limit]
+    # Not "or approver": approver carries an amount condition, and a read has no amount to evaluate it with.
+    define viewer: [user, group#member, agent]
+    define can_read: viewer
+    define can_pay: approver
+
+type queue
+  relations
+    define writer: [user, group#member, agent]
+    define can_create_ticket: writer
+
+condition consent_valid(current_time: timestamp, consent_expires: timestamp) {
+  current_time < consent_expires
+}
+
+condition amount_within_limit(amount: double, limit: double) {
+  amount <= limit
+}

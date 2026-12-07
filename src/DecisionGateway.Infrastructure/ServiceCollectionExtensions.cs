@@ -1,0 +1,79 @@
+using DecisionGateway.Abstractions;
+using DecisionGateway.Infrastructure.Audit;
+using DecisionGateway.Infrastructure.KillSwitch;
+using DecisionGateway.Infrastructure.Registry;
+using Microsoft.Extensions.Caching.StackExchangeRedis;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
+using StackExchange.Redis;
+
+namespace DecisionGateway.Infrastructure;
+
+public static class ServiceCollectionExtensions
+{
+    /// <summary>
+    /// Registry, audit store, kill switch and caching, each with an in-memory and a durable provider:
+    /// <list type="bullet">
+    /// <item><c>Gateway:Audit:Provider</c> = <c>InMemory</c> (default) | <c>Postgres</c> (needs <c>ConnectionStrings:auditdb</c>)</item>
+    /// <item><c>Gateway:KillSwitch:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
+    /// <item>HybridCache always has an in-process L1; Redis becomes its L2 when <c>ConnectionStrings:redis</c> is set.</item>
+    /// </list>
+    /// </summary>
+    public static IServiceCollection AddGatewayInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.Configure<RegistryOptions>(configuration.GetSection(RegistryOptions.Section));
+        services.AddSingleton<IRegistry, JsonFileRegistry>();
+
+        var redisConnection = configuration.GetConnectionString("redis");
+        if (!string.IsNullOrWhiteSpace(redisConnection))
+        {
+            services.AddSingleton<IConnectionMultiplexer>(_ =>
+            {
+                var options = ConfigurationOptions.Parse(redisConnection);
+                options.AbortOnConnectFail = false; // keep starting; kill switch falls back to last known state
+                return ConnectionMultiplexer.Connect(options);
+            });
+            // Redis as HybridCache L2, sharing the one multiplexer.
+            services.AddStackExchangeRedisCache(o => o.InstanceName = "dg:cache:");
+            services.AddOptions<RedisCacheOptions>()
+                .Configure<IConnectionMultiplexer>((o, mux) => o.ConnectionMultiplexerFactory = () => Task.FromResult(mux));
+        }
+        services.AddHybridCache(o =>
+        {
+            o.DefaultEntryOptions = new() { Expiration = TimeSpan.FromSeconds(30), LocalCacheExpiration = TimeSpan.FromSeconds(30) };
+        });
+
+        // ---- Audit ----
+        var auditProvider = configuration["Gateway:Audit:Provider"] ?? "InMemory";
+        if (auditProvider.Equals("Postgres", StringComparison.OrdinalIgnoreCase))
+        {
+            var cs = configuration.GetConnectionString("auditdb")
+                     ?? throw new InvalidOperationException("Gateway:Audit:Provider is Postgres but ConnectionStrings:auditdb is not set.");
+            services.AddSingleton(_ => NpgsqlDataSource.Create(cs));
+            services.AddSingleton<PostgresAuditSink>();
+            services.AddSingleton<IAuditSink>(sp => sp.GetRequiredService<PostgresAuditSink>());
+            services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<PostgresAuditSink>());
+        }
+        else
+        {
+            services.AddSingleton<IAuditSink>(_ => new InMemoryAuditSink(configuration.GetValue("Gateway:Audit:InMemoryCapacity", 10_000)));
+        }
+
+        // ---- Kill switch ----
+        services.Configure<KillSwitchOptions>(configuration.GetSection(KillSwitchOptions.Section));
+        var ksProvider = configuration["Gateway:KillSwitch:Provider"] ?? "InMemory";
+        if (ksProvider.Equals("Redis", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(redisConnection))
+                throw new InvalidOperationException("Gateway:KillSwitch:Provider is Redis but ConnectionStrings:redis is not set.");
+            services.AddSingleton<IKillSwitch, RedisKillSwitch>();
+        }
+        else
+        {
+            services.AddSingleton<IKillSwitch, InMemoryKillSwitch>();
+        }
+        return services;
+    }
+}

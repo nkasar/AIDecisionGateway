@@ -1,0 +1,92 @@
+{
+  "schema_version": "1.1",
+  "type_definitions": [
+    { "type": "user" },
+    {
+      "type": "group",
+      "relations": { "member": { "this": {} } },
+      "metadata": {
+        "relations": {
+          "member": { "directly_related_user_types": [ { "type": "user" }, { "type": "group", "relation": "member" } ] }
+        }
+      }
+    },
+    {
+      "type": "agent",
+      "relations": { "delegator": { "this": {} } },
+      "metadata": {
+        "relations": {
+          "delegator": { "directly_related_user_types": [ { "type": "user", "condition": "consent_valid" } ] }
+        }
+      }
+    },
+    {
+      "type": "tool",
+      "relations": {
+        "allowed_agent": { "this": {} },
+        "allowed_user": { "this": {} }
+      },
+      "metadata": {
+        "relations": {
+          "allowed_agent": { "directly_related_user_types": [ { "type": "agent" } ] },
+          "allowed_user": { "directly_related_user_types": [ { "type": "user" }, { "type": "group", "relation": "member" } ] }
+        }
+      }
+    },
+    {
+      "type": "invoice",
+      "relations": {
+        "approver": { "this": {} },
+        "viewer": { "this": {} },
+        "can_read": { "computedUserset": { "relation": "viewer" } },
+        "can_pay": { "computedUserset": { "relation": "approver" } }
+      },
+      "metadata": {
+        "relations": {
+          "approver": {
+            "directly_related_user_types": [
+              { "type": "user", "condition": "amount_within_limit" },
+              { "type": "group", "relation": "member", "condition": "amount_within_limit" }
+            ]
+          },
+          "viewer": {
+            "directly_related_user_types": [ { "type": "user" }, { "type": "group", "relation": "member" }, { "type": "agent" } ]
+          },
+          "can_read": { "directly_related_user_types": [] },
+          "can_pay": { "directly_related_user_types": [] }
+        }
+      }
+    },
+    {
+      "type": "queue",
+      "relations": {
+        "writer": { "this": {} },
+        "can_create_ticket": { "computedUserset": { "relation": "writer" } }
+      },
+      "metadata": {
+        "relations": {
+          "writer": { "directly_related_user_types": [ { "type": "user" }, { "type": "group", "relation": "member" }, { "type": "agent" } ] },
+          "can_create_ticket": { "directly_related_user_types": [] }
+        }
+      }
+    }
+  ],
+  "conditions": {
+    "consent_valid": {
+      "name": "consent_valid",
+      "expression": "current_time < consent_expires",
+      "parameters": {
+        "current_time": { "type_name": "TYPE_NAME_TIMESTAMP" },
+        "consent_expires": { "type_name": "TYPE_NAME_TIMESTAMP" }
+      }
+    },
+    "amount_within_limit": {
+      "name": "amount_within_limit",
+      "expression": "amount <= limit",
+      "parameters": {
+        "amount": { "type_name": "TYPE_NAME_DOUBLE" },
+        "limit": { "type_name": "TYPE_NAME_DOUBLE" }
+      }
+    }
+  }
+}

@@ -1,0 +1,64 @@
+# Overlay: durable storage instead of in-memory.
+#   docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build
+# The passwords below are throwaway local-development values.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: dev-only-password
+      POSTGRES_DB: auditdb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d auditdb"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  openfga-migrate:
+    image: openfga/openfga:v1.23.0
+    command: migrate
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://gateway:dev-only-password@postgres:5432/openfga?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  openfga:
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://gateway:dev-only-password@postgres:5432/openfga?sslmode=disable
+    depends_on:
+      openfga-migrate:
+        condition: service_completed_successfully
+
+  pdp:
+    environment:
+      Gateway__Audit__Provider: Postgres
+      Gateway__KillSwitch__Provider: Redis
+      ConnectionStrings__auditdb: Host=postgres;Port=5432;Database=auditdb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable
+      ConnectionStrings__redis: redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      openfga:
+        condition: service_started
+      sts:
+        condition: service_started
+
+volumes:
+  pgdata:

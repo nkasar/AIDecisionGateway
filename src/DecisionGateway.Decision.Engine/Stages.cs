@@ -1,0 +1,225 @@
+using System.Globalization;
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+
+namespace DecisionGateway.Decision.Engine;
+
+/// <summary>Stage 1: global, tenant, agent and tool kill switches.</summary>
+public sealed class KillSwitchStage(IKillSwitch killSwitch) : IDecisionStage
+{
+    public string Name => "KillSwitch";
+    public int Order => 100;
+
+    public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var agent = ctx.Principal.PrimaryAgent is { } a ? GatewayPrincipal.IdOf(a) : null;
+        var hit = await killSwitch.FindActiveAsync(ctx.Principal.TenantId, agent, ctx.Request.Tool, ct);
+        return hit is null
+            ? StageResult.Continue
+            : StageResult.Deny($"KILLSWITCH.{hit.Scope.ToString().ToUpperInvariant()}",
+                $"Kill switch active for {hit.Scope} '{hit.Target}': {hit.Reason}");
+    }
+}
+
+/// <summary>Stage 2: the tool exists, is approved, and required arguments are present.</summary>
+public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
+{
+    public string Name => "RequestValidation";
+    public int Order => 200;
+
+    public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var tool = await registry.GetToolAsync(ctx.Request.Tool, ct);
+        if (tool is null) return StageResult.Deny("REQUEST.UNKNOWN_TOOL", $"Tool '{ctx.Request.Tool}' is not registered.");
+        if (tool.Status != LifecycleStatus.Approved) return StageResult.Deny("REQUEST.TOOL_NOT_APPROVED", $"Tool '{tool.Id}' is {tool.Status}.");
+
+        var required = tool.RequiredArguments.Concat(tool.Resource is { } r ? [r.IdArgument] : []).Distinct();
+        foreach (var arg in required)
+        {
+            if (!ctx.Request.Arguments.TryGetValue(arg, out var v) || v.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                return StageResult.Deny("REQUEST.MISSING_ARGUMENT", $"Argument '{arg}' is required by '{tool.Id}'.");
+        }
+
+        ctx.Tool = tool;
+        if (tool.Resource is { } binding)
+        {
+            var id = ctx.Request.Arguments[binding.IdArgument];
+            var idText = id.ValueKind == JsonValueKind.String ? id.GetString() : id.GetRawText();
+            if (string.IsNullOrWhiteSpace(idText) || idText.Contains(' ') || idText.Contains('#') || idText.Contains(':'))
+                return StageResult.Deny("REQUEST.INVALID_RESOURCE_ID", $"Argument '{binding.IdArgument}' is not a valid object id.");
+            ctx.ResourceObject = $"{binding.Type}:{idText}";
+        }
+        return StageResult.Ok($"tool tier {tool.RiskTier}");
+    }
+}
+
+/// <summary>Stage 3: the calling agent is registered, approved, cleared for the tool's tier, and used in its declared mode.</summary>
+public sealed class PrincipalStage(IRegistry registry) : IDecisionStage
+{
+    public string Name => "Principal";
+    public int Order => 300;
+
+    public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var p = ctx.Principal;
+        if (p.PrimaryAgent is null)
+            return StageResult.Deny("PRINCIPAL.NO_AGENT", "Requests must come from an agent; a plain user token is not accepted.");
+
+        // Every agent in the chain must be registered and approved.
+        foreach (var actor in p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent])
+        {
+            var a = await registry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct);
+            if (a is null) return StageResult.Deny("PRINCIPAL.UNKNOWN_AGENT", $"{actor} is not registered.");
+            if (a.Status != LifecycleStatus.Approved) return StageResult.Deny("PRINCIPAL.AGENT_NOT_APPROVED", $"{actor} is {a.Status}.");
+        }
+
+        var agent = (await registry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
+        ctx.Agent = agent;
+        var tool = ctx.Tool!;
+
+        if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)
+            return StageResult.Deny("PRINCIPAL.DELEGATION_REQUIRED", $"{agent.Id} is a delegated agent and must act on behalf of a user.");
+
+        if (agent.RiskTier < tool.RiskTier)
+            return StageResult.Deny("PRINCIPAL.AGENT_TIER_TOO_LOW", $"{agent.Id} is approved for tier {agent.RiskTier}; {tool.Id} is tier {tool.RiskTier}.");
+
+        if (!p.IsDelegated && tool.SideEffect == SideEffect.Irreversible)
+            return new StageResult.EscalateResult(DecisionOutcome.RequireApproval,
+                new Reason("POLICY.AUTONOMOUS_IRREVERSIBLE", $"Autonomous agents need approval for irreversible tool {tool.Id}."));
+
+        return StageResult.Ok($"{agent.Id} ({agent.Autonomy}, tier {agent.RiskTier})");
+    }
+}
+
+/// <summary>Stage 4: the token's scopes cover what the tool requires.</summary>
+public sealed class ScopeStage : IDecisionStage
+{
+    public string Name => "Scope";
+    public int Order => 400;
+
+    public ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var missing = ctx.Tool!.RequiredScopes.Where(s => !ctx.Principal.Scopes.Contains(s)).ToArray();
+        return ValueTask.FromResult(missing.Length == 0
+            ? StageResult.Continue
+            : StageResult.Deny("SCOPE.INSUFFICIENT", $"Token lacks scope(s): {string.Join(", ", missing)}."));
+    }
+}
+
+/// <summary>
+/// Stage 5: OpenFGA relationship checks. Effective permission is the intersection of
+/// agent grants, user grants, consent and the user's (or autonomous agent's) right on the resource.
+/// </summary>
+public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
+{
+    public string Name => "Relationship";
+    public int Order => 500;
+
+    public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var checks = BuildChecks(ctx);
+        var consistency = ctx.Tool!.RiskTier >= 2 ? FgaConsistency.HigherConsistency : FgaConsistency.MinimizeLatency;
+        var results = await fga.CheckAsync(checks, consistency, ct);
+
+        var failed = results.FirstOrDefault(r => r.Error is not null);
+        if (failed is not null)
+            return StageResult.Deny("FGA.UNAVAILABLE", $"Authorization check failed ({failed.Error}); failing closed.");
+
+        var denied = results.FirstOrDefault(r => !r.Allowed);
+        if (denied is not null)
+            return StageResult.Deny("FGA.RELATIONSHIP_MISSING", $"Not allowed: {denied.Check}.");
+
+        var cached = results.Count(r => r.FromCache);
+        return StageResult.Ok($"{results.Count} checks passed ({cached} from cache)");
+    }
+
+    internal static List<FgaCheck> BuildChecks(DecisionContext ctx)
+    {
+        var p = ctx.Principal;
+        var tool = ctx.Tool!;
+        var toolObj = $"tool:{tool.Id}";
+        var cacheable = tool.RiskTier <= 1;
+        var checks = new List<FgaCheck>();
+
+        // Agent-side grant, for every agent in the chain (attenuation: never more than the weakest link).
+        foreach (var actor in p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent!])
+            checks.Add(new FgaCheck(actor, "allowed_agent", toolObj, Cacheable: cacheable));
+
+        var principalForResource = p.PrimaryAgent!;
+        if (p.IsDelegated)
+        {
+            // Consent depends on the current time, so it is never cached.
+            checks.Add(new FgaCheck(p.Subject, "delegator", p.PrimaryAgent!,
+                new Dictionary<string, object> { ["current_time"] = ctx.Now.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) }));
+            checks.Add(new FgaCheck(p.Subject, "allowed_user", toolObj, Cacheable: cacheable));
+            principalForResource = p.Subject;
+        }
+
+        if (ctx.ResourceObject is not null && tool.Resource is { } binding)
+        {
+            var condition = new Dictionary<string, object>();
+            foreach (var (param, argName) in binding.ConditionArguments)
+            {
+                if (ctx.Request.Arguments.TryGetValue(argName, out var v) && v.ValueKind == JsonValueKind.Number)
+                    condition[param] = v.GetDouble();
+            }
+            checks.Add(new FgaCheck(principalForResource, binding.Relation, ctx.ResourceObject,
+                condition.Count > 0 ? condition : null, Cacheable: cacheable && condition.Count == 0));
+        }
+        return checks;
+    }
+}
+
+/// <summary>Stage 6: declarative argument rules from the tool manifest.</summary>
+public sealed class ArgumentRuleStage : IDecisionStage
+{
+    public string Name => "ArgumentRules";
+    public int Order => 600;
+
+    public ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        StageResult? escalation = null;
+        foreach (var rule in ctx.Tool!.ArgumentRules)
+        {
+            if (!ctx.Request.Arguments.TryGetValue(rule.Argument, out var value)) continue;
+            var error = Violation(rule, value);
+            if (error is null) continue;
+
+            var reason = new Reason(
+                rule.OnViolation == RuleViolation.Deny ? "ARGUMENT.RULE_VIOLATION" : "ARGUMENT.APPROVAL_REQUIRED",
+                rule.Message ?? error);
+            if (rule.OnViolation == RuleViolation.Deny) return ValueTask.FromResult<StageResult>(new StageResult.DenyResult(reason));
+            escalation ??= new StageResult.EscalateResult(DecisionOutcome.RequireApproval, reason);
+        }
+        return ValueTask.FromResult(escalation ?? StageResult.Continue);
+    }
+
+    internal static string? Violation(ArgumentRule rule, JsonElement value)
+    {
+        switch (rule.Type)
+        {
+            case "number":
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetDecimal(out var n))
+                    return $"'{rule.Argument}' must be a number.";
+                if (rule.Min is { } min && n < min) return $"'{rule.Argument}' must be at least {min}.";
+                if (rule.Max is { } max && n > max) return $"'{rule.Argument}' must be at most {max}.";
+                return null;
+            case "string":
+                if (value.ValueKind != JsonValueKind.String) return $"'{rule.Argument}' must be a string.";
+                if (rule.Allowed is { Length: > 0 } allowed && !allowed.Contains(value.GetString(), StringComparer.OrdinalIgnoreCase))
+                    return $"'{rule.Argument}' must be one of: {string.Join(", ", allowed)}.";
+                return null;
+            case "emailDomain":
+                if (value.ValueKind != JsonValueKind.String) return $"'{rule.Argument}' must be an email address.";
+                var email = value.GetString()!;
+                var at = email.LastIndexOf('@');
+                if (at <= 0 || at == email.Length - 1) return $"'{rule.Argument}' is not a valid email address.";
+                var domain = email[(at + 1)..];
+                if (rule.Allowed is { Length: > 0 } domains && !domains.Contains(domain, StringComparer.OrdinalIgnoreCase))
+                    return $"Recipient domain '{domain}' is outside the allowed domains.";
+                return null;
+            default:
+                return $"Unknown rule type '{rule.Type}' on '{rule.Argument}'; failing closed.";
+        }
+    }
+}

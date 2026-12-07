@@ -1,0 +1,127 @@
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using DecisionGateway.Decision.Api;
+using DecisionGateway.Decision.Fga;
+using DecisionGateway.Sts;
+using Microsoft.Extensions.Caching.Hybrid;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.JsonWebTokens;
+using OpenFga.Sdk.Client.Model;
+
+namespace DecisionGateway.Decision.Engine.Tests;
+
+public sealed class CachingTests
+{
+    [Fact]
+    public async Task Cacheable_checks_are_served_from_cache_and_others_always_go_to_fga()
+    {
+        var services = new ServiceCollection();
+        services.AddHybridCache();
+        var cache = services.BuildServiceProvider().GetRequiredService<HybridCache>();
+
+        var fake = new FakeFga();
+        var state = new FgaState();
+        state.Set("store1", "model1");
+        var caching = new CachingFgaAuthorizer(fake, cache, state, Options.Create(new OpenFgaOptions { CacheSeconds = 60 }));
+
+        FgaCheck[] checks =
+        [
+            new("agent:report-bot", "allowed_agent", "tool:invoices.get", Cacheable: true),
+            new("user:alice", "delegator", "agent:x", new Dictionary<string, object> { ["current_time"] = "2026-01-01T00:00:00Z" })
+        ];
+
+        var first = await caching.CheckAsync(checks, FgaConsistency.MinimizeLatency, TestContext.Current.CancellationToken);
+        var second = await caching.CheckAsync(checks, FgaConsistency.MinimizeLatency, TestContext.Current.CancellationToken);
+
+        Assert.All(first, r => Assert.False(r.FromCache));
+        Assert.True(second[0].FromCache);
+        Assert.False(second[1].FromCache);
+        Assert.Equal(3, fake.Received.Count); // 2 on the first call, only the uncacheable one on the second
+
+        // Higher consistency (tier 2+) bypasses the cache entirely.
+        var strict = await caching.CheckAsync(checks, FgaConsistency.HigherConsistency, TestContext.Current.CancellationToken);
+        Assert.All(strict, r => Assert.False(r.FromCache));
+    }
+}
+
+public sealed class ModelAndPrincipalTests
+{
+    [Fact]
+    public void Fga_model_json_deserializes_into_the_sdk_request()
+    {
+        var json = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "policies", "fga", "model.json"));
+        var model = JsonSerializer.Deserialize<ClientWriteAuthorizationModelRequest>(json)!;
+        Assert.Equal("1.1", model.SchemaVersion);
+        Assert.Contains(model.TypeDefinitions, t => t.Type == "invoice");
+        Assert.True(model.Conditions!.ContainsKey("amount_within_limit"));
+    }
+
+    [Fact]
+    public void Nested_act_claim_becomes_actor_chain_current_actor_first()
+    {
+        var chain = PrincipalFactory.ParseActorChain("""{"sub":"agent:b","act":{"sub":"agent:a"}}""");
+        Assert.Equal(["agent:b", "agent:a"], chain);
+    }
+}
+
+public sealed class TokenServiceTests
+{
+    private static TokenService Sts() => new(Options.Create(new StsOptions
+    {
+        Users = [new StsUser { Username = "alice", Scopes = ["invoices.read", "payments.pay", "kb.search"] }],
+        Clients =
+        [
+            new StsClient { ClientId = "invoice-assistant", ClientSecret = "s1", GrantTypes = ["token-exchange"], Scopes = ["invoices.read", "payments.pay", "email.send"] },
+            new StsClient { ClientId = "support-copilot", ClientSecret = "s2", GrantTypes = ["token-exchange"], Scopes = ["invoices.read", "kb.search"] },
+            new StsClient { ClientId = "report-bot", ClientSecret = "s3", GrantTypes = ["client_credentials"], Scopes = ["invoices.read"], Subject = "agent:report-bot" }
+        ]
+    }), TimeProvider.System);
+
+    [Fact]
+    public async Task Token_exchange_adds_actor_and_narrows_scopes()
+    {
+        var sts = Sts();
+        var user = sts.DevLogin("alice");
+        var agent = sts.AuthenticateClient("invoice-assistant", "s1");
+
+        var delegated = await sts.ExchangeAsync(agent, user.AccessToken, TokenService.AccessTokenType, null, "task_1");
+        var jwt = new JsonWebToken(delegated.AccessToken);
+
+        Assert.Equal("user:alice", jwt.Subject);
+        Assert.Equal("decision-gateway", jwt.Audiences.Single());
+        Assert.Equal("invoices.read payments.pay", delegated.Scope); // email.send: agent has it, user does not
+        Assert.Equal("agent:invoice-assistant", jwt.GetPayloadValue<JsonElement>("act").GetProperty("sub").GetString());
+        Assert.Equal("task_1", jwt.GetPayloadValue<string>("task_id"));
+    }
+
+    [Fact]
+    public async Task Agent_to_agent_exchange_nests_the_chain_and_only_narrows()
+    {
+        var sts = Sts();
+        var user = sts.DevLogin("alice");
+        var first = await sts.ExchangeAsync(sts.AuthenticateClient("invoice-assistant", "s1"), user.AccessToken, TokenService.AccessTokenType, null, null);
+        var second = await sts.ExchangeAsync(sts.AuthenticateClient("support-copilot", "s2"), first.AccessToken, TokenService.AccessTokenType, null, null);
+
+        var act = new JsonWebToken(second.AccessToken).GetPayloadValue<JsonElement>("act").GetRawText();
+        Assert.Equal(["agent:support-copilot", "agent:invoice-assistant"], PrincipalFactory.ParseActorChain(act));
+        Assert.Equal("invoices.read", second.Scope);
+    }
+
+    [Fact]
+    public void Wrong_secret_and_wrong_grant_are_rejected()
+    {
+        var sts = Sts();
+        Assert.Equal("invalid_client", Assert.Throws<TokenError>(() => sts.AuthenticateClient("report-bot", "nope")).Error);
+        Assert.Equal("unauthorized_client", Assert.Throws<TokenError>(() => sts.ClientCredentials(sts.AuthenticateClient("invoice-assistant", "s1"), null)).Error);
+    }
+
+    [Fact]
+    public async Task Tokens_from_another_issuer_key_are_rejected()
+    {
+        var foreign = Sts().DevLogin("alice"); // different process-local signing key
+        var ex = await Assert.ThrowsAsync<TokenError>(() =>
+            Sts().ExchangeAsync(Sts().AuthenticateClient("invoice-assistant", "s1"), foreign.AccessToken, TokenService.AccessTokenType, null, null));
+        Assert.Equal("invalid_grant", ex.Error);
+    }
+}

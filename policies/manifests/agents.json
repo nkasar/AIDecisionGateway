@@ -1,0 +1,26 @@
+[
+  {
+    "id": "invoice-assistant",
+    "description": "Helps accounts-payable staff look up and pay supplier invoices and email suppliers.",
+    "owner": "group:finance-engineering",
+    "autonomy": "Delegated",
+    "riskTier": 3,
+    "status": "Approved"
+  },
+  {
+    "id": "support-copilot",
+    "description": "Answers support questions from the knowledge base, raises tickets and checks invoice status.",
+    "owner": "group:support-engineering",
+    "autonomy": "Delegated",
+    "riskTier": 2,
+    "status": "Approved"
+  },
+  {
+    "id": "report-bot",
+    "description": "Nightly autonomous reporting agent: reads invoices and searches the knowledge base.",
+    "owner": "group:data-platform",
+    "autonomy": "Autonomous",
+    "riskTier": 1,
+    "status": "Approved"
+  }
+]
