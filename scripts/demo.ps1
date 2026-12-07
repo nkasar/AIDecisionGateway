@@ -16,6 +16,7 @@ param(
     [string]$Sts = "http://localhost:5100",
     [string]$Pdp = "http://localhost:5200",
     [string]$Proxy = "http://localhost:5300",
+    [string]$McpProxy = "http://localhost:5400",
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
     [switch]$UseDevLogin
 )
@@ -31,7 +32,7 @@ $Secrets = @{
 }
 
 function Wait-Ready {
-    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health")
+    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health")
     if (-not $UseDevLogin) { $urls += $Keycloak }
     foreach ($url in $urls) {
         for ($i = 0; $i -lt 120; $i++) {
@@ -172,6 +173,59 @@ $Results.Add([pscustomobject]@{ Scenario = "retry returned the same ticket"; Dec
 Invoke-Tool "proxy: ticket in finance queue"             POST "/tools/queues/finance/tickets" $bobSupport @{ title = "Refund" } 403 @{ "Idempotency-Key" = "demo-refund-1" } | Out-Null
 Invoke-Tool "proxy: body tries to change the queue"      POST "/tools/queues/support/tickets" $bobSupport @{ queue = "finance"; title = "x" } 400 @{ "Idempotency-Key" = "demo-x-1" } | Out-Null
 Invoke-Tool "proxy: tool with no HTTP route"             POST "/tools/payments" $aliceInvoice @{ amount = 10 } 404 | Out-Null
+
+# Through the gateway MCP proxy: agents connect to one MCP endpoint and see only registered, pin-verified
+# tools they may use. Calls are decided, obligations met, and forwarded with a tool token.
+function Add-Check([string]$Label, [string]$Got, [string]$Want) {
+    $Results.Add([pscustomobject]@{ Scenario = $Label; Decision = $Got; Expected = $Want; OK = $(if ($Got -eq $Want) { "yes" } else { "NO" }) })
+}
+$script:rpcId = 100
+function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key) {
+    $script:rpcId++
+    $headers = @{ Authorization = "Bearer $Token"; Accept = "application/json, text/event-stream" }
+    if ($Key) { $headers["Idempotency-Key"] = $Key }
+    $body = @{ jsonrpc = "2.0"; id = $script:rpcId; method = $Method; params = $Params } | ConvertTo-Json -Depth 8 -Compress
+    $resp = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $headers -ContentType "application/json" -Body $body
+    $data = ($resp.Content -split "`n" | Where-Object { $_ -like "data: *" } | Select-Object -First 1)
+    if ($data) { $data = $data.Substring(6) } else { $data = $resp.Content }
+    return ($data | ConvertFrom-Json).result
+}
+function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Key, [string]$Expect) {
+    $r = Invoke-Mcp $Token "tools/call" @{ name = $Tool; arguments = $Arguments } $Key
+    $payload = $r.content[0].text | ConvertFrom-Json
+    $got = if ($r.isError) { $payload.error } else { "ok" }
+    Add-Check $Label $got $Expect
+    return $payload
+}
+
+# RFC 9728: an unauthenticated client is pointed to the protected resource metadata.
+$challenge = ""
+try { Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -ContentType "application/json" -Body "{}" | Out-Null }
+catch {
+    $resp = $_.Exception.Response
+    $challenge = try { "$($resp.Headers['WWW-Authenticate'])" } catch { "" }
+    if (-not $challenge) { $challenge = "$($resp.Headers.WwwAuthenticate)" }
+}
+Add-Check "mcp: no token -> 401 with resource_metadata" $(if ($challenge -like "*resource_metadata=*") { "points to metadata" } else { "missing: $challenge" }) "points to metadata"
+$prm = Invoke-RestMethod "$McpProxy/.well-known/oauth-protected-resource/mcp"
+Add-Check "mcp: RFC 9728 metadata names the resource" $prm.resource "$McpProxy/mcp"
+$catalog = (Invoke-RestMethod "$McpProxy/").tools
+Add-Check "mcp: upstream tools match their pins" (($catalog | ForEach-Object { "$($_.tool)=$($_.status)" }) -join ", ") "payments.pay=Verified, email.send=Verified"
+
+$aliceList = (Invoke-Mcp $aliceInvoice "tools/list" @{}).tools.name -join ","
+Add-Check "mcp: tools/list for alice/invoice-assistant" $aliceList "email.send,payments.pay"
+$bobList = (Invoke-Mcp $bobSupport "tools/list" @{}).tools.name -join ","
+Add-Check "mcp: tools/list for bob/support-copilot" $(if ($bobList) { $bobList } else { "(none)" }) "(none)"
+
+$pay1 = Invoke-McpTool "mcp: alice pays 500 on INV-42"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1" "ok"
+$pay2 = Invoke-McpTool "mcp: same payment retried (same key)"     $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1" "ok"
+Add-Check "mcp: retry returned the same payment" "$($pay1.paymentId) / $($pay2.paymentId) for $($pay1.requestedFor)" "PAY-5001 / PAY-5001 for user:alice"
+Invoke-McpTool "mcp: payment without Idempotency-Key"              $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "" "idempotency_key_required" | Out-Null
+Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "demo-pay-2" "approval_required" | Out-Null
+Invoke-McpTool "mcp: bob pays via invoice-assistant"               $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "demo-pay-3" "access_denied" | Out-Null
+Invoke-McpTool "mcp: alice emails ap@contoso.com"                  $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance" } "demo-mail-1" "ok" | Out-Null
+Invoke-McpTool "mcp: alice emails outside contoso.com"             $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance" } "demo-mail-2" "approval_required" | Out-Null
+Invoke-McpTool "mcp: unregistered upstream tool export_contacts"   $aliceInvoice "export_contacts" @{} "demo-x" "tool_unavailable" | Out-Null
 
 # Kill switch: stop support-copilot everywhere, then restore it.
 $adminHeaders = @{ Authorization = "Bearer $admin" }

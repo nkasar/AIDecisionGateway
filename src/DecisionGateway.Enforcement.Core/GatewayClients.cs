@@ -51,6 +51,27 @@ public sealed class DecisionClient(HttpClient http, PepTokenProvider pep, IOptio
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
+    private sealed record VisibleTools(List<string> tools);
+
+    /// <summary>Tool ids the agent may be offered, from the decision service (fails closed: errors throw).</summary>
+    public async Task<IReadOnlyList<string>> VisibleToolsAsync(string agentToken, CancellationToken ct)
+    {
+        using var msg = new HttpRequestMessage(HttpMethod.Get, $"{options.Value.PdpUrl.TrimEnd('/')}/v1/tools/visible");
+        msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentToken);
+        msg.Headers.TryAddWithoutValidation("X-Pep-Authorization", "Bearer " + await pep.GetAsync(ct));
+        try
+        {
+            using var resp = await http.SendAsync(msg, ct);
+            if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) throw new AgentUnauthorizedException();
+            if (!resp.IsSuccessStatusCode) throw new GatewayUnavailableException($"Decision service returned {(int)resp.StatusCode}.");
+            return (await resp.Content.ReadFromJsonAsync<VisibleTools>(Json, ct))?.tools ?? [];
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            throw new GatewayUnavailableException("Decision service unreachable.", ex);
+        }
+    }
+
     public async Task<DecisionResponse> DecideAsync(string agentToken, DecisionRequest request, CancellationToken ct)
     {
         using var msg = new HttpRequestMessage(HttpMethod.Post, $"{options.Value.PdpUrl.TrimEnd('/')}/v1/decisions")
@@ -85,6 +106,28 @@ public sealed class DecisionClient(HttpClient http, PepTokenProvider pep, IOptio
 /// <summary>Swaps the agent's gateway token for a short-lived token only one tool accepts (RFC 8693 with audience).</summary>
 public sealed class ToolTokenClient(HttpClient http, IOptions<EnforcementOptions> options)
 {
+    /// <summary>
+    /// A token for reading a tool server's catalogue (MCP tools/list). It names no user, agent or decision,
+    /// so tool servers accept it for discovery only.
+    /// </summary>
+    public async Task<string> DiscoveryTokenAsync(string audience, CancellationToken ct)
+    {
+        var o = options.Value;
+        var form = new Dictionary<string, string>
+        {
+            ["grant_type"] = "client_credentials", ["client_id"] = o.ClientId, ["client_secret"] = o.ClientSecret,
+            ["audience"] = audience, ["scope"] = "mcp.discover"
+        };
+        try
+        {
+            using var resp = await http.PostAsync(o.StsTokenUrl, new FormUrlEncodedContent(form), ct);
+            if (!resp.IsSuccessStatusCode)
+                throw new GatewayUnavailableException($"STS refused the discovery token ({(int)resp.StatusCode}).");
+            return (await resp.Content.ReadFromJsonAsync<TokenResponse>(ct))!.access_token;
+        }
+        catch (HttpRequestException ex) { throw new GatewayUnavailableException("STS unreachable.", ex); }
+    }
+
     public async Task<string> ExchangeAsync(string gatewayToken, string audience, string decisionId, int? ttlSeconds, CancellationToken ct)
     {
         var o = options.Value;

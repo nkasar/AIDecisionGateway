@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <Description>Mock Payments and Email MCP servers. They accept only gateway tokens for their own audience, and a tool call only with a decision.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.AspNetCore" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AspNetCore\DecisionGateway.Sdk.AspNetCore.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
+  </ItemGroup>
+</Project>

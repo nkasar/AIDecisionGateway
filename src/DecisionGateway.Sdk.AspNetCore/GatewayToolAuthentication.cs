@@ -55,6 +55,12 @@ public static class GatewayToolExtensions
     public const string Policy = "gateway-tool";
 
     /// <summary>
+    /// Any valid token for this tool's audience, including the gateway's discovery token. For endpoints such as
+    /// an MCP server where listing tools needs no decision but every tool call must check <see cref="Caller"/>.
+    /// </summary>
+    public const string TransportPolicy = "gateway-tool-transport";
+
+    /// <summary>
     /// Accept only gateway tool tokens: issued by the Gateway STS, for this tool's audience, typed <c>at+jwt</c>,
     /// carrying a <c>decision_id</c>. User tokens, agent gateway tokens and other tools' tokens are all refused.
     /// </summary>
@@ -79,12 +85,20 @@ public static class GatewayToolExtensions
                 NameClaimType = "sub"
             };
         });
-        services.AddAuthorizationBuilder().AddPolicy(Policy, p => p.RequireAuthenticatedUser().RequireClaim("decision_id"));
+        services.AddAuthorizationBuilder()
+            .AddPolicy(Policy, p => p.RequireAuthenticatedUser().RequireClaim("decision_id"))
+            .AddPolicy(TransportPolicy, p => p.RequireAuthenticatedUser());
         return services;
     }
 
     public static TBuilder RequireGatewayTool<TBuilder>(this TBuilder builder) where TBuilder : IEndpointConventionBuilder =>
         builder.RequireAuthorization(Policy);
+
+    public static TBuilder RequireGatewayToolTransport<TBuilder>(this TBuilder builder) where TBuilder : IEndpointConventionBuilder =>
+        builder.RequireAuthorization(TransportPolicy);
+
+    /// <summary>The caller of a tool call, or null when the token carries no decision (e.g. a discovery token).</summary>
+    public static ToolCaller? TryCaller(this HttpContext? http) => http is null ? null : ToolCaller.From(http.User);
 
     public static ToolCaller Caller(this HttpContext http) =>
         ToolCaller.From(http.User) ?? throw new InvalidOperationException("No gateway tool token on this request.");

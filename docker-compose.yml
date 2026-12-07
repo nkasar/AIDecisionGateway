@@ -130,6 +130,58 @@ services:
     networks: [ tools ]
     restart: unless-stopped
 
+  mcp-proxy:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.McpProxy/Dockerfile
+    image: decision-gateway/mcp-proxy:dev
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      Gateway__Auth__RequireHttpsMetadata: "false"
+      Gateway__Enforcement__PdpUrl: http://pdp:8080
+      Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
+      Gateway__Enforcement__ClientId: gateway-mcp-proxy
+      Gateway__Enforcement__ClientSecret: dev-only-gateway-mcp-proxy-secret   # throwaway test value
+      McpProxy__Servers__payments-mcp: http://payments-mcp:8080/mcp
+      McpProxy__Servers__email-mcp: http://email-mcp:8080/mcp
+      McpProxy__PublicResource: http://localhost:5400/mcp
+    networks: [ default, tools ]
+    ports:
+      - "5400:8080"   # agents connect to http://localhost:5400/mcp
+    depends_on:
+      - pdp
+      - sts
+      - payments-mcp
+      - email-mcp
+    restart: unless-stopped
+
+  payments-mcp:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.McpServers/Dockerfile
+    image: decision-gateway/sample-mcp:dev
+    environment:
+      Sample__Server: payments
+      Gateway__Tool__Audience: tool:payments-mcp
+      Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      Gateway__Tool__RequireHttpsMetadata: "false"
+    networks: [ tools ]
+    restart: unless-stopped
+
+  email-mcp:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.McpServers/Dockerfile
+    image: decision-gateway/sample-mcp:dev
+    environment:
+      Sample__Server: email
+      Gateway__Tool__Audience: tool:email-mcp
+      Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      Gateway__Tool__RequireHttpsMetadata: "false"
+    networks: [ tools ]
+    restart: unless-stopped
+
 networks:
   tools:
     internal: true

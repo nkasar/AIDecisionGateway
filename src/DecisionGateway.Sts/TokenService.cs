@@ -72,10 +72,28 @@ public sealed partial class TokenService
         }, _options.UserTokenAudience, scope, Lifetime);
     }
 
-    public TokenResult ClientCredentials(StsClient client, string? requestedScope)
+    public const string DiscoveryScope = "mcp.discover";
+
+    public TokenResult ClientCredentials(StsClient client, string? requestedScope, string? audience = null)
     {
         if (!client.GrantTypes.Contains("client_credentials"))
             throw new TokenError("unauthorized_client", "Client may not use client_credentials.");
+        if (!string.IsNullOrWhiteSpace(audience))
+        {
+            // An enforcement point reading a tool server's catalogue (e.g. MCP tools/list). The token carries
+            // no user, agent or decision, so tool servers must refuse it for anything but discovery.
+            if (!client.GrantTypes.Contains("tool-token") || !client.AllowedAudiences.Contains(audience))
+                throw new TokenError("invalid_target", "Client may not request tokens for this audience.");
+            if (!client.Scopes.Contains(DiscoveryScope))
+                throw new TokenError("invalid_scope", $"Client lacks the {DiscoveryScope} scope.");
+            return Issue(new Dictionary<string, object>
+            {
+                ["sub"] = client.Subject ?? $"pep:{client.ClientId}",
+                ["client_id"] = client.ClientId,
+                ["scope"] = DiscoveryScope,
+                ["tid"] = _options.Tenant
+            }, audience, DiscoveryScope, TimeSpan.FromSeconds(_options.ToolTokenLifetimeSeconds));
+        }
         var scope = Narrow(requestedScope, client.Scopes);
         return Issue(new Dictionary<string, object>
         {

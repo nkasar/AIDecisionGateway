@@ -43,7 +43,7 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens) =>
         var client = tokens.AuthenticateClient(clientId, clientSecret);
         var result = form["grant_type"].ToString() switch
         {
-            "client_credentials" => tokens.ClientCredentials(client, form["scope"]),
+            "client_credentials" => tokens.ClientCredentials(client, form["scope"], form["audience"]),
             TokenService.TokenExchangeGrant when !string.IsNullOrEmpty(form["audience"]) =>
                 await tokens.ToolTokenAsync(client, form["subject_token"], form["subject_token_type"], form["audience"], form["scope"],
                     form["decision_id"], int.TryParse(form["ttl"], out var ttl) ? ttl : null),

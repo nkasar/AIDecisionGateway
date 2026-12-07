@@ -11,12 +11,7 @@ public static partial class ToolRoutes
     public const string Prefix = "/tools";
     public const string ToolMetadataKey = "gateway.tool";
 
-    public static IReadOnlyList<ToolDescriptor> LoadTools(string path)
-    {
-        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web) { ReadCommentHandling = JsonCommentHandling.Skip };
-        return JsonSerializer.Deserialize<List<ToolDescriptor>>(File.ReadAllText(path), json)
-               ?? throw new InvalidOperationException($"Tool manifest is empty: {path}");
-    }
+    public static IReadOnlyList<ToolDescriptor> LoadTools(string path) => DecisionGateway.Enforcement.Core.ToolManifest.Load(path);
 
     /// <summary>Only approved tools with an HTTP binding get a route; everything else is 404 at the proxy.</summary>
     public static IReadOnlyList<RouteConfig> Routes(IEnumerable<ToolDescriptor> tools) => tools

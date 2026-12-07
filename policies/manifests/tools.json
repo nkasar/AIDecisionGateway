@@ -54,7 +54,8 @@
       { "argument": "amount", "type": "number", "min": 0.01, "max": 25000, "onViolation": "Deny", "message": "Payments must be between 0.01 and 25,000." },
       { "argument": "currency", "type": "string", "allowed": [ "USD", "EUR", "GBP" ], "onViolation": "Deny" },
       { "argument": "amount", "type": "number", "max": 1000, "onViolation": "RequireApproval", "message": "Payments over 1,000 need human approval." }
-    ]
+    ],
+    "mcp": { "server": "payments-mcp", "tool": "pay_invoice", "audience": "tool:payments-mcp", "pin": "sha256:7dca351900e1968200bb815079e2739ddfe31ce2bc777646d0a857d363096628" }
   },
   {
     "id": "email.send",
@@ -66,7 +67,8 @@
     "requiredArguments": [ "to", "subject" ],
     "argumentRules": [
       { "argument": "to", "type": "emailDomain", "allowed": [ "contoso.com" ], "onViolation": "RequireApproval", "message": "Email outside contoso.com needs human approval." }
-    ]
+    ],
+    "mcp": { "server": "email-mcp", "tool": "send_email", "audience": "tool:email-mcp", "pin": "sha256:2eb52e95450ced9f8eb06fd97ba8af709a2098f0985c09c36ee189c8406d1105" }
   },
   {
     "id": "analytics.query",

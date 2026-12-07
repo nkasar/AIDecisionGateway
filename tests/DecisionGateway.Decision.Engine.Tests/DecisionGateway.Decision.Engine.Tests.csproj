@@ -17,6 +17,7 @@
     <ProjectReference Include="..\..\src\DecisionGateway.Sts\DecisionGateway.Sts.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Proxy\DecisionGateway.Proxy.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AspNetCore\DecisionGateway.Sdk.AspNetCore.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.McpProxy\DecisionGateway.McpProxy.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

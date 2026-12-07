@@ -26,11 +26,12 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 37 scenarios: decisions across 6 tools (including shadow mode and a batch) and real tool calls through the gateway proxy, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 37 scenarios returned the expected decision.`
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 51 scenarios: decisions across 6 tools (including shadow mode and a batch), and real tool calls through the HTTP proxy and the MCP proxy, turns the kill switch on and off, and checks the audit chain. Expected last line: `All 51 scenarios returned the expected decision.`
 
 | Service | URL on your machine |
 |---|---|
-| Gateway proxy (agents call tools here) | http://localhost:5300/tools/... |
+| Gateway proxy (agents call HTTP tools here) | http://localhost:5300/tools/... |
+| Gateway MCP proxy (agents connect MCP clients here) | http://localhost:5400/mcp (catalogue status: `/`) |
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
 | Keycloak (users alice/bob/carol, passwords `dev-only-<name>`; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
@@ -59,6 +60,16 @@ agent ──Bearer gateway token──▶ proxy :5300 /tools/invoices/INV-42
 | gateway unreachable | 503 (fail closed) |
 
 Routes come from the `http` binding in each tool manifest (`policies/manifests/tools.json`); tools without one (payments, email) are not reachable through the HTTP proxy. Route values and top-level JSON body fields become decision arguments; a body field that repeats a path value is refused. Tool APIs use `DecisionGateway.Sdk.AspNetCore` (`AddGatewayToolAuthentication` + `RequireGatewayTool()`) and read the caller with `HttpContext.Caller()`.
+
+## MCP tools
+
+Agents point any MCP client at `http://localhost:5400/mcp` with their gateway token (stateless Streamable HTTP).
+
+- **Discovery (RFC 9728).** Without a token the proxy answers 401 with `WWW-Authenticate: Bearer resource_metadata=...`; `/.well-known/oauth-protected-resource/mcp` names the resource and the authorization server.
+- **`tools/list` is filtered.** An agent sees a tool only if it is in the registry with an `mcp` binding, its upstream definition still matches the reviewed pin, and the decision service's `GET /v1/tools/visible` allows it (kill switch, lifecycle, agent tier, scopes, agent and user grants, consent). Tools are shown under their registry id (`payments.pay`), never the upstream name.
+- **Description pinning.** The manifest stores `pin`: sha256 of the upstream tool's name, description and input schema. If a server changes any of them (tool poisoning, "rug pull"), the tool disappears until someone reviews it and updates the pin. Upstream tools that aren't registered (`export_contacts` on the email server) are never offered. `GET http://localhost:5400/` shows each tool's status and current hash.
+- **`tools/call`** runs the same cycle as the HTTP proxy: decision, obligations (side-effecting tools need an `Idempotency-Key` HTTP header), a 60-second token for that server's audience, then the upstream call. Refusals come back as tool results with `isError: true` and the reason codes, so the agent's model can read them. The result's `_meta` carries `io.decisiongateway/decisionId`.
+- The proxy reads upstream catalogues with an STS **discovery token** (`client_credentials` + `audience`, scope `mcp.discover`, no user, no decision). Upstream servers accept it on the MCP endpoint, but refuse tool calls without a `decision_id` (`RequireGatewayToolTransport()` + `HttpContext.TryCaller()` in the SDK).
 
 ## Durable mode (PostgreSQL + Redis)
 
@@ -101,7 +112,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-48 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
+54 tests cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, and the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens).
 
 ## Test data: 3 agents, 6 tools
 
@@ -157,11 +168,12 @@ src/
   DecisionGateway.Decision.Api     PDP host (JWT validation, endpoints)        + Dockerfile
   DecisionGateway.Enforcement.Core enforcement point library: decision/tool-token clients, obligations, outcome mapping
   DecisionGateway.Proxy            YARP gateway proxy for HTTP tools                + Dockerfile
+  DecisionGateway.McpProxy         MCP gateway proxy: filtered tools/list, pinning, enforced tools/call + Dockerfile
   DecisionGateway.Sdk.AspNetCore   for tool APIs: accept only gateway tool tokens, read the caller
   DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration
-samples/    mock Invoice and Tickets APIs (one image, two instances)
+samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers
 deploy/     Keycloak realm, Postgres init`npolicies/   fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
 tests/      unit tests
@@ -170,7 +182,7 @@ tests/      unit tests
 ## Deliberate shortcuts (Phase 0/1)
 
 - **Users come from Keycloak; agents from the STS config.** The STS trusts user tokens from the issuers in `Sts:TrustedIssuers` (Keycloak in compose) and maps `preferred_username` to `user:<name>`. Agent client secrets are throwaway values in `appsettings.Development.json`; `/dev/login` remains as an offline stand-in (`demo.ps1 -UseDevLogin`), Development only. Signing keys are PEM files in a volume (`Sts:KeysPath`), rotated every 30 days, not yet in Key Vault / an HSM.
-- **HTTP proxy only.** The MCP proxy (payments, email) comes in P1.4. The proxy trusts the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
+- **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
 - **`RequireApproval` is a decision only.** There is no approval workflow or signed approval grant yet (Phase 2).
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself. In production these come from policy CI/CD and sync workers.

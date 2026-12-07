@@ -1,0 +1,52 @@
+using DecisionGateway.Abstractions;
+
+namespace DecisionGateway.Decision.Engine;
+
+/// <summary>
+/// Which tools a caller should be shown (e.g. in an MCP <c>tools/list</c>), so agents are never offered tools
+/// they can't use. Checks everything that doesn't depend on call arguments: kill switch, lifecycle, agent tier,
+/// scopes, agent and user grants and consent. Per-call checks (resource, argument rules) still run on each call.
+/// Shadow-mode tools stay visible because their calls go through.
+/// </summary>
+public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, IFgaAuthorizer fga, TimeProvider clock)
+{
+    public async Task<IReadOnlyList<string>> VisibleToolsAsync(GatewayPrincipal p, CancellationToken ct)
+    {
+        if (p.PrimaryAgent is null) return [];
+        var chain = p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent];
+        foreach (var actor in chain)
+            if (await registry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct) is not { Status: LifecycleStatus.Approved }) return [];
+        var agent = (await registry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
+        if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated) return [];
+
+        var candidates = new List<ToolDescriptor>();
+        foreach (var tool in await registry.ListToolsAsync(ct))
+        {
+            if (tool.Status != LifecycleStatus.Approved || agent.RiskTier < tool.RiskTier) continue;
+            if (!tool.RequiredScopes.All(p.Scopes.Contains)) continue;
+            if (await killSwitch.FindActiveAsync(p.TenantId, agent.Id, tool.Id, ct) is not null) continue;
+            candidates.Add(tool);
+        }
+        if (candidates.Count == 0) return [];
+
+        // One batch for every grant check; a check that errors hides the tool (fail closed).
+        var now = clock.GetUtcNow();
+        var perTool = candidates.ToDictionary(t => t.Id, t => RelationshipStage.BuildChecks(new DecisionContext
+        {
+            Request = new DecisionRequest { Tool = t.Id },
+            Principal = p,
+            Now = now,
+            Tool = t,
+            Agent = agent
+        }));
+        var all = perTool.Values.SelectMany(c => c).DistinctBy(c => c.ToString()).ToList();
+        var results = (await fga.CheckAsync(all, FgaConsistency.MinimizeLatency, ct))
+            .ToDictionary(r => r.Check.ToString(), r => r.Allowed && r.Error is null);
+
+        return candidates
+            .Where(t => t.Enforcement == EnforcementMode.Shadow || agent.Enforcement == EnforcementMode.Shadow
+                        || perTool[t.Id].All(c => results.GetValueOrDefault(c.ToString())))
+            .Select(t => t.Id)
+            .ToList();
+    }
+}

@@ -78,6 +78,28 @@ public sealed record HttpBinding
     public required string Audience { get; init; }
 }
 
+/// <summary>
+/// How an MCP tool is reached through the gateway MCP proxy. Agents see the tool under its registry id;
+/// the proxy calls <see cref="Tool"/> on upstream <see cref="Server"/> with a token for <see cref="Audience"/>.
+/// </summary>
+public sealed record McpBinding
+{
+    /// <summary>Upstream MCP server name, configured on the MCP proxy (<c>McpProxy:Servers</c>).</summary>
+    public required string Server { get; init; }
+
+    /// <summary>Tool name on the upstream server, e.g. <c>pay_invoice</c>.</summary>
+    public required string Tool { get; init; }
+
+    /// <summary>Audience of the downstream tool token, e.g. <c>tool:payments-mcp</c>.</summary>
+    public required string Audience { get; init; }
+
+    /// <summary>
+    /// sha256 of the upstream tool's name, description and input schema as reviewed. If the server starts
+    /// advertising anything else (a changed description is how tool poisoning works), the proxy hides the tool.
+    /// </summary>
+    public string? Pin { get; init; }
+}
+
 public sealed record ToolDescriptor
 {
     public required string Id { get; init; }
@@ -90,6 +112,7 @@ public sealed record ToolDescriptor
     public ResourceBinding? Resource { get; init; }
     public ArgumentRule[] ArgumentRules { get; init; } = [];
     public HttpBinding? Http { get; init; }
+    public McpBinding? Mcp { get; init; }
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Approved;
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
 }

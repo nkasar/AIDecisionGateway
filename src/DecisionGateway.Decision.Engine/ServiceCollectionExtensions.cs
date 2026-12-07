@@ -17,6 +17,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IDecisionStage, RelationshipStage>();
         services.AddSingleton<IDecisionStage, ArgumentRuleStage>();
         services.AddSingleton<IDecisionEngine, DecisionEngine>();
+        services.AddSingleton<ToolVisibility>();
         return services;
     }
 }

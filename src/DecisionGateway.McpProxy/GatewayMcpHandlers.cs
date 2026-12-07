@@ -1,0 +1,117 @@
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using DecisionGateway.Enforcement.Core;
+using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
+
+namespace DecisionGateway.McpProxy;
+
+/// <summary>
+/// The MCP proxy's tools/list and tools/call. Agents see only tools that are registered, whose upstream
+/// definition matches its pin, and that the decision service says they may use. Every call is decided,
+/// its obligations met, and forwarded with a short-lived token only that upstream server accepts.
+/// </summary>
+public sealed class GatewayMcpHandlers(
+    UpstreamCatalog catalog,
+    DecisionClient decisions,
+    ToolTokenClient tokens,
+    IHttpContextAccessor httpAccessor,
+    ILogger<GatewayMcpHandlers> logger)
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public async ValueTask<ListToolsResult> ListToolsAsync(RequestContext<ListToolsRequestParams> request, CancellationToken ct)
+    {
+        var agentToken = AgentToken();
+        var entries = await catalog.GetAsync(ct);
+        IReadOnlyList<string> visible;
+        try { visible = await decisions.VisibleToolsAsync(agentToken, ct); }
+        catch (AgentUnauthorizedException) { throw new McpException("The agent token was not accepted."); }
+        catch (GatewayUnavailableException) { throw new McpException("The decision gateway is unavailable."); }
+
+        return new ListToolsResult { Tools = Offer(entries, visible).ToList() };
+    }
+
+    /// <summary>Registered, pin-verified and visible to this caller; shown under the registry id.</summary>
+    internal static IEnumerable<Tool> Offer(IReadOnlyDictionary<string, CatalogEntry> entries, IReadOnlyCollection<string> visible) =>
+        entries.Values
+            .Where(e => e.Offered && visible.Contains(e.Tool.Id))
+            .OrderBy(e => e.Tool.Id, StringComparer.Ordinal)
+            .Select(e => new Tool
+            {
+                Name = e.Tool.Id,
+                Description = e.Upstream!.Description,
+                InputSchema = e.Upstream.InputSchema,
+                Annotations = e.Upstream.Annotations
+            });
+
+    public async ValueTask<CallToolResult> CallToolAsync(RequestContext<CallToolRequestParams> request, CancellationToken ct)
+    {
+        var agentToken = AgentToken();
+        var name = request.Params?.Name ?? throw new McpException("Tool name is required.");
+        var entries = await catalog.GetAsync(ct);
+        if (!entries.TryGetValue(name, out var entry) || !entry.Offered)
+            return Refused("tool_unavailable", $"Tool '{name}' is not offered by this gateway.");
+
+        var args = request.Params.Arguments is { } a
+            ? a.ToDictionary(kv => kv.Key, kv => kv.Value)
+            : new Dictionary<string, JsonElement>();
+
+        var http = httpAccessor.HttpContext!;
+        DecisionResponse decision;
+        try
+        {
+            decision = await decisions.DecideAsync(agentToken, new DecisionRequest
+            {
+                Tool = entry.Tool.Id,
+                Arguments = args,
+                RequestId = http.Request.Headers["X-Request-Id"].FirstOrDefault(),
+                TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString()
+            }, ct);
+        }
+        catch (AgentUnauthorizedException) { return Refused("invalid_token", "The agent token was not accepted."); }
+        catch (GatewayUnavailableException) { return Refused("gateway_unavailable", "The decision gateway is unavailable; the call was not executed."); }
+
+        if (Outcomes.ForNonPermit(decision) is { } stop) return Refused(stop);
+        var (plan, failure) = Obligations.Plan(decision, http.Request.Headers);
+        if (failure is not null) return Refused(failure);
+
+        try
+        {
+            var toolToken = await tokens.ExchangeAsync(agentToken, entry.Tool.Mcp!.Audience, decision.DecisionId, plan!.TokenTtlSeconds, ct);
+            await using var upstream = await catalog.ConnectAsync(entry.Tool.Mcp.Server, toolToken, plan.IdempotencyKey, ct);
+            var upstreamArgs = args.ToDictionary(kv => kv.Key, kv => (object?)kv.Value);
+            var result = await upstream.CallToolAsync(entry.Tool.Mcp.Tool, upstreamArgs, cancellationToken: ct);
+            if (plan.FullAudit)
+                logger.LogInformation("Forwarded {Tool} decision {DecisionId} ({Decision}) idempotency={Key} upstreamError={IsError}",
+                    entry.Tool.Id, decision.DecisionId, decision.Decision, plan.IdempotencyKey, result.IsError);
+            result.Meta ??= new System.Text.Json.Nodes.JsonObject();
+            result.Meta["io.decisiongateway/decisionId"] = decision.DecisionId;
+            return result;
+        }
+        catch (GatewayUnavailableException) { return Refused("gateway_unavailable", "Could not obtain a tool token; the call was not executed."); }
+        catch (Exception ex) when (ex is HttpRequestException or McpException && !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Upstream call for {Tool} failed", entry.Tool.Id);
+            return Refused("upstream_error", $"The tool server failed: {ex.Message}", decision);
+        }
+    }
+
+    private string AgentToken()
+    {
+        var auth = httpAccessor.HttpContext?.Request.Headers.Authorization.ToString() ?? "";
+        return auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? auth[7..].Trim()
+            : throw new McpException("Send the agent's gateway token as a Bearer token.");
+    }
+
+    // MCP reports refusals as tool results with isError, so the agent's model can read the reason.
+    private static CallToolResult Refused(EnforcementResult r) => new()
+    {
+        IsError = true,
+        Content = [new TextContentBlock { Text = JsonSerializer.Serialize(r.Body, Json) }]
+    };
+
+    private static CallToolResult Refused(string error, string message, DecisionResponse? d = null) =>
+        Refused(EnforcementResult.Stop(0, error, message, d));
+}

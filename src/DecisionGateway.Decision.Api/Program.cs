@@ -84,6 +84,14 @@ app.MapPost("/v1/decisions:batch", async (BatchDecisionRequest batch, HttpContex
     return Results.Ok(new { results });
 }).RequireAuthorization("agent").WithName("DecideBatch");
 
+// Tools this caller may be offered (MCP tools/list filtering); per-call checks still run on each decision.
+app.MapGet("/v1/tools/visible", async (HttpContext http, ToolVisibility visibility, CancellationToken ct) =>
+{
+    var (pepOk, _) = await PepAuth.ResolveAsync(http);
+    if (!pepOk) return PepAuth.Rejected();
+    return Results.Ok(new { tools = await visibility.VisibleToolsAsync(PrincipalFactory.FromClaims(http.User)!, ct) });
+}).RequireAuthorization("agent").WithName("VisibleTools");
+
 app.MapGet("/v1/whoami", (ClaimsPrincipal user) => Results.Ok(PrincipalFactory.FromClaims(user)))
     .RequireAuthorization();
 
