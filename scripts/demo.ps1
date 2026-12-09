@@ -20,6 +20,7 @@ param(
     [string]$McpProxy = "http://localhost:5400",
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
     [string]$Registry = "http://localhost:5500",
+    [string]$Approvals = "http://localhost:5700",
     [switch]$UseDevLogin
 )
 $ErrorActionPreference = "Stop"
@@ -34,7 +35,7 @@ $Secrets = @{
 }
 
 function Wait-Ready {
-    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health", "$Registry/health")
+    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health", "$Registry/health", "$Approvals/health")
     if (-not $UseDevLogin) { $urls += $Keycloak }
     foreach ($url in $urls) {
         for ($i = 0; $i -lt 120; $i++) {
@@ -194,8 +195,11 @@ function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key) {
     if ($data) { $data = $data.Substring(6) } else { $data = $resp.Content }
     return ($data | ConvertFrom-Json).result
 }
-function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Key, [string]$Expect) {
-    $r = Invoke-Mcp $Token "tools/call" @{ name = $Tool; arguments = $Arguments } $Key
+function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Key, [string]$Expect, [string]$Grant = "") {
+    $params = @{ name = $Tool; arguments = $Arguments }
+    # A call that was approved carries its signed grant in _meta (see docs/adr/0001).
+    if ($Grant) { $params["_meta"] = @{ "io.decisiongateway/approval" = $Grant } }
+    $r = Invoke-Mcp $Token "tools/call" $params $Key
     $payload = $r.content[0].text | ConvertFrom-Json
     $got = if ($r.isError) { $payload.error } else { "ok" }
     Add-Check $Label $got $Expect
@@ -306,6 +310,9 @@ if (-not $UseDevLogin) {
     $s = Invoke-Registry Post "/v1/agents/support-copilot:reactivate" $aliceReg @{ reason = "incident closed" }
     Add-Check "registry: alice reactivates support-copilot" $s.Body.status "Approved"
     Wait-Decision "reactivated agent: search KB" $bobSupport "kb.search" @{ query = "reset vpn" } "Permit"
+    # The STS follows the registry on its own poll: wait until it issues tokens for the agent again.
+    $deadline = (Get-Date).AddSeconds(15)
+    do { $err = Get-StsError "bob" "support-copilot"; if ($err -eq "token issued") { break }; Start-Sleep -Milliseconds 250 } while ((Get-Date) -lt $deadline)
     $bobSupport = Get-DelegatedToken "bob" "support-copilot"
 
     # 2. Shadow -> Enforce for analytics.query, live. Tightening needs no review.
@@ -344,6 +351,51 @@ if (-not $UseDevLogin) {
 
     $chain = Invoke-Registry Get "/v1/events:verify" $aliceReg
     Add-Check "registry: change log hash chain" "$($chain.Body.valid)" "True"
+}
+
+# ---- Human approval (P2.1): a call that needs approval waits for a person; the approval is a signed grant for
+# exactly that call, used once. Alice is the user the payment is for, so she cannot approve it; bob can.
+if (-not $UseDevLogin) {
+    Write-Host "Asking a human to approve a payment ($Approvals)..." -ForegroundColor Cyan
+    function Invoke-Approvals([string]$Method, [string]$Path, [string]$User, $Body = $null) {
+        $args_ = @{ UseBasicParsing = $true; Method = $Method; Uri = "$Approvals$Path"; Headers = @{ Authorization = "Bearer $(Get-UserToken $User)" } }
+        if ($Method -ne "Get") { $args_.ContentType = "application/json"; $args_.Body = $(if ($null -ne $Body) { $Body | ConvertTo-Json } else { "{}" }) }
+        try { $r = Invoke-WebRequest @args_; return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = ($r.Content | ConvertFrom-Json) } }
+        catch {
+            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            return [pscustomobject]@{ Status = $code; Body = (Read-ErrorBody $_) }
+        }
+    }
+    # The agent asks the decision service (never the approval service) how its request is doing.
+    function Get-ApprovalStatus([string]$Id) { Invoke-RestMethod "$Pdp/v1/approvals/$Id" -Headers @{ Authorization = "Bearer $aliceInvoice" } }
+
+    $payment = @{ invoiceId = "INV-42"; amount = 2500; currency = "USD" }
+    $held = Invoke-McpTool "approval: alice pays 2,500 via MCP"          $aliceInvoice "payments.pay" $payment "demo-apr-1-$run" "approval_required"
+    $id = $held.approvalId
+    Add-Check "approval: the refusal names the request" $(if ($id -like "apr_*") { "approval id" } else { "missing" }) "approval id"
+    Add-Check "approval: agent sees it waiting" (Get-ApprovalStatus $id).status "Pending"
+
+    $self = Invoke-Approvals Post "/v1/approvals/$($id):approve" "alice" @{ note = "my own payment" }
+    Add-Check "approval: alice approves her own payment" "$($self.Status) $($self.Body.code)" "403 SEPARATION_OF_DUTIES"
+    $inbox = Invoke-Approvals Get "/v1/approvals?status=Pending" "bob"
+    $item = @($inbox.Body | Where-Object { $_.id -eq $id })[0]
+    Add-Check "approval: in bob's inbox, which he may decide" "$($item.canDecide)" "True"
+    $ok = Invoke-Approvals Post "/v1/approvals/$($id):approve" "bob" @{ note = "INV-42 checked" }
+    Add-Check "approval: bob approves" $ok.Body.status "Approved"
+
+    $status = Get-ApprovalStatus $id
+    Add-Check "approval: agent collects the signed grant" $(if ($status.status -eq "Approved" -and $status.grant) { "grant issued" } else { $status.status }) "grant issued"
+    $paid = Invoke-McpTool "approval: alice's agent retries with the grant"  $aliceInvoice "payments.pay" $payment "demo-apr-2-$run" "ok" $status.grant
+    Add-Check "approval: payment made for alice" "$($paid.requestedFor) $($paid.amount)" "user:alice 2500"
+
+    $other = Invoke-McpTool "approval: same grant, amount 4,000"           $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 4000; currency = "USD" } "demo-apr-3-$run" "access_denied" $status.grant
+    Add-Check "approval: grant is bound to the approved arguments" $other.reasons[0].code "APPROVAL.GRANT_MISMATCH"
+    $again = Invoke-McpTool "approval: same grant used a second time"     $aliceInvoice "payments.pay" $payment "demo-apr-4-$run" "access_denied" $status.grant
+    Add-Check "approval: grant is single use" $again.reasons[0].code "APPROVAL.GRANT_USED"
+    Add-Check "approval: request is now used up" (Get-ApprovalStatus $id).status "Used"
+
+    $log = Invoke-Approvals Get "/v1/events:verify" "bob"
+    Add-Check "approval: log hash chain" "$($log.Body.valid)" "True"
 }
 
 $Results | Format-Table -AutoSize -Wrap

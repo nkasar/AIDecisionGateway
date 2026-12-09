@@ -17,7 +17,7 @@ public sealed record EnforcementResult(bool Forward, int StatusCode, object? Bod
     public string? Error { get; init; }
 
     public static EnforcementResult Stop(int status, string error, string message, DecisionResponse? decision = null) =>
-        new(false, status, new { error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons }, null, decision)
+        new(false, status, new { error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons, approvalId = decision?.ApprovalId }, null, decision)
         { Error = error };
 }
 

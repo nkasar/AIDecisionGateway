@@ -106,6 +106,30 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Approval service (P2.1): calls that need a human wait here; approvers decide in the admin portal, and an
+  # approval becomes a signed single-use grant bound to the exact arguments. Only the decision service calls it.
+  approvals:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.Approvals.Api/Dockerfile
+    image: decision-gateway/approvals:dev
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: approvals
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__approvaldb: Host=postgres;Port=5432;Database=approvaldb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable
+      Approvals__Grants__KeysPath: /keys
+      Approvals__Auth__Users__MetadataAddress: http://keycloak:8080/realms/gateway/.well-known/openid-configuration
+      Approvals__Auth__Services__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+    volumes:
+      - approval-keys:/keys   # grant signing key survives container re-creation
+    ports:
+      - "5700:8080"   # approvals API (admin portal inbox and scripts)
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
   registry-ui:
     build:
       context: ui/registry-admin
@@ -158,12 +182,17 @@ services:
       Gateway__Registry__TokenUrl: http://sts:8080/connect/token
       Gateway__Registry__ClientId: pdp
       Gateway__Registry__ClientSecret: dev-only-pdp-secret   # throwaway test value
+      Gateway__Approvals__Url: http://approvals:8080
+      Gateway__Approvals__TokenUrl: http://sts:8080/connect/token
+      Gateway__Approvals__ClientId: pdp
+      Gateway__Approvals__ClientSecret: dev-only-pdp-secret   # throwaway test value
     ports:
       - "5200:8080"
     depends_on:
       - sts
       - openfga
       - registry
+      - approvals
     restart: unless-stopped
 
   proxy:
@@ -318,4 +347,5 @@ networks:
 
 volumes:
   sts-keys:
+  approval-keys:
   pgdata:

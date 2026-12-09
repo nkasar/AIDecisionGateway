@@ -16,6 +16,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IDecisionStage, ScopeStage>();
         services.AddSingleton<IDecisionStage, RelationshipStage>();
         services.AddSingleton<IDecisionStage, ArgumentRuleStage>();
+        services.AddSingleton<IDecisionStage, ApprovalStage>();
         services.AddMetrics();
         services.AddSingleton<DecisionMetrics>();
         services.AddSingleton<IDecisionEngine, DecisionEngine>();

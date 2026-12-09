@@ -38,6 +38,8 @@ public sealed class RulesTests
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 1000 }] }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Http = Tool.Http! with { Path = "/y" } }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Enforcement = EnforcementMode.Shadow }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Approval = new ApprovalPolicy { Approvers = ["group:finance"] } }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Approval = new ApprovalPolicy { ExpiresAfterMinutes = 600 } }));
     }
 
     [Fact]
@@ -45,6 +47,7 @@ public sealed class RulesTests
     {
         Assert.Empty(Rules.ToolExpansions(Tool, Tool with { RiskTier = 3, Description = "clearer" }));
         Assert.Empty(Rules.ToolExpansions(Tool, Tool with { RequiredScopes = ["a.b", "c.d"] }));
+        Assert.Empty(Rules.ToolExpansions(Tool, Tool with { Approval = new ApprovalPolicy { ExpiresAfterMinutes = 30 } }));
         Assert.Empty(Rules.ToolExpansions(Tool with { Enforcement = EnforcementMode.Shadow }, Tool));
         // Same rule as a new instance (arrays compare by content).
         Assert.Empty(Rules.ToolExpansions(Tool, Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 100 }] }));

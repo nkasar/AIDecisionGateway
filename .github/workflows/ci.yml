@@ -58,6 +58,8 @@ jobs:
         run: dotnet test --project tests/DecisionGateway.IntegrationTests -c Release
       - name: Registry tests (lifecycle rules, live client, API against PostgreSQL)
         run: dotnet test --project tests/DecisionGateway.Registry.Tests -c Release
+      - name: Approval tests (workflow, separation of duties, single-use grants, against PostgreSQL)
+        run: dotnet test --project tests/DecisionGateway.Approvals.Tests -c Release
 
   end-to-end:
     needs: build-test

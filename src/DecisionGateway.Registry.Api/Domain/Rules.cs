@@ -40,8 +40,16 @@ public static class Rules
         if (before.ArgumentRules.Except(after.ArgumentRules, RuleComparer.Instance).Any()) reasons.Add("argument rule removed or loosened");
         if (!Same(before.Resource, after.Resource)) reasons.Add("resource binding changed");
         if (before.Http != after.Http) reasons.Add("HTTP binding changed");
+        if (ApprovalLoosened(before.Approval, after.Approval)) reasons.Add("approval policy loosened (approvers changed or waits longer)");
         if (before.Mcp != after.Mcp) reasons.Add(before.Mcp?.Pin != after.Mcp?.Pin ? "MCP pin changed" : "MCP binding changed");
         return [.. reasons];
+    }
+
+    /// <summary>Who may approve is a security decision: any change of approvers, or a longer wait, needs review.</summary>
+    private static bool ApprovalLoosened(ApprovalPolicy? a, ApprovalPolicy? b)
+    {
+        a ??= ApprovalPolicy.Default; b ??= ApprovalPolicy.Default;
+        return !a.Approvers.Order().SequenceEqual(b.Approvers.Order()) || b.ExpiresAfterMinutes > a.ExpiresAfterMinutes;
     }
 
     private static bool Same(ResourceBinding? a, ResourceBinding? b) =>

@@ -43,6 +43,7 @@ Expected last line: `All 23 agent scenarios behaved as expected.`
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
 | Registry admin UI (sign in as alice, bob or carol) | http://localhost:5600 |
 | Agent and tool registry API | http://localhost:5500 (OpenAPI: `/openapi/v1.json`) |
+| Approval service API (approvers' inbox, grant keys) | http://localhost:5700 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
 | Keycloak (users alice/bob/carol, passwords `dev-only-<name>`; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
 | OpenFGA HTTP API | http://localhost:18080 |
@@ -189,6 +190,41 @@ irm http://localhost:5500/v1/access-matrix -Headers @{Authorization="Bearer $t"}
 irm -Method Post http://localhost:5500/v1/agents/report-bot:suspend -Headers @{Authorization="Bearer $t"} -ContentType application/json -Body '{"reason":"test"}'
 ```
 
+## Human approval (MCP tools)
+
+Phase 2 runs on the MCP proxy only (`docs/adr/0001`). The YARP proxy still stops a call that needs approval, but it cannot resume one.
+
+A call whose rules say `RequireApproval` waits for a person. The approval service (`DecisionGateway.Approvals.Api`, PostgreSQL `approvaldb`, http://localhost:5700) handles it in five steps:
+
+1. **The call is held.** The decision service opens an approval request for exactly that call: user, agent chain, tool, and the arguments with their canonical SHA-256 hash. The MCP proxy answers with an `isError` result: `{"error":"approval_required","approvalId":"apr_…", …}`. A retried call finds the request that is already open.
+2. **A person decides.** Approvers list requests with `GET /v1/approvals?status=Pending` and decide with `POST /v1/approvals/{id}:approve` or `:reject`, using Keycloak tokens with the `gateway.approver` realm role. The tool manifest says who may approve: `"approval": {"approvers": ["role:gateway.approver"], "expiresAfterMinutes": 60}`, where each entry is `role:` or `group:`.
+3. **Separation of duties.** The user the call acts for can't decide it, and neither can members of the agent's owner group. Each request shows `canDecide` and, when you can't decide it, `whyNot`.
+4. **The agent collects the grant.** The agent asks the decision service, never the approval service: `GET http://localhost:5200/v1/approvals/{id}` with its own token. Only the same user and agent can read the request. Once approved, the answer carries a **signed grant**: a JWS of type `approval+jwt`, signed with the approval service's own key (published at `/.well-known/jwks.json`). It is bound to `approval_id`, `tool`, `args_hash`, `sub`, `agents` and `jti`, and it is valid for 15 minutes.
+5. **The agent retries the same call with the grant** in `_meta["io.decisiongateway/approval"]`. The `ApprovalCheck` stage checks the signature, the expiry, the tool, the arguments hash and the user and agent chain. Then the grant is spent once (`Approved → Used`).
+
+Grants never override anything else:
+- Every other stage still runs, so a deny, a kill switch or a suspension still stops the call.
+- Different arguments are refused (`APPROVAL.GRANT_MISMATCH`), and so is a second use (`APPROVAL.GRANT_USED`).
+- If the approval service is unreachable, grants are refused (`APPROVAL.UNAVAILABLE`, fail closed).
+
+Requests and grants expire on their own. Every transition is written to a hash-chained log: `GET /v1/events`, `GET /v1/events:verify`. A tool edit that changes its approvers, or makes requests wait longer, sends the tool back to review in the registry.
+
+```powershell
+# DEVELOPMENT ONLY: bob (gateway.approver) approves a pending request
+$t = (irm -Method Post http://localhost:8081/realms/gateway/protocol/openid-connect/token -Body @{
+  grant_type="password"; client_id="demo-cli"; username="bob"; password="dev-only-bob" }).access_token
+irm "http://localhost:5700/v1/approvals?status=Pending" -Headers @{Authorization="Bearer $t"}
+irm -Method Post http://localhost:5700/v1/approvals/<id>:approve -Headers @{Authorization="Bearer $t"} -ContentType application/json -Body '{"note":"ok"}'
+```
+
+The demo runs the whole flow:
+1. alice's invoice-assistant pays 2,500 on INV-42 and the payment is held.
+2. alice can't approve her own payment; bob approves it.
+3. The agent collects the grant and the payment goes through.
+4. The same grant is refused for 4,000, and refused again on a second use.
+
+The inbox in the admin portal comes next (P2.2).
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -230,7 +266,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-96 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter), and the STS registry check.
+106 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed).
 
 Integration tests need Docker:
 
@@ -245,6 +281,19 @@ dotnet test --project tests/DecisionGateway.Registry.Tests
 ```
 
 Registry tests need Docker as well. They cover the lifecycle and capability-expansion rules and the live HTTP client: ETags, fail static, fail closed. They also run the registry API against **PostgreSQL** with migrations and seed, roles, four-eyes, versioning and `If-Match`, the access flow, whole-registry validation, retirement revoking grants, GitOps round-trips and change-log tamper detection.
+
+```powershell
+dotnet test --project tests/DecisionGateway.Approvals.Tests
+```
+
+Approval tests need Docker too. They run the approval service against **PostgreSQL**. They cover:
+- who may open requests, and who may see the inbox;
+- a retried call reusing the open request;
+- separation of duties (the subject, the agent's owners, the tool's approvers);
+- reject and decide-once;
+- requests and grants expiring;
+- the log's hash chain;
+- the decision service's real client verifying a signed grant against JWKS and spending it once.
 
 The admin UI has its own tests (access-matrix rules, four-eyes and role-based buttons): `npm test` in `ui/registry-admin`, or without Node installed:
 
@@ -317,6 +366,8 @@ src/
   DecisionGateway.Infrastructure   in-memory/Postgres audit, in-memory/Redis kill switch, cache wiring
   DecisionGateway.Registry.Api     agent and tool registry: lifecycle, versions, grants, change log (EF Core + PostgreSQL) + Dockerfile
   DecisionGateway.Registry.Client  registry for gateway services: live HTTP snapshot (polled) or the git manifests
+  DecisionGateway.Approvals.Api    approval service: requests, separation of duties, signed single-use grants (EF Core + PostgreSQL) + Dockerfile
+  DecisionGateway.Approvals.Client the decision service's client: open requests, verify grants (JWKS), spend them
   DecisionGateway.Decision.Api     PDP host (JWT validation, endpoints)        + Dockerfile
   DecisionGateway.Enforcement.Core enforcement point library: decision/tool-token clients, obligations, outcome mapping
   DecisionGateway.Proxy            YARP gateway proxy for HTTP tools                + Dockerfile
@@ -334,14 +385,15 @@ policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
 scripts/    demo.ps1
 ui/         registry-admin: React admin UI for agents, tools and access
 tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration tests with containers (DecisionGateway.IntegrationTests,
-            DecisionGateway.Registry.Tests)
+            DecisionGateway.Registry.Tests, DecisionGateway.Approvals.Tests)
+docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...)
 ```
 
 ## Deliberate shortcuts (Phase 0/1)
 
 - **Users come from Keycloak; agents from the STS config.** The STS trusts user tokens from the issuers in `Sts:TrustedIssuers` (Keycloak in compose) and maps `preferred_username` to `user:<name>`. Agent client secrets are throwaway values in `appsettings.Development.json`; `/dev/login` remains as an offline stand-in (`demo.ps1 -UseDevLogin`), Development only. Signing keys are PEM files in a volume (`Sts:KeysPath`), rotated every 30 days, not yet in Key Vault / an HSM.
 - **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
-- **`RequireApproval` is a decision only.** There is no approval workflow or signed approval grant yet (Phase 2).
+- **Approvals resume only over MCP.** The YARP proxy stops a call that needs approval but cannot carry a grant (ADR 0001). Approvers use the API until the portal inbox lands (P2.2). Approvers are roles or groups, not yet FGA relations. Request summaries are generic, not per-tool templates.
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.

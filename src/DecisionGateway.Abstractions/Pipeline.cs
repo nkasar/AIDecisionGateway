@@ -16,6 +16,12 @@ public sealed class DecisionContext
     public List<Obligation> Obligations { get; } = [];
     public List<Reason> Escalations { get; } = [];
     public HashSet<DecisionOutcome> EscalationKinds { get; } = [];
+
+    /// <summary>The escalation reasons by kind, so one kind can be satisfied (e.g. by an approval grant) without the others.</summary>
+    public Dictionary<DecisionOutcome, List<Reason>> EscalationsByKind { get; } = [];
+
+    /// <summary>A verified approval grant that satisfied this call's RequireApproval; spent once if the call is permitted.</summary>
+    public ApprovalGrant? Approval { get; set; }
 }
 
 public abstract record StageResult

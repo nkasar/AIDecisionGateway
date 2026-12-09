@@ -1,0 +1,110 @@
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using DecisionGateway.Approvals.Api;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.Tokens;
+using Npgsql;
+using Testcontainers.PostgreSql;
+
+[assembly: AssemblyFixture(typeof(DecisionGateway.Approvals.Tests.ApprovalsHost))]
+
+namespace DecisionGateway.Approvals.Tests;
+
+/// <summary>A clock tests move by hand.</summary>
+public sealed class ManualClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+    public override DateTimeOffset GetUtcNow() => Now;
+}
+
+/// <summary>
+/// The approval service in-process against PostgreSQL in a container. Tokens are signed with a test key both JWT
+/// schemes trust, so no Keycloak or STS is needed. Tests use distinct arguments, so they never share a request.
+/// </summary>
+public sealed class ApprovalsHost : IAsyncLifetime
+{
+    public const string UserIssuer = "http://keycloak.test/realms/gateway", StsIssuer = "https://sts.test";
+
+    private readonly RsaSecurityKey _key = new(RSA.Create(2048)) { KeyId = "test" };
+    private PostgreSqlContainer _pg = null!;
+
+    public WebApplicationFactory<Program> App { get; private set; } = null!;
+    public string ConnectionString { get; private set; } = "";
+
+    public async ValueTask InitializeAsync()
+    {
+        _pg = new PostgreSqlBuilder("postgres:17-alpine").WithDatabase("approvaldb").WithUsername("gateway").WithPassword("dev-only-password").Build();
+        await _pg.StartAsync();
+        ConnectionString = _pg.GetConnectionString();
+        App = CreateApp();
+        _ = App.Server; // migrate
+    }
+
+    /// <summary>Another instance, optionally on its own database and clock (expiry tests move time).</summary>
+    public WebApplicationFactory<Program> CreateApp(string? database = null, TimeProvider? clock = null) =>
+        new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.UseEnvironment("Development");
+            b.UseSetting("ConnectionStrings:approvaldb", database is null ? ConnectionString
+                : new NpgsqlConnectionStringBuilder(ConnectionString) { Database = database }.ConnectionString);
+            b.UseSetting("Approvals:Auth:Users:Issuer", UserIssuer);
+            b.UseSetting("Approvals:Auth:Services:Issuer", StsIssuer);
+            b.ConfigureTestServices(s =>
+            {
+                if (clock is not null) s.AddSingleton(clock);
+                foreach (var (scheme, issuer) in new[] { (ApprovalsAuth.UserScheme, UserIssuer), (ApprovalsAuth.ServiceScheme, StsIssuer) })
+                    s.PostConfigure<JwtBearerOptions>(scheme, o =>
+                    {
+                        o.Configuration = new OpenIdConnectConfiguration { Issuer = issuer };
+                        o.TokenValidationParameters.IssuerSigningKey = _key;
+                    });
+            });
+        });
+
+    /// <summary>A person signed in through Keycloak, with realm roles and groups.</summary>
+    public HttpClient User(string name, string[] roles, string[]? groups = null, WebApplicationFactory<Program>? app = null) =>
+        Client(UserToken(name, roles, groups), app);
+
+    public HttpClient Approver(string name, params string[] groups) => User(name, [ApprovalsAuth.ApproverRole], groups);
+
+    public string UserToken(string name, string[] roles, string[]? groups = null) => Sign(new Dictionary<string, object>
+    {
+        ["sub"] = Guid.NewGuid().ToString(), ["preferred_username"] = name, ["roles"] = roles, ["groups"] = groups ?? []
+    }, UserIssuer, "approvals-api", "JWT");
+
+    /// <summary>The decision service, with a Gateway STS token for the approval service.</summary>
+    public HttpClient Service(string scope = "approvals.write", WebApplicationFactory<Program>? app = null) => Client(ServiceToken(scope), app);
+
+    public string ServiceToken(string scope = "approvals.write") => Sign(new Dictionary<string, object>
+    {
+        ["sub"] = "service:pdp", ["client_id"] = "pdp", ["scope"] = scope
+    }, StsIssuer, "approvals", "at+jwt");
+
+    public HttpClient Anonymous() => App.CreateClient();
+
+    private HttpClient Client(string token, WebApplicationFactory<Program>? app)
+    {
+        var c = (app ?? App).CreateClient();
+        c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return c;
+    }
+
+    private string Sign(Dictionary<string, object> claims, string issuer, string audience, string type) => new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+    {
+        Issuer = issuer, Audience = audience, Claims = claims, TokenType = type,
+        Expires = DateTime.UtcNow.AddDays(1),
+        SigningCredentials = new SigningCredentials(_key, SecurityAlgorithms.RsaSha256)
+    });
+
+    public async ValueTask DisposeAsync()
+    {
+        if (App is not null) await App.DisposeAsync();
+        if (_pg is not null) await _pg.DisposeAsync();
+    }
+}

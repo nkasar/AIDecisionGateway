@@ -94,7 +94,8 @@ public sealed class GatewayMcpHandlers(
                 Tool = entry.Tool.Id,
                 Arguments = args,
                 RequestId = http.Request.Headers["X-Request-Id"].FirstOrDefault(),
-                TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString()
+                TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString(),
+                Approval = ApprovalGrantOf(request.Params)
             }, ct);
         }
         catch (AgentUnauthorizedException) { return Refused(call, "invalid_token", "The agent token was not accepted."); }
@@ -139,6 +140,12 @@ public sealed class GatewayMcpHandlers(
         call.Outcome = r.Error ?? "refused";
         return Refused(r);
     }
+
+    /// <summary>Key in a tools/call's <c>_meta</c> for the signed approval grant of a call that needed approval.</summary>
+    public const string ApprovalMetaKey = "io.decisiongateway/approval";
+
+    internal static string? ApprovalGrantOf(CallToolRequestParams? p) =>
+        p?.Meta?[ApprovalMetaKey] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
 
     private string AgentToken()
     {

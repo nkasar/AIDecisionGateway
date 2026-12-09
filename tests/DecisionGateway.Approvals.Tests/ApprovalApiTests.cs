@@ -1,0 +1,219 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using DecisionGateway.Approvals.Api.Domain;
+using DecisionGateway.Approvals.Client;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+namespace DecisionGateway.Approvals.Tests;
+
+[Trait("Category", "Integration")]
+public sealed class ApprovalApiTests(ApprovalsHost host)
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+    private static readonly JsonSerializerOptions Json = ApprovalService.Json;
+    private static int _amount = 2000;
+
+    /// <summary>A payment on INV-42 that alice's invoice-assistant was told needs approval; each call gets its own amount.</summary>
+    private static ApprovalDraft Draft(double? amount = null, string subject = "user:alice", ApprovalPolicy? policy = null)
+    {
+        var args = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+            JsonSerializer.Serialize(new { invoiceId = "INV-42", amount = amount ?? Interlocked.Increment(ref _amount), currency = "USD" }))!;
+        return new ApprovalDraft
+        {
+            DecisionId = Guid.NewGuid().ToString(), Tenant = "contoso", Subject = subject, Actors = ["agent:invoice-assistant"],
+            Agent = "invoice-assistant", AgentOwner = "group:finance-engineering", Tool = "payments.pay", RiskTier = 3,
+            Arguments = args, ArgumentsHash = CanonicalJson.Hash(args), Resource = "invoice:INV-42",
+            Reasons = [new Reason("ARGUMENT.APPROVAL_REQUIRED", "Payments over 1,000 need human approval.")],
+            Policy = policy ?? ApprovalPolicy.Default
+        };
+    }
+
+    private async Task<string> OpenAsync(ApprovalDraft draft, HttpClient? service = null)
+    {
+        var resp = await (service ?? host.Service()).PostAsJsonAsync("/v1/approvals", draft, Json, Ct);
+        Assert.Equal(HttpStatusCode.Created, resp.StatusCode);
+        return (await resp.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetString()!;
+    }
+
+    private async Task<JsonElement> Problem(HttpResponseMessage resp, HttpStatusCode status)
+    {
+        Assert.Equal(status, resp.StatusCode);
+        return await resp.Content.ReadFromJsonAsync<JsonElement>(Ct);
+    }
+
+    private Task<HttpResponseMessage> Decide(HttpClient who, string id, string action, string? note = null) =>
+        who.PostAsJsonAsync($"/v1/approvals/{id}:{action}", new { note }, Ct);
+
+    private async Task<ApprovalStatusView> Status(string id, string subject = "user:alice", string agent = "invoice-assistant")
+    {
+        var resp = await host.Service().GetAsync($"/v1/approvals/{id}/requester?subject={subject}&agent={agent}", Ct);
+        resp.EnsureSuccessStatusCode();
+        return (await resp.Content.ReadFromJsonAsync<ApprovalStatusView>(Json, Ct))!;
+    }
+
+    [Fact]
+    public async Task A_retried_call_finds_the_request_it_already_opened()
+    {
+        var draft = Draft();
+        var id = await OpenAsync(draft);
+        var again = await host.Service().PostAsJsonAsync("/v1/approvals", draft with { DecisionId = "retry" }, Json, Ct);
+        Assert.Equal(HttpStatusCode.OK, again.StatusCode);
+        var body = await again.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(id, body.GetProperty("id").GetString());
+        Assert.True(body.GetProperty("existing").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_request_whose_hash_does_not_match_its_arguments_is_refused()
+    {
+        var resp = await host.Service().PostAsJsonAsync("/v1/approvals", Draft() with { ArgumentsHash = "sha256:00" }, Json, Ct);
+        Assert.Equal("HASH_MISMATCH", (await Problem(resp, HttpStatusCode.BadRequest)).GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task Only_the_decision_service_opens_requests_and_only_approvers_see_the_inbox()
+    {
+        Assert.Equal(HttpStatusCode.Unauthorized, (await host.Anonymous().PostAsJsonAsync("/v1/approvals", Draft(), Json, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.Service("registry.read").PostAsJsonAsync("/v1/approvals", Draft(), Json, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await host.Approver("bob").PostAsJsonAsync("/v1/approvals", Draft(), Json, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await host.User("carol", ["registry.viewer"]).GetAsync("/v1/approvals", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await host.Approver("bob").GetAsync("/v1/approvals?status=Pending", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task The_user_the_call_acts_for_cannot_approve_it()
+    {
+        var id = await OpenAsync(Draft());
+        var alice = host.Approver("alice", "finance");
+
+        var view = await alice.GetFromJsonAsync<JsonElement>($"/v1/approvals/{id}", Ct);
+        Assert.False(view.GetProperty("canDecide").GetBoolean());
+        var resp = await Decide(alice, id, "approve");
+        Assert.Equal("SEPARATION_OF_DUTIES", (await Problem(resp, HttpStatusCode.Forbidden)).GetProperty("code").GetString());
+        Assert.Equal(ApprovalStatus.Pending, (await Status(id)).Status);
+    }
+
+    [Fact]
+    public async Task Owners_of_the_agent_cannot_approve_its_calls()
+    {
+        var id = await OpenAsync(Draft());
+        var resp = await Decide(host.Approver("dave", "finance-engineering"), id, "approve");
+        Assert.Equal("SEPARATION_OF_DUTIES", (await Problem(resp, HttpStatusCode.Forbidden)).GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task Only_the_tools_approvers_decide()
+    {
+        var id = await OpenAsync(Draft(policy: new ApprovalPolicy { Approvers = ["group:treasury"] }));
+        var resp = await Decide(host.Approver("bob", "support"), id, "approve");
+        Assert.Equal("NOT_AN_APPROVER", (await Problem(resp, HttpStatusCode.Forbidden)).GetProperty("code").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await Decide(host.User("erin", ["gateway.approver"], ["treasury"]), id, "approve")).StatusCode);
+    }
+
+    [Fact]
+    public async Task An_approved_request_hands_its_grant_only_to_the_same_user_and_agent()
+    {
+        var id = await OpenAsync(Draft());
+        Assert.Null((await Status(id)).Grant);
+        var approved = await (await Decide(host.Approver("bob", "support"), id, "approve", "checked with treasury")).Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("Approved", approved.GetProperty("status").GetString());
+        Assert.Equal("user:bob", approved.GetProperty("decidedBy").GetString());
+
+        var status = await Status(id);
+        Assert.Equal(ApprovalStatus.Approved, status.Status);
+        Assert.NotNull(status.Grant);
+        Assert.Equal(HttpStatusCode.NotFound, (await host.Service().GetAsync($"/v1/approvals/{id}/requester?subject=user:alice&agent=report-bot", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await host.Service().GetAsync($"/v1/approvals/{id}/requester?subject=user:bob&agent=invoice-assistant", Ct)).StatusCode);
+
+        var twice = await Decide(host.Approver("frank"), id, "reject");
+        Assert.Equal("NOT_PENDING", (await Problem(twice, HttpStatusCode.Conflict)).GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task A_rejected_request_yields_no_grant()
+    {
+        var id = await OpenAsync(Draft());
+        Assert.Equal(HttpStatusCode.OK, (await Decide(host.Approver("bob"), id, "reject", "not this month")).StatusCode);
+        var status = await Status(id);
+        Assert.Equal((ApprovalStatus.Rejected, null, "not this month"), (status.Status, status.Grant, status.Note));
+    }
+
+    /// <summary>The decision service's real client: verifies the grant against the published keys, then spends it once.</summary>
+    [Fact]
+    public async Task The_decision_service_verifies_a_real_grant_and_spends_it_once()
+    {
+        var draft = Draft();
+        var id = await OpenAsync(draft);
+        await Decide(host.Approver("bob"), id, "approve");
+        var grant = (await Status(id)).Grant!;
+
+        var gateway = Gateway(host.App);
+        var (verified, error) = await gateway.VerifyAsync(grant, Ct);
+        Assert.Null(error);
+        Assert.Equal((id, "payments.pay", draft.ArgumentsHash, "user:alice"), (verified!.ApprovalId, verified.Tool, verified.ArgumentsHash, verified.Subject));
+        Assert.Equal(["agent:invoice-assistant"], verified.Actors);
+
+        Assert.True(await gateway.RedeemAsync(verified, "dec-1", Ct));
+        Assert.False(await gateway.RedeemAsync(verified, "dec-2", Ct));
+        Assert.Equal(ApprovalStatus.Used, (await Status(id)).Status);
+
+        var tampered = grant[..^4] + (grant[^4] == 'A' ? "B" : "A") + grant[^3..];
+        Assert.NotNull((await gateway.VerifyAsync(tampered, Ct)).Error);
+        Assert.Equal("not a JWT", (await gateway.VerifyAsync("nonsense", Ct)).Error);
+    }
+
+    [Fact]
+    public async Task The_decision_service_client_opens_requests_and_reads_status()
+    {
+        var gateway = Gateway(host.App);
+        var draft = Draft();
+        var id = await gateway.RequestAsync(draft, Ct);
+        Assert.Equal(id, await gateway.RequestAsync(draft, Ct));
+        Assert.Equal(ApprovalStatus.Pending, (await gateway.GetForRequesterAsync(id, "user:alice", "invoice-assistant", Ct))!.Status);
+        Assert.Null(await gateway.GetForRequesterAsync(id, "user:mallory", "invoice-assistant", Ct));
+    }
+
+    [Fact]
+    public async Task Requests_and_grants_expire_and_the_log_stays_intact()
+    {
+        var clock = new ManualClock();
+        await using var app = host.CreateApp("approvaldb_expiry", clock);
+        var service = host.Service(app: app);
+        var id = await OpenAsync(Draft(policy: new ApprovalPolicy { ExpiresAfterMinutes = 30 }), service);
+        var approvedId = await OpenAsync(Draft(), service);
+        Assert.Equal(HttpStatusCode.OK, (await Decide(host.User("bob", ["gateway.approver"], app: app), approvedId, "approve")).StatusCode);
+
+        clock.Now += TimeSpan.FromMinutes(31); // request past 30 minutes; grant past its 15
+        using (var scope = app.Services.CreateScope())
+            Assert.Equal(2, await scope.ServiceProvider.GetRequiredService<ApprovalService>().ExpireAsync(Ct));
+
+        var late = await Decide(host.User("bob", ["gateway.approver"], app: app), id, "approve");
+        Assert.Equal("NOT_PENDING", (await Problem(late, HttpStatusCode.Conflict)).GetProperty("code").GetString());
+        var gateway = Gateway(app, clock);
+        var redeem = await service.PostAsJsonAsync($"/v1/approvals/{approvedId}:redeem", new { jti = "whatever", decisionId = "d" }, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, redeem.StatusCode);
+
+        var chain = await host.User("bob", ["gateway.approver"], app: app).GetFromJsonAsync<JsonElement>("/v1/events:verify", Ct);
+        Assert.True(chain.GetProperty("valid").GetBoolean());
+        Assert.True(chain.GetProperty("events").GetInt64() >= 5);
+    }
+
+    private HttpApprovalGateway Gateway(WebApplicationFactory<Program> app, TimeProvider? clock = null) => new(
+        new AppClients(app), new FixedToken(host.ServiceToken()),
+        Options.Create(new ApprovalsOptions { Url = "http://localhost" }), clock ?? TimeProvider.System);
+
+    private sealed class AppClients(WebApplicationFactory<Program> app) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => app.CreateClient();
+    }
+
+    private sealed class FixedToken(string token) : IApprovalTokenSource
+    {
+        public Task<string> GetTokenAsync(CancellationToken ct) => Task.FromResult(token);
+        public void Invalidate() { }
+    }
+}

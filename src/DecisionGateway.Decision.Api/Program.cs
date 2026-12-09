@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using DecisionGateway.Abstractions;
+using DecisionGateway.Approvals.Client;
 using DecisionGateway.Decision.Api;
 using DecisionGateway.Decision.Engine;
 using DecisionGateway.Decision.Fga;
@@ -13,6 +14,7 @@ builder.AddServiceDefaults();
 builder.Services.AddGatewayInfrastructure(builder.Configuration);
 builder.Services.AddOpenFga(builder.Configuration);
 builder.Services.AddDecisionEngine();
+builder.Services.AddGatewayApprovals(builder.Configuration);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 
@@ -109,6 +111,17 @@ app.MapGet("/v1/tools/visible", async (HttpContext http, ToolVisibility visibili
     if (!pepOk) return PepAuth.Rejected();
     return Results.Ok(new { tools = await visibility.VisibleToolsAsync(PrincipalFactory.FromClaims(http.User)!, ct) });
 }).RequireAuthorization("agent").WithName("VisibleTools");
+
+// An agent asking about an approval request it caused (and, once approved, collecting the signed grant). Only the
+// same user and agent see it; the approval service is never called by agents directly.
+app.MapGet("/v1/approvals/{id}", async (string id, HttpContext http, IServiceProvider sp, CancellationToken ct) =>
+{
+    if (sp.GetService<IApprovalGateway>() is not { } approvals)
+        return Results.Problem("Approvals are not configured on this gateway.", statusCode: 503);
+    var principal = PrincipalFactory.FromClaims(http.User)!;
+    var view = await approvals.GetForRequesterAsync(id, principal.Subject, GatewayPrincipal.IdOf(principal.PrimaryAgent!), ct);
+    return view is null ? Results.NotFound() : Results.Ok(view);
+}).RequireAuthorization("agent").WithName("ApprovalStatus");
 
 app.MapGet("/v1/whoami", (ClaimsPrincipal user) => Results.Ok(PrincipalFactory.FromClaims(user)))
     .RequireAuthorization();

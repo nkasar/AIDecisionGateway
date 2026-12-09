@@ -33,7 +33,8 @@
       ],
       "realmRoles": [
         "registry.editor",
-        "registry.approver"
+        "registry.approver",
+        "gateway.approver"
       ]
     },
     {
@@ -55,7 +56,8 @@
       ],
       "realmRoles": [
         "registry.editor",
-        "registry.approver"
+        "registry.approver",
+        "gateway.approver"
       ]
     },
     {
@@ -264,12 +266,21 @@
             "included.custom.audience": "registry-api",
             "access.token.claim": "true"
           }
+        },
+        {
+          "name": "approvals-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "approvals-api",
+            "access.token.claim": "true"
+          }
         }
       ]
     },
     {
       "clientId": "registry-ui",
-      "name": "Registry admin UI (DEVELOPMENT ONLY redirect URIs)",
+      "name": "Admin portal: registry and approvals (DEVELOPMENT ONLY redirect URIs)",
       "enabled": true,
       "publicClient": true,
       "standardFlowEnabled": true,
@@ -328,6 +339,25 @@
             "included.custom.audience": "registry-api",
             "access.token.claim": "true"
           }
+        },
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "approvals-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "approvals-api",
+            "access.token.claim": "true"
+          }
         }
       ]
     }
@@ -345,6 +375,10 @@
       {
         "name": "registry.approver",
         "description": "Approve, suspend and retire agents and tools; decide access requests"
+      },
+      {
+        "name": "gateway.approver",
+        "description": "Decide tool calls that need human approval (inbox in the admin portal)"
       }
     ]
   }

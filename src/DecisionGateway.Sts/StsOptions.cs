@@ -39,7 +39,7 @@ public sealed class StsOptions
     /// Audiences of internal gateway services and the scopes a token for each may carry, e.g.
     /// <c>registry</c> to <c>[registry.read]</c>. Clients list the ones they may ask for in <see cref="StsClient.ServiceAudiences"/>.
     /// </summary>
-    public Dictionary<string, List<string>> ServiceAudiences { get; set; } = new() { ["registry"] = ["registry.read"] };
+    public Dictionary<string, List<string>> ServiceAudiences { get; set; } = new() { ["registry"] = ["registry.read"], ["approvals"] = ["approvals.write"] };
 
     public List<StsUser> Users { get; set; } = [];
     public List<StsClient> Clients { get; set; } = [];

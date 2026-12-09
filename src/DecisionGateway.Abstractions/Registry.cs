@@ -122,6 +122,9 @@ public sealed record ToolDescriptor
     public McpBinding? Mcp { get; init; }
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Approved;
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
+
+    /// <summary>Who approves calls that need a human (argument rules with RequireApproval). Default: role gateway.approver, 60 minutes.</summary>
+    public ApprovalPolicy? Approval { get; init; }
 }
 
 public interface IRegistry

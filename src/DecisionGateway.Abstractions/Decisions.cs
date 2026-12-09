@@ -33,6 +33,13 @@ public sealed record DecisionRequest
 
     public string? RequestId { get; init; }
     public string? TraceId { get; init; }
+
+    /// <summary>
+    /// A signed approval grant for exactly this call, from the approval service. It satisfies a RequireApproval
+    /// outcome for these arguments once; it never overrides a deny.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Approval { get; init; }
 }
 
 public sealed record StageTrace(string Stage, string Result, double DurationMs, string? Detail = null);
@@ -53,4 +60,8 @@ public sealed record DecisionResponse
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DecisionOutcome? ShadowDecision { get; init; }
+
+    /// <summary>Set with <see cref="DecisionOutcome.RequireApproval"/>: the approval request opened for this call.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ApprovalId { get; init; }
 }

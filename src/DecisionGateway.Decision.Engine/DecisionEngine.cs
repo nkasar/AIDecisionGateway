@@ -16,7 +16,8 @@ public sealed class DecisionEngine(
     IAuditSink audit,
     TimeProvider clock,
     ILogger<DecisionEngine> logger,
-    DecisionMetrics? metrics = null) : IDecisionEngine
+    DecisionMetrics? metrics = null,
+    IApprovalGateway? approvals = null) : IDecisionEngine
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
@@ -72,8 +73,10 @@ public sealed class DecisionEngine(
                     break;
                 case StageResult.EscalateResult e:
                     traces.Add(new StageTrace(stage.Name, e.Kind.ToString(), ms, e.Reason.Code));
+                    var escalation = e.Reason with { Source = e.Reason.Source ?? stage.Name };
                     ctx.EscalationKinds.Add(e.Kind);
-                    ctx.Escalations.Add(e.Reason with { Source = e.Reason.Source ?? stage.Name });
+                    ctx.Escalations.Add(escalation);
+                    (ctx.EscalationsByKind.TryGetValue(e.Kind, out var same) ? same : ctx.EscalationsByKind[e.Kind] = []).Add(escalation);
                     break;
                 case StageResult.ContinueResult c:
                     traces.Add(new StageTrace(stage.Name, "pass", ms, c.Detail));
@@ -90,6 +93,9 @@ public sealed class DecisionEngine(
             reasons = [new Reason("SHADOW.NOT_ENFORCED", $"Shadow mode: enforcement would have returned {outcome}."), .. reasons];
             outcome = DecisionOutcome.Permit;
         }
+        string? approvalId = null;
+        if (shadow is null)
+            (outcome, reasons, approvalId) = await ApplyApprovalAsync(ctx, decisionId, outcome, reasons, ct);
         AddDefaultObligations(ctx, outcome);
         if (outcome == DecisionOutcome.Permit && ctx.Obligations.Count > 0)
             outcome = DecisionOutcome.PermitWithObligations;
@@ -103,7 +109,8 @@ public sealed class DecisionEngine(
             Stages = traces,
             Resource = ctx.ResourceObject,
             DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-            ShadowDecision = shadow
+            ShadowDecision = shadow,
+            ApprovalId = approvalId
         };
 
         response = await AuditAsync(response, ctx, enforcementPoint, ct);
@@ -113,6 +120,57 @@ public sealed class DecisionEngine(
         if (ctx.Agent is not null) activity?.SetTag("gateway.agent", ctx.Agent.Id);
         metrics?.Record(response, ctx.Tool, ctx.Agent, enforcementPoint);
         return response;
+    }
+
+    /// <summary>
+    /// A permitted call that used an approval grant spends it (single use): if it was already spent, the call is denied.
+    /// A call that still needs approval opens a request (or finds the open one for the same call) so a person can decide.
+    /// </summary>
+    private async Task<(DecisionOutcome, IReadOnlyList<Reason>, string?)> ApplyApprovalAsync(
+        DecisionContext ctx, string decisionId, DecisionOutcome outcome, IReadOnlyList<Reason> reasons, CancellationToken ct)
+    {
+        if (ctx.Approval is { } grant && outcome == DecisionOutcome.Permit)
+        {
+            try
+            {
+                if (!await approvals!.RedeemAsync(grant, decisionId, ct))
+                    return (DecisionOutcome.Deny, [new Reason("APPROVAL.GRANT_USED", $"Approval {grant.ApprovalId} was already used, or is no longer valid.", "ApprovalCheck")], null);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogError(ex, "Could not redeem approval {ApprovalId}", grant.ApprovalId);
+                return (DecisionOutcome.Deny, [new Reason("APPROVAL.UNAVAILABLE", "The approval service is unavailable; failing closed.", "ApprovalCheck")], null);
+            }
+            return (outcome, [.. reasons, new Reason("APPROVAL.GRANTED", $"Approved in {grant.ApprovalId}; grant used once.", "ApprovalCheck")], null);
+        }
+
+        if (outcome != DecisionOutcome.RequireApproval || approvals is null || ctx.Tool is null || ctx.Agent is null) return (outcome, reasons, null);
+        try
+        {
+            var id = await approvals.RequestAsync(new ApprovalDraft
+            {
+                DecisionId = decisionId,
+                Tenant = ctx.Principal.TenantId,
+                Subject = ctx.Principal.Subject,
+                Actors = ctx.Principal.Actors.Count > 0 ? ctx.Principal.Actors : [ctx.Principal.PrimaryAgent!],
+                Agent = ctx.Agent.Id,
+                AgentOwner = ctx.Agent.Owner,
+                Tool = ctx.Tool.Id,
+                RiskTier = ctx.Tool.RiskTier,
+                Arguments = ctx.Request.Arguments,
+                ArgumentsHash = CanonicalJson.Hash(ctx.Request.Arguments),
+                Resource = ctx.ResourceObject,
+                Reasons = reasons,
+                Policy = ctx.Tool.Approval ?? ApprovalPolicy.Default
+            }, ct);
+            return (outcome, [.. reasons, new Reason("APPROVAL.REQUESTED", $"Approval request {id} is waiting for an approver.", "ApprovalCheck")], id);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Still not forwarded (RequireApproval is never executed); the agent just can't resume this time.
+            logger.LogError(ex, "Could not open an approval request for {DecisionId}", decisionId);
+            return (outcome, [.. reasons, new Reason("APPROVAL.UNAVAILABLE", "No approval request could be opened; try again later.", "ApprovalCheck")], null);
+        }
     }
 
     /// <summary>Deny &gt; RequireStepUp &gt; RequireApproval &gt; Permit.</summary>
@@ -195,10 +253,5 @@ public sealed class DecisionEngine(
         }
     }
 
-    public static string HashArguments(IReadOnlyDictionary<string, JsonElement> args)
-    {
-        var canonical = JsonSerializer.Serialize(args.OrderBy(k => k.Key, StringComparer.Ordinal)
-            .ToDictionary(k => k.Key, k => k.Value));
-        return "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
-    }
+    public static string HashArguments(IReadOnlyDictionary<string, JsonElement> args) => CanonicalJson.Hash(args);
 }

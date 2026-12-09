@@ -228,3 +228,40 @@ public sealed class ArgumentRuleStage : IDecisionStage
         }
     }
 }
+
+/// <summary>
+/// Last stage: a call that needs approval may carry a signed approval grant for exactly this call. A valid grant
+/// satisfies the RequireApproval (the engine spends it once the call is permitted). It never overrides a deny:
+/// earlier denials stop the pipeline before this stage, and other escalations (step-up) still apply.
+/// </summary>
+public sealed class ApprovalStage(IApprovalGateway? approvals = null) : IDecisionStage
+{
+    public string Name => "ApprovalCheck";
+    public int Order => 900;
+
+    public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var text = ctx.Request.Approval;
+        if (!ctx.EscalationKinds.Contains(DecisionOutcome.RequireApproval))
+            return text is null ? StageResult.Continue : StageResult.Ok("grant not needed; ignored");
+        if (string.IsNullOrWhiteSpace(text)) return StageResult.Ok("approval required, no grant");
+        if (approvals is null) return StageResult.Deny("APPROVAL.UNAVAILABLE", "Approval grants can't be checked here; failing closed.");
+
+        var (grant, error) = await approvals.VerifyAsync(text, ct);
+        if (grant is null) return StageResult.Deny("APPROVAL.INVALID_GRANT", $"The approval grant is not valid: {error}");
+        var p = ctx.Principal;
+        var actors = p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent!];
+        if (grant.Tool != ctx.Tool!.Id)
+            return StageResult.Deny("APPROVAL.GRANT_MISMATCH", $"The grant approves {grant.Tool}, not {ctx.Tool.Id}.");
+        if (grant.ArgumentsHash != CanonicalJson.Hash(ctx.Request.Arguments))
+            return StageResult.Deny("APPROVAL.GRANT_MISMATCH", "The arguments differ from the ones that were approved.");
+        if (grant.Subject != p.Subject || !grant.Actors.SequenceEqual(actors, StringComparer.Ordinal))
+            return StageResult.Deny("APPROVAL.GRANT_MISMATCH", "The grant was issued for a different user or agent.");
+
+        ctx.Approval = grant;
+        var satisfied = ctx.EscalationsByKind.GetValueOrDefault(DecisionOutcome.RequireApproval) ?? [];
+        ctx.Escalations.RemoveAll(r => satisfied.Contains(r));
+        ctx.EscalationKinds.Remove(DecisionOutcome.RequireApproval);
+        return StageResult.Ok($"approval {grant.ApprovalId} verified");
+    }
+}
