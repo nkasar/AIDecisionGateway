@@ -230,9 +230,11 @@ public sealed class ArgumentRuleStage : IDecisionStage
 }
 
 /// <summary>
-/// Last stage: a call that needs approval may carry a signed approval grant for exactly this call. A valid grant
-/// satisfies the RequireApproval (the engine spends it once the call is permitted). It never overrides a deny:
-/// earlier denials stop the pipeline before this stage, and other escalations (step-up) still apply.
+/// Last stage: a call that needs approval or step-up may carry a signed grant for exactly this call. A valid approval
+/// grant satisfies the RequireApproval, and the step-up too when the request was opened after step-up was met; a
+/// confirmation grant (the user confirmed on their device, CIBA) satisfies the RequireStepUp. The engine spends the
+/// grant once the call is permitted. A grant never overrides a deny: earlier denials stop the pipeline before this
+/// stage, and escalations the grant doesn't cover still apply.
 /// </summary>
 public sealed class ApprovalStage(IApprovalGateway? approvals = null) : IDecisionStage
 {
@@ -242,9 +244,11 @@ public sealed class ApprovalStage(IApprovalGateway? approvals = null) : IDecisio
     public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
     {
         var text = ctx.Request.Approval;
-        if (!ctx.EscalationKinds.Contains(DecisionOutcome.RequireApproval))
+        var needsApproval = ctx.EscalationKinds.Contains(DecisionOutcome.RequireApproval);
+        var needsStepUp = ctx.EscalationKinds.Contains(DecisionOutcome.RequireStepUp);
+        if (!needsApproval && !needsStepUp)
             return text is null ? StageResult.Continue : StageResult.Ok("grant not needed; ignored");
-        if (string.IsNullOrWhiteSpace(text)) return StageResult.Ok("approval required, no grant");
+        if (string.IsNullOrWhiteSpace(text)) return StageResult.Ok(needsApproval ? "approval required, no grant" : "step-up required, no grant");
         if (approvals is null) return StageResult.Deny("APPROVAL.UNAVAILABLE", "Approval grants can't be checked here; failing closed.");
 
         var (grant, error) = await approvals.VerifyAsync(text, ct);
@@ -258,11 +262,32 @@ public sealed class ApprovalStage(IApprovalGateway? approvals = null) : IDecisio
         if (grant.Subject != p.Subject || !grant.Actors.SequenceEqual(actors, StringComparer.Ordinal))
             return StageResult.Deny("APPROVAL.GRANT_MISMATCH", "The grant was issued for a different user or agent.");
 
+        if (grant.Kind == ApprovalKind.Confirmation)
+        {
+            if (!needsStepUp) return StageResult.Ok($"confirmation {grant.ApprovalId} not needed; ignored");
+            ctx.Approval = grant;
+            Satisfy(ctx, DecisionOutcome.RequireStepUp);
+            ctx.StepUpMet = true;
+            return StageResult.Ok($"confirmed on the user's device ({grant.ApprovalId})");
+        }
+        if (!needsApproval) return StageResult.Ok($"approval {grant.ApprovalId} not needed; ignored");
         ctx.Approval = grant;
-        var satisfied = ctx.EscalationsByKind.GetValueOrDefault(DecisionOutcome.RequireApproval) ?? [];
-        ctx.Escalations.RemoveAll(r => satisfied.Contains(r));
-        ctx.EscalationKinds.Remove(DecisionOutcome.RequireApproval);
+        Satisfy(ctx, DecisionOutcome.RequireApproval);
+        if (grant.StepUp && needsStepUp)
+        {
+            Satisfy(ctx, DecisionOutcome.RequireStepUp);
+            ctx.StepUpMet = true;
+            return StageResult.Ok($"approval {grant.ApprovalId} verified; step-up was met when it was requested");
+        }
         return StageResult.Ok($"approval {grant.ApprovalId} verified");
+    }
+
+    private static void Satisfy(DecisionContext ctx, DecisionOutcome kind)
+    {
+        var satisfied = ctx.EscalationsByKind.GetValueOrDefault(kind) ?? [];
+        ctx.Escalations.RemoveAll(r => satisfied.Contains(r));
+        ctx.EscalationKinds.Remove(kind);
+        if (kind == DecisionOutcome.RequireStepUp) ctx.StepUp = null;
     }
 }
 
@@ -284,7 +309,10 @@ public sealed class StepUpStage : IDecisionStage
         if (!policy.Required) return ValueTask.FromResult(StageResult.Continue);
         if (!p.IsDelegated) return ValueTask.FromResult(StageResult.Ok("no user to step up (autonomous)"));
         if (AuthStrength.Meets(p.Acr, p.AuthTime, policy, ctx.Now))
+        {
+            ctx.StepUpMet = true;
             return ValueTask.FromResult(StageResult.Ok($"{p.Acr} sign-in {(int)(ctx.Now - p.AuthTime!.Value).TotalSeconds} s ago"));
+        }
 
         ctx.StepUp = new StepUpChallenge(policy.Acr, policy.MaxAgeSeconds);
         var why = !AuthStrength.Satisfies(p.Acr, policy.Acr)

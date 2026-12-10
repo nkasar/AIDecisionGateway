@@ -24,6 +24,28 @@ public sealed class CapturingNotifier : DecisionGateway.Approvals.Api.Domain.INo
 }
 
 /// <summary>A clock tests move by hand.</summary>
+/// <summary>Plays Keycloak's CIBA and the user's device: records what was sent, and answers polls as a test says.</summary>
+public sealed class FakeCiba : DecisionGateway.Approvals.Api.Domain.ICibaClient
+{
+    public System.Collections.Concurrent.ConcurrentQueue<(string User, string BindingMessage, string AuthReqId)> Sent { get; } = new();
+    public System.Collections.Concurrent.ConcurrentDictionary<string, DecisionGateway.Approvals.Api.Domain.CibaPoll> Answers { get; } = new();
+    private int _n;
+
+    public bool Enabled => true;
+
+    public Task<DecisionGateway.Approvals.Api.Domain.CibaStart> StartAsync(string user, string bindingMessage, CancellationToken ct)
+    {
+        if (user == "nobody")
+            throw new DecisionGateway.Approvals.Api.Domain.ApprovalException(502, "CONFIRMATION_UNAVAILABLE", "invalid_user");
+        var id = $"req-{Interlocked.Increment(ref _n)}";
+        Sent.Enqueue((user, bindingMessage, id));
+        return Task.FromResult(new DecisionGateway.Approvals.Api.Domain.CibaStart(id, 120, 0)); // poll at once
+    }
+
+    public Task<DecisionGateway.Approvals.Api.Domain.CibaPoll> PollAsync(string authReqId, CancellationToken ct) =>
+        Task.FromResult(Answers.TryGetValue(authReqId, out var a) ? a : new DecisionGateway.Approvals.Api.Domain.CibaPoll(DecisionGateway.Approvals.Api.Domain.CibaState.Pending));
+}
+
 public sealed class ManualClock : TimeProvider
 {
     public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
@@ -43,6 +65,7 @@ public sealed class ApprovalsHost : IAsyncLifetime
 
     public WebApplicationFactory<Program> App { get; private set; } = null!;
     public CapturingNotifier Notices { get; } = new();
+    public FakeCiba Ciba { get; } = new();
     public string ConnectionString { get; private set; } = "";
 
     public async ValueTask InitializeAsync()
@@ -67,6 +90,9 @@ public sealed class ApprovalsHost : IAsyncLifetime
             {
                 if (clock is not null) s.AddSingleton(clock);
                 s.AddSingleton<DecisionGateway.Approvals.Api.Domain.INotifier>(Notices);
+                // Confirmations: a fake device, polled by the tests themselves (no background poller).
+                s.AddSingleton<DecisionGateway.Approvals.Api.Domain.ICibaClient>(Ciba);
+                s.Remove(s.Single(d => d.ImplementationType == typeof(DecisionGateway.Approvals.Api.Domain.CibaPollService)));
                 foreach (var (scheme, issuer) in new[] { (ApprovalsAuth.UserScheme, UserIssuer), (ApprovalsAuth.ServiceScheme, StsIssuer) })
                     s.PostConfigure<JwtBearerOptions>(scheme, o =>
                     {

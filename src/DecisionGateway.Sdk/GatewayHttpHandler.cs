@@ -17,6 +17,29 @@ public static partial class GatewayCall
     private static readonly AsyncLocal<string?> Key = new();
     private static readonly AsyncLocal<string?> Grant = new();
     private static readonly AsyncLocal<string?> CurrentRun = new();
+    private static readonly AsyncLocal<bool> Confirm = new();
+
+    /// <summary>Asks, for a call that needs step-up, for a confirmation on the user's device (CIBA); the value is <c>device</c>.</summary>
+    public const string ConfirmHeader = "Gateway-Confirm";
+
+    /// <summary>True inside <see cref="WithConfirmOnDevice"/>.</summary>
+    public static bool ConfirmOnDevice => Confirm.Value;
+
+    /// <summary>
+    /// Until disposed, a call that needs step-up sends a confirmation to the user's device instead of only being refused
+    /// (the refusal then carries the confirmation's id; see <see cref="GatewayAgentOptions.ConfirmOnDevice"/>).
+    /// </summary>
+    public static IDisposable WithConfirmOnDevice()
+    {
+        var previous = Confirm.Value;
+        Confirm.Value = true;
+        return new RestoreConfirm(previous);
+    }
+
+    private sealed class RestoreConfirm(bool previous) : IDisposable
+    {
+        public void Dispose() => Confirm.Value = previous;
+    }
 
     /// <summary>Names the agent run a call belongs to, for the gateway's per-run limits (the MCP proxy also accepts <c>_meta</c>).</summary>
     public const string RunHeader = "Gateway-Run";
@@ -104,6 +127,8 @@ public sealed class GatewayHttpHandler(GatewayTokenProvider tokens) : Delegating
             request.Headers.TryAddWithoutValidation(GatewayCall.ApprovalHeader, grant);
         if (GatewayCall.RunId is { } run && !request.Headers.Contains(GatewayCall.RunHeader))
             request.Headers.TryAddWithoutValidation(GatewayCall.RunHeader, run);
+        if (GatewayCall.ConfirmOnDevice && !request.Headers.Contains(GatewayCall.ConfirmHeader))
+            request.Headers.TryAddWithoutValidation(GatewayCall.ConfirmHeader, "device");
 
         var response = await base.SendAsync(request, ct);
         // Expired or revoked token (or a step-up, where a fresh token is harmless): get a new one next

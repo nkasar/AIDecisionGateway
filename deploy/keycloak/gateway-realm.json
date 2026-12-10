@@ -571,6 +571,48 @@
           }
         }
       ]
+    },
+    {
+      "clientId": "gateway-approvals",
+      "name": "Approval service (CIBA: confirmations on the user's device)",
+      "description": "DEVELOPMENT ONLY. The approval service starts CIBA requests with this client and polls for the answer.",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "dev-only-gateway-approvals-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "protocol": "openid-connect",
+      "attributes": {
+        "oidc.ciba.grant.enabled": "true",
+        "ciba.backchannel.token.delivery.mode": "poll"
+      },
+      "defaultClientScopes": [],
+      "protocolMappers": [
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "config": {
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "username",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "username",
+            "claim.name": "preferred_username",
+            "jsonType.label": "String",
+            "access.token.claim": "true"
+          }
+        }
+      ]
     }
   ],
   "roles": {
@@ -738,5 +780,11 @@
       }
     }
   ],
-  "browserFlow": "browser-mfa"
+  "browserFlow": "browser-mfa",
+  "attributes": {
+    "cibaBackchannelTokenDeliveryMode": "poll",
+    "cibaExpiresIn": "300",
+    "cibaInterval": "2",
+    "cibaAuthRequestedUserHint": "login_hint"
+  }
 }

@@ -9,6 +9,12 @@ public sealed class ApprovalRow
 {
     public string Id { get; set; } = "";
     public ApprovalStatus Status { get; set; }
+
+    /// <summary>An approval by someone else, or the user's own confirmation on their device (CIBA).</summary>
+    public ApprovalKind Kind { get; set; } = ApprovalKind.Approval;
+
+    /// <summary>The call met step-up when the request was opened; the grant says so.</summary>
+    public bool StepUpMet { get; set; }
     public string Tenant { get; set; } = "";
     public string DecisionId { get; set; } = "";
 
@@ -39,6 +45,12 @@ public sealed class ApprovalRow
     public DateTimeOffset? GrantExpiresAt { get; set; }
     public DateTimeOffset? UsedAt { get; set; }
     public string? UsedByDecisionId { get; set; }
+
+    /// <summary>Confirmations only: Keycloak's CIBA request id (polled), the code shown on the device, and when to poll next.</summary>
+    public string? CibaRequestId { get; set; }
+    public string? BindingMessage { get; set; }
+    public DateTimeOffset? CibaNextPollAt { get; set; }
+    public int CibaIntervalSeconds { get; set; }
 }
 
 /// <summary>Approval log entry. Append-only and hash-chained, like the registry's change log.</summary>
@@ -66,11 +78,12 @@ public sealed class ApprovalsDbContext(DbContextOptions<ApprovalsDbContext> opti
             e.ToTable("approvals");
             e.HasKey(x => x.Id);
             e.Property(x => x.Status).HasConversion<string>();
+            e.Property(x => x.Kind).HasConversion<string>();
             e.Property(x => x.Arguments).HasColumnType("jsonb");
             e.Property(x => x.Reasons).HasColumnType("jsonb");
             e.HasIndex(x => new { x.Status, x.ExpiresAt });
             // At most one open request per exact call: a retried call finds the request it already opened.
-            e.HasIndex(x => new { x.Subject, x.Agent, x.Tool, x.ArgumentsHash }).IsUnique()
+            e.HasIndex(x => new { x.Kind, x.Subject, x.Agent, x.Tool, x.ArgumentsHash }).IsUnique()
                 .HasFilter("\"Status\" = 'Pending'").HasDatabaseName("ux_approvals_open_call");
             e.HasIndex(x => x.GrantJti).IsUnique();
         });

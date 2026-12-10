@@ -40,6 +40,8 @@ services:
       KC_HOSTNAME: http://localhost:8081
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
       KC_HEALTH_ENABLED: "true"
+      # CIBA (P2.3): Keycloak sends "please confirm" to the users' devices here (the mock authenticator, development only).
+      KC_SPI_CIBA_AUTH_CHANNEL__CIBA_HTTP_AUTH_CHANNEL__HTTP_AUTHENTICATION_CHANNEL_URI: http://mock-authenticator:8080/ciba
     volumes:
       - ./deploy/keycloak/gateway-realm.json:/opt/keycloak/data/import/gateway-realm.json:ro
     ports:
@@ -127,6 +129,10 @@ services:
       Approvals__Notifications__Recipients__0__Approver: role:gateway.approver
       Approvals__Notifications__Recipients__0__Emails__0: alice@contoso.test
       Approvals__Notifications__Recipients__0__Emails__1: bob@contoso.test
+      # Confirmations on the user's device (CIBA, P2.3) through Keycloak; throwaway client secret.
+      Approvals__Ciba__Realm: http://keycloak:8080/realms/gateway
+      Approvals__Ciba__ClientId: gateway-approvals
+      Approvals__Ciba__ClientSecret: dev-only-gateway-approvals-secret
     volumes:
       - approval-keys:/keys   # grant signing key survives container re-creation
     ports:
@@ -136,6 +142,19 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+    restart: unless-stopped
+
+  # DEVELOPMENT ONLY: plays the users' phones. Confirm or decline what agents ask (CIBA), and read the users'
+  # authenticator codes, on http://localhost:5800.
+  mock-authenticator:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.MockAuthenticator/Dockerfile
+    image: decision-gateway/mock-authenticator:dev
+    environment:
+      Keycloak__Realm: http://keycloak:8080/realms/gateway
+    ports:
+      - "5800:8080"   # the users' "phones"
     restart: unless-stopped
 
   # Catches every email the stack sends (development only): web UI on http://localhost:8025.
@@ -354,10 +373,12 @@ services:
       AGENT_KEYCLOAK_URL: http://keycloak:8080/realms/gateway   # tokens still carry iss=http://localhost:8081/...
       AGENT_DIRECT_TOOL_URL: http://invoices-api:8080/invoices/INV-42
       AGENT_APPROVALS_URL: http://approvals:8080   # the scripted stand-in for bob deciding in the portal
+      AGENT_PHONE_URL: http://mock-authenticator:8080   # the scripted stand-in for alice tapping Confirm on her phone
     depends_on:
       - proxy
       - mcp-proxy
       - approvals
+      - mock-authenticator
 
 networks:
   tools:

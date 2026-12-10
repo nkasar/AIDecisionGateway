@@ -20,8 +20,8 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.2 Approver experience | Call approvals inbox in the portal, email to approvers, SDK wait-and-resume | Done |
 | 2 | P2.4 Limits | Rate, daily and monthly quota, cost per day and per run, calls and minutes per run, loop detection; Redis-backed | Done |
 | 2 | P2.3 Step-up | Tier-3 calls and their approvals need an MFA sign-in from the last 10 minutes (RFC 9470); Keycloak TOTP; the SDK can sign the user in again and retry | Done |
-| 2 | P2.3 CIBA | Confirmation on the user's device when they are not at the screen | Next |
-| 2 | P2.5–P2.8 | Admin portal v1 (audit search, kill switch), consent center, Cedar policy engine, DPoP | Planned |
+| 2 | P2.3 CIBA | A user who isn't at the screen confirms the exact call on their device (Keycloak CIBA, mock authenticator); the confirmation is a single-use grant for that call | Done |
+| 2 | P2.5–P2.8 | Admin portal v1 (audit search, kill switch), consent center, Cedar policy engine, DPoP | Next: P2.5 |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -37,7 +37,8 @@ Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approva
    ├─ HTTP ────────▶ HTTP proxy :5300 ─┼──▶ Decision service (PDP) :5200 ──▶ OpenFGA, Redis, audit (PostgreSQL)
    └─ in-process tools (SDK asks) ─────┘        │                  │
                                                 │                  └──▶ Approval service :5700 (held calls, signed grants)
-                                                │                          └──▶ Mailpit (approver email)
+                                                │                          ├──▶ Mailpit (approver email)
+                                                │                          └──▶ Keycloak CIBA ──▶ mock authenticator :5800 (the users' phones)
          Registry service :5500 ◀── polled ─────┘  (agents, tools, grants; every service keeps a live snapshot)
          Admin portal :5600 (access matrix, reviews, call approvals)
    on Permit: the proxy gets a 60-second token for that one tool from the STS ──▶ tool (HTTP API or MCP server)
@@ -67,7 +68,7 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 107 scenarios:
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 117 scenarios:
 - decisions across 6 tools, including shadow mode and a batch;
 - real tool calls through the HTTP proxy and the MCP proxy;
 - the kill switch on and off;
@@ -75,9 +76,10 @@ The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and r
 - [limits](#limits-and-loop-detection): a loop of identical emails, and a run over its cost budget;
 - a [held payment](#human-approval-mcp-tools) approved by another person, then resumed with the grant, which is refused for another amount and on reuse;
 - [step-up](#step-up-authentication): a password-only sign-in can read but not pay, and bob can't approve a payment without a fresh MFA sign-in;
+- [confirmation on the user's device](#confirmation-on-the-users-device-ciba): alice confirms one payment on her phone and declines another;
 - the audit, registry and approval hash chains.
 
-Expected last line: `All 107 scenarios returned the expected decision.` It can be re-run against the same stack.
+Expected last line: `All 117 scenarios returned the expected decision.` It can be re-run against the same stack.
 
 Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
 
@@ -85,7 +87,7 @@ Then run the sample agent, which does the pilot scenarios the way a real agent w
 docker compose --profile agent run --rm --build sample-agent
 ```
 
-Expected last line: `All 45 agent scenarios behaved as expected.`
+Expected last line: `All 50 agent scenarios behaved as expected.`
 
 | Service | URL on your machine |
 |---|---|
@@ -94,6 +96,7 @@ Expected last line: `All 45 agent scenarios behaved as expected.`
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
 | Gateway admin portal: call approvals and the registry (sign in as alice, bob or carol; Keycloak then asks for the one-time code: `./scripts/totp.ps1 bob`) | http://localhost:5600 |
 | Mailpit: emails the stack sends, such as approval requests (development only) | http://localhost:8025 |
+| Mock authenticator: the users' phones. Confirm or decline what agents ask, and read each user's sign-in code (development only) | http://localhost:5800 |
 | Agent and tool registry API | http://localhost:5500 (OpenAPI: `/openapi/v1.json`) |
 | Approval service API (approvers' inbox, grant keys) | http://localhost:5700 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
@@ -196,7 +199,7 @@ What `UseDecisionGateway()` does for each tool call the model makes:
   - **To wait instead,** set `GatewayAgentOptions.ApprovalWait`, e.g. `TimeSpan.FromMinutes(5)`. The SDK polls with backoff until a person decides, then resubmits the **same** call once, with the signed grant and the same idempotency key. If the person rejects it, the model gets `approval_rejected` with who decided and their note. If time runs out, it gets `pending_approval` again.
   - **To resume yourself,** call `gateway.WaitForApprovalAsync(approvalId, timeout)`, then make the call inside `using (GatewayCall.WithApprovalGrant(status.Grant))`.
   - **How the grant travels:** the SDK sends it in the `Gateway-Approval` header, and the MCP proxy accepts it there or in `_meta`.
-- **Step-up:** by default the model gets `step_up_required` with `acr_values` and `max_age`. Set `GatewayAgentOptions.StepUp` to a handler that signs the user in again (`Task<bool>`); when it returns true, the SDK gets a new gateway token and tries the same call once more. See [Step-up authentication](#step-up-authentication).
+- **Step-up:** by default the model gets `step_up_required` with `acr_values` and `max_age`. Set `GatewayAgentOptions.StepUp` to a handler that signs the user in again (`Task<bool>`); when it returns true, the SDK gets a new gateway token and tries the same call once more. For a user who isn't at the screen, set `GatewayAgentOptions.ConfirmOnDevice` (how long to wait): the SDK sends the call to the user's device, waits, and runs it once with the confirmation; a declined call becomes `step_up_declined`. See [Step-up authentication](#step-up-authentication).
 - **Limits:** wrap a task in `using (GatewayCall.BeginRun())` so per-run limits apply to it (the `Gateway-Run` header). With `GatewayAgentOptions.LimitWait` set, the SDK waits out a short `retryAfter` and tries once more; it never retries a loop. See [Limits and loop detection](#limits-and-loop-detection).
 - **Idempotency:** the model's tool call id becomes the `Idempotency-Key`, so a call the model retries is recognised by the tool (the sample shows the retried payment returning the same payment id).
 
@@ -340,6 +343,20 @@ Step-up comes before approval: a call that needs both is asked for step-up first
 
 **Approvers step up too.** Approving a tier-3 call needs an MFA sign-in from the last 10 minutes (`Approvals:ApproverStepUpTier`, `ApproverStepUpMaxAgeSeconds`); rejecting does not. The approval API answers 401 `insufficient_user_authentication` with the same challenge. In the portal the Approve button becomes "Sign in again to approve", which sends the approver to Keycloak for the password and code and back to the inbox.
 
+### Confirmation on the user's device (CIBA)
+
+A user who isn't at the screen can't sign in again, but they can confirm the call on their phone. This uses OpenID CIBA (Client-Initiated Backchannel Authentication) through Keycloak, in poll mode:
+
+1. The agent retries the call asking for a confirmation: `_meta["io.decisiongateway/confirm"] = "device"` over MCP, or the `Gateway-Confirm: device` header. The SDK does this for you with `GatewayAgentOptions.ConfirmOnDevice`.
+2. The decision is still `RequireStepUp`, now with an `approvalId`. The decision service has asked the approval service for a **confirmation**, a request only the user can answer.
+3. The approval service starts a Keycloak CIBA request for the user. Keycloak sends it to the user's authenticator, which shows a short code such as `payments.pay-7F3A` (the end of the confirmation's id).
+4. The user taps Confirm or Decline. The approval service polls Keycloak and records the answer. It accepts a confirmation only from the user the call is for.
+5. The agent collects the result from the decision service (`GET /v1/approvals/{id}`), like an approval, and retries the same call with the grant. The grant has `kind: confirmation` and satisfies step-up for exactly that call, once.
+
+Confirmations never reach the approvers' inbox, nobody is emailed, and an approver can't answer one (409 `USER_CONFIRMS`). A declined or timed-out confirmation gives no grant; the SDK tells the model `step_up_declined`. A confirmation is not an approval: a call that also needs a person's approval opens an approval request next. That request records that step-up was met, and its grant carries `step_up: true`, so an approver taking an hour doesn't make the user step up again. The same holds when the user stepped up with a fresh MFA sign-in.
+
+In compose, Keycloak's authentication channel is the **mock authenticator** (http://localhost:5800, ADR 0007). It shows each test user's "phone": pending requests with Confirm and Decline, and the current sign-in code. Its JSON API (`GET /api/requests?user=alice`, `POST /api/requests/{id}/confirm`) lets the demo and the sample agent play the user. A real deployment points Keycloak's `http-authentication-channel-uri` at the organisation's authenticator instead.
+
 **Dev sign-ins.** `demo-cli` is a password-only grant (`amr: [pwd]`); `demo-cli-mfa` also takes `totp` (`amr: [pwd, otp]`). `./scripts/totp.ps1 <user>` prints a test user's current code. Keycloak accepts each code once, so scripts that sign in twice within 30 seconds keep the token. The STS stand-in takes `{"username":"alice","mfa":true}`.
 
 ## Durable mode (PostgreSQL + Redis)
@@ -384,7 +401,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-157 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once).
+165 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer).
 
 Integration tests need Docker:
 
@@ -413,6 +430,7 @@ Approval tests need Docker too. They run the approval service against **PostgreS
 - the log's hash chain;
 - approvers being notified once per new request;
 - approving a tier-3 call needing a recent MFA sign-in (rejecting doesn't, lower tiers don't);
+- confirmations on the user's device, with a fake CIBA device: sent once, kept out of the inbox, confirmed only by that user, declined or timed out without a grant;
 - the decision service's real client verifying a signed grant against JWKS and spending it once.
 
 The admin UI has its own tests (access-matrix rules, four-eyes and role-based buttons, the call-approval card, including "Sign in again to approve"): `npm test` in `ui/registry-admin`, or without Node installed:
@@ -504,10 +522,10 @@ src/
   DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration
-samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, sample agent
+samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, mock authenticator (the users' phones), sample agent
 deploy/     Keycloak realm, Postgres init
 policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
-scripts/    demo.ps1
+scripts/    demo.ps1, totp.ps1 (a test user's current sign-in code)
 ui/         registry-admin: React admin UI for agents, tools and access
 tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration tests with containers (DecisionGateway.IntegrationTests,
             DecisionGateway.Registry.Tests, DecisionGateway.Approvals.Tests)
@@ -520,7 +538,8 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 - **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
 - **Approvals resume only over MCP.** The YARP proxy stops a call that needs approval but cannot carry a grant (ADR 0001). Notifications are email only (Teams/Slack later, behind the same `INotifier`). Approvers are roles or groups, not yet FGA relations. Request summaries are generic, not per-tool templates.
 - **Limits are partly done.** Error-storm detection is not built, and an agent's owner is not emailed at 80% of a limit yet (a metric and a log warning only). Run ids come from the agent, so per-run limits stop runaway runs, not a determined caller. The Redis limit store assumes a single Redis node.
-- **Step-up is checked at the gateway, not at Keycloak.** Keycloak's own `acr_values` level-of-authentication flows don't work with the password grant, so MFA is read from `amr`, and dev clients sign in with the password grant and a seeded TOTP secret. The portal doesn't ask Keycloak for a specific `acr`; it forces a fresh sign-in (`prompt=login`, `max_age=0`), which asks for the code because every user has one. Users who are not at the screen can't step up yet (CIBA is next).
+- **Step-up is checked at the gateway, not at Keycloak.** Keycloak's own `acr_values` level-of-authentication flows don't work with the password grant, so MFA is read from `amr`, and dev clients sign in with the password grant and a seeded TOTP secret. The portal doesn't ask Keycloak for a specific `acr`; it forces a fresh sign-in (`prompt=login`, `max_age=0`), which asks for the code because every user has one.
+- **The users' phones are a mock.** The mock authenticator lets anyone who can open http://localhost:5800 answer for any test user, and keeps requests in memory. Keycloak's CIBA token is used only to see who confirmed, read from Keycloak's own token endpoint rather than verified again. CIBA runs in poll mode; ping and push are not used.
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.

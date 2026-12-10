@@ -152,28 +152,17 @@ public sealed class DecisionEngine(
                 logger.LogError(ex, "Could not redeem approval {ApprovalId}", grant.ApprovalId);
                 return (DecisionOutcome.Deny, [new Reason("APPROVAL.UNAVAILABLE", "The approval service is unavailable; failing closed.", "ApprovalCheck")], null);
             }
-            return (outcome, [.. reasons, new Reason("APPROVAL.GRANTED", $"Approved in {grant.ApprovalId}; grant used once.", "ApprovalCheck")], null);
+            return (outcome, [.. reasons, grant.Kind == ApprovalKind.Confirmation
+                ? new Reason("STEPUP.CONFIRMED", $"The user confirmed this call on their device ({grant.ApprovalId}); grant used once.", "ApprovalCheck")
+                : new Reason("APPROVAL.GRANTED", $"Approved in {grant.ApprovalId}; grant used once.", "ApprovalCheck")], null);
         }
 
+        if (outcome == DecisionOutcome.RequireStepUp && ctx.Request.ConfirmOnDevice)
+            return await RequestConfirmationAsync(ctx, decisionId, reasons, ct);
         if (outcome != DecisionOutcome.RequireApproval || approvals is null || ctx.Tool is null || ctx.Agent is null) return (outcome, reasons, null);
         try
         {
-            var id = await approvals.RequestAsync(new ApprovalDraft
-            {
-                DecisionId = decisionId,
-                Tenant = ctx.Principal.TenantId,
-                Subject = ctx.Principal.Subject,
-                Actors = ctx.Principal.Actors.Count > 0 ? ctx.Principal.Actors : [ctx.Principal.PrimaryAgent!],
-                Agent = ctx.Agent.Id,
-                AgentOwner = ctx.Agent.Owner,
-                Tool = ctx.Tool.Id,
-                RiskTier = ctx.Tool.RiskTier,
-                Arguments = ctx.Request.Arguments,
-                ArgumentsHash = CanonicalJson.Hash(ctx.Request.Arguments),
-                Resource = ctx.ResourceObject,
-                Reasons = reasons,
-                Policy = ctx.Tool.Approval ?? ApprovalPolicy.Default
-            }, ct);
+            var id = await approvals.RequestAsync(Draft(ctx, decisionId, reasons) with { StepUpMet = ctx.StepUpMet }, ct);
             return (outcome, [.. reasons, new Reason("APPROVAL.REQUESTED", $"Approval request {id} is waiting for an approver.", "ApprovalCheck")], id);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -183,6 +172,51 @@ public sealed class DecisionEngine(
             return (outcome, [.. reasons, new Reason("APPROVAL.UNAVAILABLE", "No approval request could be opened; try again later.", "ApprovalCheck")], null);
         }
     }
+
+    /// <summary>
+    /// Step-up for a user who isn't at the screen (CIBA): the approval service sends this exact call to the user's
+    /// device; the call stays RequireStepUp, with the confirmation's id, until the user confirms and the agent retries
+    /// with the confirmation grant. Only for a user the agent acts for: an autonomous agent has nobody to ask.
+    /// </summary>
+    private async Task<(DecisionOutcome, IReadOnlyList<Reason>, string?)> RequestConfirmationAsync(
+        DecisionContext ctx, string decisionId, IReadOnlyList<Reason> reasons, CancellationToken ct)
+    {
+        const DecisionOutcome outcome = DecisionOutcome.RequireStepUp;
+        if (approvals is null || ctx.Tool is null || ctx.Agent is null || !ctx.Principal.IsDelegated) return (outcome, reasons, null);
+        try
+        {
+            var id = await approvals.RequestAsync(Draft(ctx, decisionId, reasons) with
+            {
+                Kind = ApprovalKind.Confirmation,
+                Policy = new ApprovalPolicy { Approvers = [ctx.Principal.Subject] }
+            }, ct);
+            return (outcome, [.. reasons, new Reason("STEPUP.CONFIRMATION_REQUESTED",
+                $"Confirmation {id} was sent to the user's device; retry with its grant once they confirm.", "ApprovalCheck")], id);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogError(ex, "Could not send a confirmation to the user's device for {DecisionId}", decisionId);
+            return (outcome, [.. reasons, new Reason("STEPUP.CONFIRMATION_UNAVAILABLE",
+                "The confirmation could not be sent to the user's device; ask them to sign in again instead.", "ApprovalCheck")], null);
+        }
+    }
+
+    private static ApprovalDraft Draft(DecisionContext ctx, string decisionId, IReadOnlyList<Reason> reasons) => new()
+    {
+        DecisionId = decisionId,
+        Tenant = ctx.Principal.TenantId,
+        Subject = ctx.Principal.Subject,
+        Actors = ctx.Principal.Actors.Count > 0 ? ctx.Principal.Actors : [ctx.Principal.PrimaryAgent!],
+        Agent = ctx.Agent!.Id,
+        AgentOwner = ctx.Agent.Owner,
+        Tool = ctx.Tool!.Id,
+        RiskTier = ctx.Tool.RiskTier,
+        Arguments = ctx.Request.Arguments,
+        ArgumentsHash = CanonicalJson.Hash(ctx.Request.Arguments),
+        Resource = ctx.ResourceObject,
+        Reasons = reasons,
+        Policy = ctx.Tool.Approval ?? ApprovalPolicy.Default
+    };
 
     /// <summary>Whole seconds until a call refused by a limit could succeed; null for other outcomes or when waiting won't help.</summary>
     private static int? RetryAfter(DecisionContext ctx, DecisionOutcome outcome, IReadOnlyList<Reason> reasons)

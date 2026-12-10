@@ -82,8 +82,10 @@ public sealed class HttpApprovalGateway(IHttpClientFactory httpFactory, IApprova
         try
         {
             var actors = t.TryGetPayloadValue<string[]>("agents", out var a) ? a : [];
+            var kind = t.TryGetPayloadValue<string>("kind", out var k) && k == "confirmation" ? ApprovalKind.Confirmation : ApprovalKind.Approval;
+            var stepUp = kind == ApprovalKind.Confirmation || t.TryGetPayloadValue<bool>("step_up", out var su) && su;
             return (new ApprovalGrant(Claim("approval_id"), Claim("jti"), Claim("tool"), Claim("args_hash"), Claim("sub"), actors,
-                new DateTimeOffset(t.ValidTo, TimeSpan.Zero)), null);
+                new DateTimeOffset(t.ValidTo, TimeSpan.Zero), kind, stepUp), null);
         }
         catch (SecurityTokenException e) { return (null, e.Message); }
     }

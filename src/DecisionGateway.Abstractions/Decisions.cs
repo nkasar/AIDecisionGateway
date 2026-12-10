@@ -42,6 +42,14 @@ public sealed record DecisionRequest
     public string? Approval { get; init; }
 
     /// <summary>
+    /// If this call needs step-up, ask the user to confirm it on their device (CIBA) instead of signing in again: the
+    /// response is RequireStepUp with the <see cref="DecisionResponse.ApprovalId"/> of the confirmation, and once the user
+    /// confirms, its grant (sent as <see cref="Approval"/>) satisfies step-up for exactly this call.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ConfirmOnDevice { get; init; }
+
+    /// <summary>
     /// The agent run this call belongs to, for per-run limits (calls, cost, wall-clock time). Defaults to the token's
     /// <c>task_id</c>. Chosen by the agent, so it bounds runaway runs, not a determined caller: agent-wide limits do that.
     /// </summary>
@@ -68,7 +76,10 @@ public sealed record DecisionResponse
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DecisionOutcome? ShadowDecision { get; init; }
 
-    /// <summary>Set with <see cref="DecisionOutcome.RequireApproval"/>: the approval request opened for this call.</summary>
+    /// <summary>
+    /// Set with <see cref="DecisionOutcome.RequireApproval"/>: the approval request opened for this call; with
+    /// <see cref="DecisionOutcome.RequireStepUp"/> and <see cref="DecisionRequest.ConfirmOnDevice"/>: the confirmation sent to the user's device.
+    /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ApprovalId { get; init; }
 

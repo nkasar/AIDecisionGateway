@@ -93,7 +93,8 @@ public static class Outcomes
             "This call needs human approval; it was not executed.", d),
         // RFC 9470: the body (and, over HTTP, WWW-Authenticate) says which sign-in is needed: acr_values and max_age.
         DecisionOutcome.RequireStepUp => EnforcementResult.Stop(StatusCodes.Status401Unauthorized, EnforcementResult.StepUpRequired,
-            d.Reasons.FirstOrDefault(r => r.Code == "STEPUP.REQUIRED")?.Message ?? "The user must sign in again before this call.", d),
+            (d.Reasons.FirstOrDefault(r => r.Code is "STEPUP.CONFIRMATION_REQUESTED" or "STEPUP.CONFIRMATION_UNAVAILABLE")
+             ?? d.Reasons.FirstOrDefault(r => r.Code == "STEPUP.REQUIRED"))?.Message ?? "The user must sign in again before this call.", d),
         // Over a limit: 429, and retryAfter (seconds) in the body when waiting helps.
         _ when d.Reasons.Count > 0 && BudgetCodes.IsBudget(d.Reasons[0].Code) && d.Reasons[0].Code != BudgetCodes.Unavailable =>
             EnforcementResult.Stop(StatusCodes.Status429TooManyRequests, EnforcementResult.LimitExceeded, d.Reasons[0].Message, d),

@@ -22,6 +22,7 @@ param(
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
     [string]$Registry = "http://localhost:5500",
     [string]$Approvals = "http://localhost:5700",
+    [string]$Phone = "http://localhost:5800",
     [switch]$UseDevLogin
 )
 $ErrorActionPreference = "Stop"
@@ -37,7 +38,7 @@ $Secrets = @{
 
 function Wait-Ready {
     $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health", "$Registry/health", "$Approvals/health")
-    if (-not $UseDevLogin) { $urls += $Keycloak }
+    if (-not $UseDevLogin) { $urls += $Keycloak; $urls += "$Phone/health" }
     foreach ($url in $urls) {
         for ($i = 0; $i -lt 120; $i++) {
             try { Invoke-RestMethod $url -TimeoutSec 2 | Out-Null; break } catch { Start-Sleep -Seconds 1 }
@@ -234,10 +235,14 @@ function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key, [str
     if ($data) { $data = $data.Substring(6) } else { $data = $resp.Content }
     return ($data | ConvertFrom-Json).result
 }
-function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Key, [string]$Expect, [string]$Grant = "", [string]$Run = "") {
+function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Key, [string]$Expect, [string]$Grant = "", [string]$Run = "", [switch]$ConfirmOnDevice) {
     $params = @{ name = $Tool; arguments = $Arguments }
+    $meta = @{}
     # A call that was approved carries its signed grant in _meta (see docs/adr/0001).
-    if ($Grant) { $params["_meta"] = @{ "io.decisiongateway/approval" = $Grant } }
+    if ($Grant) { $meta["io.decisiongateway/approval"] = $Grant }
+    # If the call needs step-up, ask the user to confirm it on their device (CIBA) instead.
+    if ($ConfirmOnDevice) { $meta["io.decisiongateway/confirm"] = "device" }
+    if ($meta.Count -gt 0) { $params["_meta"] = $meta }
     $r = Invoke-Mcp $Token "tools/call" $params $Key $Run
     $payload = $r.content[0].text | ConvertFrom-Json
     $got = if ($r.isError) { $payload.error } else { "ok" }
@@ -462,6 +467,46 @@ if (-not $UseDevLogin) {
     $again = Invoke-McpTool "approval: same grant used a second time"     $aliceInvoice "payments.pay" $payment "demo-apr-4-$run" "access_denied" $status.grant
     Add-Check "approval: grant is single use" $again.reasons[0].code "APPROVAL.GRANT_USED"
     Add-Check "approval: request is now used up" (Get-ApprovalStatus $id).status "Used"
+
+    # ---- Confirmation on the user's device (P2.3, CIBA): alice signed in with her password only and isn't at the
+    # screen. The agent asks for a confirmation; Keycloak sends it to her phone (the mock authenticator on $Phone);
+    # once she confirms, the approval service issues a grant for exactly that call.
+    Write-Host "Asking alice to confirm a payment on her phone ($Phone)..." -ForegroundColor Cyan
+    function Get-PhoneRequest([string]$User, [string]$Binding) {
+        for ($i = 0; $i -lt 40; $i++) {
+            $r = @(Invoke-RestMethod "$Phone/api/requests?user=$User" | Where-Object { $_.bindingMessage -eq $Binding })
+            if ($r.Count -gt 0) { return $r[0] }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    function Wait-Confirmation([string]$Id) {
+        for ($i = 0; $i -lt 60; $i++) {
+            $s = Invoke-RestMethod "$Pdp/v1/approvals/$Id" -Headers @{ Authorization = "Bearer $alicePassword" }
+            if ($s.status -ne "Pending") { return $s }
+            Start-Sleep -Milliseconds 500
+        }
+        return $s
+    }
+    $confirmPay = @{ invoiceId = "INV-42"; amount = 450; currency = "USD" }
+    $sent = Invoke-McpTool "confirm: alice (password only) pays 450, asks her phone" $alicePassword "payments.pay" $confirmPay "demo-cf-1-$run" "insufficient_user_authentication" -ConfirmOnDevice
+    Add-Check "confirm: the refusal names the confirmation" $(if ($sent.approvalId -like "apr_*") { "confirmation id" } else { "missing" }) "confirmation id"
+    $binding = "payments.pay-" + $sent.approvalId.Substring($sent.approvalId.Length - 4).ToUpperInvariant()
+    $onPhone = Get-PhoneRequest "alice" $binding
+    Add-Check "confirm: alice's phone shows the request" "$($onPhone.bindingMessage)" $binding
+    Invoke-RestMethod -Method Post "$Phone/api/requests/$($onPhone.id)/confirm" | Out-Null
+    $confirmed = Wait-Confirmation $sent.approvalId
+    Add-Check "confirm: confirmed on the phone, by alice" "$($confirmed.status) $($confirmed.decidedBy) $([bool]$confirmed.grant)" "Approved user:alice True"
+    $paidCf = Invoke-McpTool "confirm: the agent retries with the confirmation" $alicePassword "payments.pay" $confirmPay "demo-cf-2-$run" "ok" $confirmed.grant
+    Add-Check "confirm: payment made for alice" "$($paidCf.requestedFor) $($paidCf.amount)" "user:alice 450"
+    $replayCf = Invoke-McpTool "confirm: the same confirmation used again" $alicePassword "payments.pay" $confirmPay "demo-cf-3-$run" "access_denied" $confirmed.grant
+    Add-Check "confirm: a confirmation is single use" $replayCf.reasons[0].code "APPROVAL.GRANT_USED"
+
+    $declinePay = @{ invoiceId = "INV-42"; amount = 460; currency = "USD" }
+    $sent2 = Invoke-McpTool "confirm: alice (password only) pays 460, asks her phone" $alicePassword "payments.pay" $declinePay "demo-cf-4-$run" "insufficient_user_authentication" -ConfirmOnDevice
+    $binding2 = "payments.pay-" + $sent2.approvalId.Substring($sent2.approvalId.Length - 4).ToUpperInvariant()
+    Invoke-RestMethod -Method Post "$Phone/api/requests/$((Get-PhoneRequest "alice" $binding2).id)/decline" | Out-Null
+    $declined = Wait-Confirmation $sent2.approvalId
+    Add-Check "confirm: alice declines on her phone" "$($declined.status) $([bool]$declined.grant)" "Rejected False"
 
     $log = Invoke-Approvals Get "/v1/events:verify" "bob"
     Add-Check "approval: log hash chain" "$($log.Body.valid)" "True"

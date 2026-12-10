@@ -50,6 +50,18 @@ namespace DecisionGateway.Approvals.Api.Data.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("BindingMessage")
+                        .HasColumnType("text");
+
+                    b.Property<int>("CibaIntervalSeconds")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset?>("CibaNextPollAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CibaRequestId")
+                        .HasColumnType("text");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -72,6 +84,10 @@ namespace DecisionGateway.Approvals.Api.Data.Migrations
                     b.Property<string>("GrantJti")
                         .HasColumnType("text");
 
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.Property<string>("Note")
                         .HasColumnType("text");
 
@@ -88,6 +104,9 @@ namespace DecisionGateway.Approvals.Api.Data.Migrations
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<bool>("StepUpMet")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Subject")
                         .IsRequired()
@@ -118,7 +137,7 @@ namespace DecisionGateway.Approvals.Api.Data.Migrations
 
                     b.HasIndex("Status", "ExpiresAt");
 
-                    b.HasIndex("Subject", "Agent", "Tool", "ArgumentsHash")
+                    b.HasIndex("Kind", "Subject", "Agent", "Tool", "ArgumentsHash")
                         .IsUnique()
                         .HasDatabaseName("ux_approvals_open_call")
                         .HasFilter("\"Status\" = 'Pending'");

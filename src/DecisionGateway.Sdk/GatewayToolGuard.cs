@@ -42,6 +42,7 @@ public sealed record GatewayToolOutcome(
     public const string ApprovalRejected = "approval_rejected";
     public const string Denied = "denied";
     public const string StepUpRequired = "step_up_required";
+    public const string StepUpDeclined = "step_up_declined";
     public const string NotExecuted = "not_executed";
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -55,6 +56,10 @@ public sealed record GatewayToolOutcome(
             return new(PendingApproval, tool, r.Error, r.Message,
                 "The call was NOT executed: it is waiting for a person to approve it. Tell the user it needs approval and give the approval id. Do not retry it, split it into smaller calls, or use another tool to get the same result.",
                 r.DecisionId, r.Reasons, r.ApprovalId);
+        if (r.IsStepUp && r.ApprovalId is { } confirmation)
+            return new(StepUpRequired, tool, r.Error, r.Message,
+                $"The call was NOT executed yet: a confirmation (id {confirmation}) was sent to the user's device. Ask the user to confirm it there; the call can then be completed. Do not retry it before they have, or reach the same result another way.",
+                r.DecisionId, r.Reasons, confirmation, AcrValues: r.StepUp?.AcrValues, MaxAge: r.StepUp?.MaxAge);
         if (r.IsStepUp)
             return new(StepUpRequired, tool, r.Error, r.Message,
                 r.StepUp is { } s
@@ -83,6 +88,13 @@ public sealed record GatewayToolOutcome(
         ApprovalRejected, tool, "approval_" + s.Status.ToString().ToLowerInvariant(),
         s.Status == ApprovalStatus.Rejected ? $"{s.DecidedBy} rejected the call{(s.Note is { Length: > 0 } n ? $": {n}" : ".")}" : $"The approval request is {s.Status}.",
         "The call was NOT executed and will not be. Tell the user who decided and why. Do not retry it or reach the same result another way.",
+        decisionId, null, s.ApprovalId);
+
+    /// <summary>The user declined the call on their device (or didn't answer in time): it was not executed.</summary>
+    public static GatewayToolOutcome NotConfirmed(ApprovalStatusView s, string tool, string? decisionId) => new(
+        StepUpDeclined, tool, "confirmation_" + s.Status.ToString().ToLowerInvariant(),
+        s.Status == ApprovalStatus.Rejected ? "The user declined the call on their device." : $"The confirmation on the user's device is {s.Status}.",
+        "The call was NOT executed and will not be. Tell the user it was not confirmed. Do not retry it or reach the same result another way.",
         decisionId, null, s.ApprovalId);
 
     public JsonElement ToJson() => JsonSerializer.SerializeToElement(this, Json);
@@ -132,7 +144,8 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
                 RequestId = GatewayCall.IdempotencyKey,
                 TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString(),
                 Approval = GatewayCall.ApprovalGrant,
-                RunId = GatewayCall.RunId
+                RunId = GatewayCall.RunId,
+                ConfirmOnDevice = GatewayCall.ConfirmOnDevice
             }, ct);
         }
         catch (DecisionGatewayException ex)
@@ -185,6 +198,9 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
                 outcome = await RunAsync(tool, binding, arguments, invoke, ct);
             }
         }
+        if (gateway.Options.ConfirmOnDevice is { } confirmWait && GatewayToolOutcome.TryRead(outcome, out var stillWeak)
+            && stillWeak.Status == GatewayToolOutcome.StepUpRequired)
+            outcome = await ConfirmOnDeviceAsync(tool, binding, arguments, invoke, confirmWait, span, ct);
         if (gateway.Options.ApprovalWait is { } wait && GatewayToolOutcome.TryRead(outcome, out var held)
             && held.Status == GatewayToolOutcome.PendingApproval && held.ApprovalId is { } approvalId)
             outcome = await ResumeAfterApprovalAsync(tool, binding, arguments, invoke, held, approvalId, wait, span, ct);
@@ -218,6 +234,29 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
         span?.AddEvent(new("gateway.approval." + (status?.Status.ToString().ToLowerInvariant() ?? "unknown")));
         if (status is null || status.Status == ApprovalStatus.Pending) return held.ToJson();
         if (status.Status != ApprovalStatus.Approved || status.Grant is null) return GatewayToolOutcome.NotApproved(status, tool, held.DecisionId).ToJson();
+
+        using var _ = GatewayCall.WithApprovalGrant(status.Grant);
+        return await RunAsync(tool, binding, arguments, invoke, ct);
+    }
+
+    /// <summary>
+    /// Sends the same call again asking for a confirmation on the user's device (CIBA), waits for their answer, and once
+    /// they confirm, runs the call once more with the confirmation grant.
+    /// </summary>
+    private async Task<object?> ConfirmOnDeviceAsync(string tool, GatewayToolBinding? binding, IEnumerable<KeyValuePair<string, object?>> arguments,
+        Func<CancellationToken, Task<object?>> invoke, TimeSpan wait, System.Diagnostics.Activity? span, CancellationToken ct)
+    {
+        object? asked;
+        using (GatewayCall.WithConfirmOnDevice()) asked = await RunAsync(tool, binding, arguments, invoke, ct);
+        if (!GatewayToolOutcome.TryRead(asked, out var sent) || sent.Status != GatewayToolOutcome.StepUpRequired || sent.ApprovalId is not { } id)
+            return asked; // ran (step-up no longer needed), refused for another reason, or no confirmation could be sent
+        span?.AddEvent(new("gateway.confirmation.waiting", tags: new() { ["gateway.approval_id"] = id }));
+        ApprovalStatusView? status;
+        try { status = await gateway.WaitForApprovalAsync(id, wait, ct); }
+        catch (DecisionGatewayException) { return asked; }
+        span?.AddEvent(new("gateway.confirmation." + (status?.Status.ToString().ToLowerInvariant() ?? "unknown")));
+        if (status is null || status.Status == ApprovalStatus.Pending) return asked;
+        if (status.Status != ApprovalStatus.Approved || status.Grant is null) return GatewayToolOutcome.NotConfirmed(status, tool, sent.DecisionId).ToJson();
 
         using var _ = GatewayCall.WithApprovalGrant(status.Grant);
         return await RunAsync(tool, binding, arguments, invoke, ct);

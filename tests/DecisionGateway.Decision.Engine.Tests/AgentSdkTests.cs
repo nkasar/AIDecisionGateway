@@ -649,4 +649,72 @@ public sealed class AgentSdkTests
         Assert.Equal(GatewayToolOutcome.StepUpRequired, o.Status);
         Assert.Single(fake.Requests, c => c.Request.RequestUri!.AbsolutePath.StartsWith("/tools/"));
     }
+
+    // ---- Confirmation on the user's device (CIBA, P2.3) ---------------------------------------------
+
+    private const string SentToDevice = """{"error":"insufficient_user_authentication","message":"Confirmation apr_7 was sent to the user's device.","decisionId":"dec_4","decision":"RequireStepUp","reasons":[{"code":"STEPUP.CONFIRMATION_REQUESTED","message":"x"}],"approvalId":"apr_7","acr_values":"mfa","max_age":600}""";
+
+    /// <summary>
+    /// The proxy wants step-up; asked for a device confirmation it sends one (apr_7); with the confirmation grant it runs.
+    /// </summary>
+    private static FakeGateway ProxyConfirmingOnDevice() => new()
+    {
+        Tool = r => r.Headers.TryGetValues(GatewayCall.ApprovalHeader, out var g) && g.Single() == "confirm-jws"
+            ? FakeGateway.Json("""{"paymentId":"PAY-4"}""")
+            : r.Headers.TryGetValues(GatewayCall.ConfirmHeader, out var c) && c.Single() == "device"
+                ? FakeGateway.Json(SentToDevice, HttpStatusCode.Unauthorized)
+                : FakeGateway.Json(Weak, HttpStatusCode.Unauthorized)
+    };
+
+    private static GatewayAgentClient Confirming(FakeGateway fake, TimeSpan? wait) => new(new GatewayAgentOptions
+    {
+        StsTokenUrl = "http://sts/connect/token", ClientId = "invoice-assistant", ClientSecret = "test-secret",
+        PdpUrl = "http://pdp", ProxyUrl = "http://proxy", ConfirmOnDevice = wait,
+        ApprovalPollMin = TimeSpan.FromMilliseconds(1), ApprovalPollMax = TimeSpan.FromMilliseconds(5)
+    }, new DelegateSubjectTokenSource(_ => ValueTask.FromResult("user-pwd")), fake);
+
+    [Fact]
+    public async Task Opted_in_the_sdk_asks_the_users_device_waits_and_runs_the_same_call_once_with_the_confirmation()
+    {
+        var fake = ProxyConfirmingOnDevice();
+        fake.ApprovalStatuses.Enqueue(Status("Pending"));
+        fake.ApprovalStatuses.Enqueue(Status("Approved", grant: "confirm-jws", by: "user:alice"));
+        using var gw = Confirming(fake, TimeSpan.FromSeconds(5));
+
+        var result = (JsonElement)(await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_cf_1"))!;
+
+        Assert.Equal("PAY-4", result.GetProperty("paymentId").GetString());
+        var calls = fake.Requests.Where(r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")).Select(r => r.Request).ToList();
+        Assert.Equal(3, calls.Count); // refused, sent to the device, run with the grant
+        Assert.False(calls[0].Headers.Contains(GatewayCall.ConfirmHeader));
+        Assert.Equal("device", calls[1].Headers.GetValues(GatewayCall.ConfirmHeader).Single());
+        Assert.False(calls[2].Headers.Contains(GatewayCall.ConfirmHeader));
+        Assert.All(calls, c => Assert.Equal("call_cf_1", c.Headers.GetValues("Idempotency-Key").Single()));
+        Assert.False(GatewayCall.ConfirmOnDevice);
+    }
+
+    [Fact]
+    public async Task Declined_on_the_device_the_model_is_told_and_the_call_never_runs()
+    {
+        var fake = ProxyConfirmingOnDevice();
+        fake.ApprovalStatuses.Enqueue(Status("Rejected", by: "user:alice", note: "declined on the user's device"));
+        using var gw = Confirming(fake, TimeSpan.FromSeconds(5));
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_cf_2");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal((GatewayToolOutcome.StepUpDeclined, "apr_7"), (o.Status, o.ApprovalId));
+        Assert.Contains("declined", o.Message);
+        Assert.Equal(2, fake.Requests.Count(r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")));
+    }
+
+    [Fact]
+    public async Task Without_an_answer_in_time_the_model_hears_the_confirmation_is_waiting_on_the_device()
+    {
+        var fake = ProxyConfirmingOnDevice();
+        fake.ApprovalStatuses.Enqueue(Status("Pending"));
+        using var gw = Confirming(fake, TimeSpan.FromMilliseconds(50));
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_cf_3");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal((GatewayToolOutcome.StepUpRequired, "apr_7"), (o.Status, o.ApprovalId));
+        Assert.Contains("sent to the user's device", o.Guidance);
+    }
 }

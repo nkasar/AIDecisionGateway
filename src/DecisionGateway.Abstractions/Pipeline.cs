@@ -29,6 +29,9 @@ public sealed class DecisionContext
     /// <summary>Set by the StepUp stage when the user must sign in again more strongly.</summary>
     public StepUpChallenge? StepUp { get; set; }
 
+    /// <summary>The tool needs step-up and the call has it: a recent strong sign-in, or a confirmation grant.</summary>
+    public bool StepUpMet { get; set; }
+
     /// <summary>Set by the Budget stage when it refuses a call that could succeed later.</summary>
     public DateTimeOffset? RetryAt { get; set; }
 }

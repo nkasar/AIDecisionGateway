@@ -97,7 +97,10 @@ public sealed class GatewayMcpHandlers(
                 TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString(),
                 // _meta (any MCP client) or the Gateway-Approval header (the gateway SDK, which can't touch _meta).
                 Approval = ApprovalGrantOf(request.Params) ?? NonEmpty(http.Request.Headers[ApprovalHeader].FirstOrDefault()),
-                RunId = RunIdOf(MetaString(request.Params, RunMetaKey) ?? NonEmpty(http.Request.Headers[RunHeader].FirstOrDefault()))
+                RunId = RunIdOf(MetaString(request.Params, RunMetaKey) ?? NonEmpty(http.Request.Headers[RunHeader].FirstOrDefault())),
+                // Step-up for a user away from the screen: confirm this call on their device (CIBA).
+                ConfirmOnDevice = string.Equals(MetaString(request.Params, ConfirmMetaKey) ?? http.Request.Headers[ConfirmHeader].FirstOrDefault(),
+                    ConfirmOnDevice, StringComparison.OrdinalIgnoreCase)
             }, ct);
         }
         catch (AgentUnauthorizedException) { return Refused(call, "invalid_token", "The agent token was not accepted."); }
@@ -152,6 +155,15 @@ public sealed class GatewayMcpHandlers(
     public const string RunMetaKey = "io.decisiongateway/run";
 
     public const string RunHeader = "Gateway-Run";
+
+    /// <summary>
+    /// Key in a tools/call's <c>_meta</c> (or the <c>Gateway-Confirm</c> header) asking, when the call needs step-up, for a
+    /// confirmation on the user's device: the value <c>device</c>.
+    /// </summary>
+    public const string ConfirmMetaKey = "io.decisiongateway/confirm";
+
+    public const string ConfirmHeader = "Gateway-Confirm";
+    public const string ConfirmOnDevice = "device";
 
     private static string? NonEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
 

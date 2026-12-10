@@ -86,7 +86,7 @@ public sealed record GatewayRefusal(
         DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations => null,
         DecisionOutcome.RequireApproval => new(ApprovalRequired, "This call needs human approval; it was not executed.", d.DecisionId, d.Decision, d.Reasons, ApprovalId: d.ApprovalId),
         DecisionOutcome.RequireStepUp => new(StepUpRequired, d.Reasons.FirstOrDefault(r => r.Code == "STEPUP.REQUIRED")?.Message ?? "The user must sign in again before this call.",
-            d.DecisionId, d.Decision, d.Reasons, StepUp: d.StepUp),
+            d.DecisionId, d.Decision, d.Reasons, ApprovalId: d.ApprovalId, StepUp: d.StepUp),
         _ when d.Reasons is [var first, ..] && IsLimitCode(first.Code) => new(LimitExceeded, first.Message, d.DecisionId, d.Decision, d.Reasons, RetryAfter: d.RetryAfterSeconds),
         _ => new(AccessDenied, d.Reasons.FirstOrDefault()?.Message ?? "Denied.", d.DecisionId, d.Decision, d.Reasons)
     };

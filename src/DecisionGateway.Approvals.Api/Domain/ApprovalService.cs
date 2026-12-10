@@ -54,7 +54,8 @@ public sealed record CreatedApproval(string Id, ApprovalStatus Status, DateTimeO
 public sealed record ChainVerification(bool Valid, long Events, long? BrokenAt, string? Error);
 
 /// <summary>
-/// The approval workflow (ADR 0003): a state machine in PostgreSQL.
+/// The approval workflow (ADR 0003): a state machine in PostgreSQL. Confirmations (P2.3) use the same states: the user
+/// answers on their device (CIBA) instead of an approver in the inbox.
 /// <code>Pending ─approve─► Approved ─redeem─► Used
 ///    │ reject / expire      │ expire
 ///    ▼                      ▼
@@ -62,7 +63,7 @@ public sealed record ChainVerification(bool Valid, long Events, long? BrokenAt, 
 /// Every transition appends to a hash-chained log under one advisory lock, so the chain stays linear.
 /// </summary>
 public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, GrantSigner signer, IOptions<ApprovalServiceOptions> options,
-    NotificationQueue? notices = null)
+    NotificationQueue? notices = null, ICibaClient? ciba = null, ILogger<ApprovalService>? logger = null)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -84,13 +85,14 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
             throw new ApprovalException(400, "INVALID_REQUEST", "tool, subject and actors are required.");
         if (d.ArgumentsHash != CanonicalJson.Hash(d.Arguments))
             throw new ApprovalException(400, "HASH_MISMATCH", "argumentsHash does not match the arguments.");
+        if (d.Kind == ApprovalKind.Confirmation) return await CreateConfirmationAsync(d, actor, ct);
         var approvers = d.Policy.Approvers.Where(a => a.StartsWith("role:") || a.StartsWith("group:")).Distinct().ToArray();
         if (approvers.Length == 0) approvers = [ApprovalPolicy.DefaultApprover];
 
         var created = await WriteAsync(async () =>
         {
             var now = Now();
-            var open = await db.Approvals.FirstOrDefaultAsync(a => a.Status == ApprovalStatus.Pending && a.Subject == d.Subject
+            var open = await db.Approvals.FirstOrDefaultAsync(a => a.Kind == ApprovalKind.Approval && a.Status == ApprovalStatus.Pending && a.Subject == d.Subject
                 && a.Agent == d.Agent && a.Tool == d.Tool && a.ArgumentsHash == d.ArgumentsHash, ct);
             if (open is not null && open.ExpiresAt > now) return new CreatedApproval(open.Id, open.Status, open.ExpiresAt, true);
             if (open is not null) Transition(open, ApprovalStatus.Expired, System, "approval.expired", null);
@@ -103,7 +105,7 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
                 AgentOwner = d.AgentOwner, Tool = d.Tool, RiskTier = d.RiskTier,
                 Arguments = JsonSerializer.Serialize(d.Arguments, Json), ArgumentsHash = d.ArgumentsHash, Resource = d.Resource,
                 Reasons = JsonSerializer.Serialize(d.Reasons, Json), Summary = Summarize(d), Approvers = approvers,
-                CreatedAt = now,
+                StepUpMet = d.StepUpMet, CreatedAt = now,
                 ExpiresAt = now.AddMinutes(Math.Clamp(d.Policy.ExpiresAfterMinutes, 1, _o.MaxPendingMinutes))
             };
             db.Approvals.Add(row);
@@ -115,6 +117,144 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
             notices?.Enqueue(new ApprovalNotice(created.Id, Summarize(d), d.Tool, d.Subject, d.Agent, d.RiskTier, approvers,
                 created.ExpiresAt, d.Reasons.Select(r => r.Message).ToList()));
         return created;
+    }
+
+    /// <summary>
+    /// Sends this exact call to the user's device (Keycloak CIBA): they confirm or decline it there, and the poller
+    /// records the answer. A retried call finds the confirmation already open and sends nothing new.
+    /// </summary>
+    private async Task<CreatedApproval> CreateConfirmationAsync(ApprovalDraft d, string actor, CancellationToken ct)
+    {
+        if (ciba is not { Enabled: true })
+            throw new ApprovalException(503, "CONFIRMATION_UNAVAILABLE", "Confirmations on the user's device are not set up (Approvals:Ciba).");
+        if (!d.Subject.StartsWith("user:", StringComparison.Ordinal))
+            throw new ApprovalException(400, "NO_USER", "Only a call made for a user can be confirmed on their device.");
+
+        async Task<ApprovalRow?> OpenAsync() => await db.Approvals.AsNoTracking().FirstOrDefaultAsync(a => a.Kind == ApprovalKind.Confirmation
+            && a.Status == ApprovalStatus.Pending && a.ExpiresAt > Now() && a.Subject == d.Subject && a.Agent == d.Agent
+            && a.Tool == d.Tool && a.ArgumentsHash == d.ArgumentsHash, ct);
+        if (await OpenAsync() is { } open) return new CreatedApproval(open.Id, open.Status, open.ExpiresAt, true);
+
+        var id = "apr_" + Guid.CreateVersion7().ToString("N");
+        var binding = BindingMessage(d.Tool, id);
+        var started = await ciba.StartAsync(d.Subject["user:".Length..], binding, ct);
+        try
+        {
+            return await WriteAsync(async () =>
+            {
+                // A stale pending confirmation for the same call would block the unique index: it has expired anyway.
+                var now = Now();
+                foreach (var stale in await db.Approvals.Where(a => a.Kind == ApprovalKind.Confirmation && a.Status == ApprovalStatus.Pending
+                    && a.Subject == d.Subject && a.Agent == d.Agent && a.Tool == d.Tool && a.ArgumentsHash == d.ArgumentsHash).ToListAsync(ct))
+                    Transition(stale, ApprovalStatus.Expired, System, "confirmation.expired", null);
+                var row = new ApprovalRow
+                {
+                    Id = id, Kind = ApprovalKind.Confirmation, Status = ApprovalStatus.Pending,
+                    Tenant = d.Tenant, DecisionId = d.DecisionId, Subject = d.Subject, Actors = [.. d.Actors], Agent = d.Agent,
+                    AgentOwner = d.AgentOwner, Tool = d.Tool, RiskTier = d.RiskTier,
+                    Arguments = JsonSerializer.Serialize(d.Arguments, Json), ArgumentsHash = d.ArgumentsHash, Resource = d.Resource,
+                    Reasons = JsonSerializer.Serialize(d.Reasons, Json), Summary = Summarize(d), Approvers = [d.Subject],
+                    StepUpMet = true, CreatedAt = now, ExpiresAt = now.AddSeconds(Math.Clamp(started.ExpiresInSeconds, 10, 3600)),
+                    CibaRequestId = started.AuthReqId, BindingMessage = binding, CibaIntervalSeconds = started.IntervalSeconds,
+                    CibaNextPollAt = now.AddSeconds(started.IntervalSeconds)
+                };
+                db.Approvals.Add(row);
+                AddEvent(actor, "confirmation.requested", row.Id, new { row.Tool, row.Agent, row.Subject, row.ArgumentsHash, row.DecisionId, row.ExpiresAt, binding });
+                return new CreatedApproval(row.Id, row.Status, row.ExpiresAt, false);
+            }, ct);
+        }
+        catch (DbUpdateException)
+        {
+            // A concurrent retry opened it first.
+            if (await OpenAsync() is { } raced) return new CreatedApproval(raced.Id, raced.Status, raced.ExpiresAt, true);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// What the user's device shows, and the agent can tell the user to look for, e.g. <c>payments.pay-7F3A</c>. CIBA binding
+    /// messages are short plain text without spaces (Keycloak: at most 50 characters).
+    /// </summary>
+    internal static string BindingMessage(string tool, string id)
+    {
+        var name = new string(tool.Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-').Take(40).ToArray());
+        return $"{name}-{id[^4..].ToUpperInvariant()}";
+    }
+
+    /// <summary>
+    /// Asks the identity provider about each confirmation that is due a poll, and records the user's answer: confirmed
+    /// (by that same user) becomes Approved with a grant; declined becomes Rejected; timed out becomes Expired.
+    /// </summary>
+    public async Task<int> PollConfirmationsAsync(CancellationToken ct)
+    {
+        if (ciba is not { Enabled: true }) return 0;
+        var now = Now();
+        var due = await db.Approvals.AsNoTracking()
+            .Where(a => a.Kind == ApprovalKind.Confirmation && a.Status == ApprovalStatus.Pending && a.ExpiresAt > now
+                && a.CibaRequestId != null && (a.CibaNextPollAt == null || a.CibaNextPollAt <= now))
+            .OrderBy(a => a.CibaNextPollAt).Take(50).ToListAsync(ct);
+        foreach (var r in due)
+        {
+            CibaPoll poll;
+            try { poll = await ciba.PollAsync(r.CibaRequestId!, ct); }
+            catch (HttpRequestException ex)
+            {
+                logger?.LogWarning(ex, "Could not poll confirmation {Id}", r.Id);
+                continue;
+            }
+            await WriteAsync(async () =>
+            {
+                var row = await db.Approvals.FirstAsync(a => a.Id == r.Id, ct);
+                if (row.Status != ApprovalStatus.Pending) return row.Id;
+                var t = Now();
+                switch (poll.State)
+                {
+                    case CibaState.Pending:
+                        row.CibaNextPollAt = t.AddSeconds(row.CibaIntervalSeconds);
+                        break;
+                    case CibaState.SlowDown:
+                        row.CibaIntervalSeconds += 5;
+                        row.CibaNextPollAt = t.AddSeconds(row.CibaIntervalSeconds);
+                        break;
+                    case CibaState.Confirmed when string.Equals($"user:{poll.User}", row.Subject, StringComparison.OrdinalIgnoreCase):
+                        Grant(row, row.Subject, "confirmed on the user's device", t);
+                        AddEvent(row.Subject, "confirmation.confirmed", row.Id, new { jti = row.GrantJti, grantExpiresAt = row.GrantExpiresAt });
+                        break;
+                    case CibaState.Confirmed:
+                        Decline(row, poll.User is null ? "the identity provider did not say who confirmed" : $"confirmed by {poll.User}, who is not {row.Subject}", t);
+                        AddEvent(System, "confirmation.refused", row.Id, new { confirmedBy = poll.User });
+                        break;
+                    case CibaState.Denied:
+                        Decline(row, "declined on the user's device", t);
+                        AddEvent(row.Subject, "confirmation.declined", row.Id, null);
+                        break;
+                    case CibaState.Expired:
+                        Transition(row, ApprovalStatus.Expired, System, "confirmation.expired", null);
+                        break;
+                }
+                return row.Id;
+            }, ct);
+        }
+        return due.Count;
+    }
+
+    private void Grant(ApprovalRow row, string by, string? note, DateTimeOffset now)
+    {
+        row.DecidedBy = by;
+        row.DecidedAt = now;
+        row.Note = note;
+        row.Status = ApprovalStatus.Approved;
+        row.GrantJti = "grt_" + Guid.NewGuid().ToString("N");
+        var grantEnd = now + signer.Lifetime;
+        row.GrantExpiresAt = grantEnd < row.ExpiresAt || row.Kind == ApprovalKind.Confirmation ? grantEnd : row.ExpiresAt;
+    }
+
+    private static void Decline(ApprovalRow row, string note, DateTimeOffset now)
+    {
+        row.DecidedBy = row.Subject;
+        row.DecidedAt = now;
+        row.Note = note;
+        row.Status = ApprovalStatus.Rejected;
     }
 
     /// <summary>The request's status for the agent and user that asked, with the grant once it is approved.</summary>
@@ -151,7 +291,7 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
 
     public async Task<IReadOnlyList<ApprovalView>> ListAsync(ApprovalStatus? status, Approver who, CancellationToken ct)
     {
-        var q = db.Approvals.AsNoTracking();
+        var q = db.Approvals.AsNoTracking().Where(a => a.Kind == ApprovalKind.Approval); // confirmations are the user's own
         var now = Now();
         if (status == ApprovalStatus.Pending)
             q = q.Where(a => a.Status == ApprovalStatus.Pending && a.ExpiresAt > now);
@@ -166,6 +306,8 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
     public Task<ApprovalView> DecideAsync(string id, bool approve, Approver who, string? note, CancellationToken ct) => WriteAsync(async () =>
     {
         var row = await db.Approvals.FirstOrDefaultAsync(a => a.Id == id, ct) ?? throw ApprovalException.NotFound(id);
+        if (row.Kind == ApprovalKind.Confirmation)
+            throw new ApprovalException(409, "USER_CONFIRMS", "Only the user can answer this confirmation, on their own device.");
         if (Effective(row) != ApprovalStatus.Pending)
             throw new ApprovalException(409, "NOT_PENDING", $"Approval '{id}' is {Effective(row)}; only a pending request can be decided.");
         if (WhyNot(row, who) is { } why) throw new ApprovalException(403, why.Code, why.Message);
@@ -179,10 +321,7 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         row.Note = note;
         if (approve)
         {
-            row.Status = ApprovalStatus.Approved;
-            row.GrantJti = "grt_" + Guid.NewGuid().ToString("N");
-            var grantEnd = now + signer.Lifetime;
-            row.GrantExpiresAt = grantEnd < row.ExpiresAt ? grantEnd : row.ExpiresAt;
+            Grant(row, who.Actor, note, now);
             AddEvent(who.Actor, "approval.approved", id, new { note, jti = row.GrantJti, grantExpiresAt = row.GrantExpiresAt });
         }
         else

@@ -19,6 +19,10 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GrantSigner>();
 builder.Services.AddScoped<ApprovalService>();
 builder.Services.AddHostedService<ExpiryService>();
+// Confirmations on the user's device (P2.3): Keycloak CIBA in poll mode.
+builder.Services.Configure<CibaOptions>(builder.Configuration.GetSection(CibaOptions.Section));
+builder.Services.AddHttpClient<ICibaClient, KeycloakCibaClient>(c => c.Timeout = TimeSpan.FromSeconds(10));
+builder.Services.AddHostedService<CibaPollService>();
 builder.Services.Configure<NotificationOptions>(builder.Configuration.GetSection(NotificationOptions.Section));
 builder.Services.AddSingleton<NotificationQueue>();
 builder.Services.AddSingleton<INotifier, EmailNotifier>();

@@ -26,6 +26,14 @@ public sealed record ApprovalPolicy
 [JsonConverter(typeof(JsonStringEnumConverter<ApprovalStatus>))]
 public enum ApprovalStatus { Pending, Approved, Rejected, Expired, Cancelled, Used }
 
+/// <summary>
+/// What a request asks for. <see cref="Approval"/>: a person other than the user approves the call (approvers'
+/// inbox). <see cref="Confirmation"/>: the user confirms the call on their own device (CIBA, P2.3), which stands in
+/// for a fresh strong sign-in when the call needs step-up and the user isn't at the screen.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ApprovalKind>))]
+public enum ApprovalKind { Approval, Confirmation }
+
 /// <summary>What the decision service records when a call needs approval (it creates the request).</summary>
 public sealed record ApprovalDraft
 {
@@ -44,13 +52,26 @@ public sealed record ApprovalDraft
     public string? Resource { get; init; }
     public required IReadOnlyList<Reason> Reasons { get; init; }
     public required ApprovalPolicy Policy { get; init; }
+
+    public ApprovalKind Kind { get; init; } = ApprovalKind.Approval;
+
+    /// <summary>
+    /// The call met the tool's step-up policy when the request was opened (a recent MFA sign-in, or a confirmation on
+    /// the user's device). The grant then carries it, so an approver taking longer than the step-up window doesn't
+    /// make the user sign in again.
+    /// </summary>
+    public bool StepUpMet { get; init; }
 }
 
 /// <summary>What an agent sees when it asks about its own approval request.</summary>
 public sealed record ApprovalStatusView(string ApprovalId, ApprovalStatus Status, DateTimeOffset ExpiresAt, string? DecidedBy, string? Note, string? Grant);
 
-/// <summary>The verified content of a signed approval grant.</summary>
-public sealed record ApprovalGrant(string ApprovalId, string Jti, string Tool, string ArgumentsHash, string Subject, IReadOnlyList<string> Actors, DateTimeOffset ExpiresAt);
+/// <summary>
+/// The verified content of a signed approval grant. <paramref name="Kind"/> says what it proves: a person's approval,
+/// or the user's confirmation on their device. <paramref name="StepUp"/>: the grant also satisfies step-up for the call.
+/// </summary>
+public sealed record ApprovalGrant(string ApprovalId, string Jti, string Tool, string ArgumentsHash, string Subject, IReadOnlyList<string> Actors,
+    DateTimeOffset ExpiresAt, ApprovalKind Kind = ApprovalKind.Approval, bool StepUp = false);
 
 /// <summary>
 /// The decision service's view of the approval service: open a request, check a grant, and spend it once.

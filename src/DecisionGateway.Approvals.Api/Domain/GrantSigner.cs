@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using DecisionGateway.Abstractions;
 using DecisionGateway.Approvals.Api.Data;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
@@ -60,15 +61,9 @@ public sealed class GrantSigner
 
     public TimeSpan Lifetime => TimeSpan.FromMinutes(Math.Clamp(_o.LifetimeMinutes, 1, 24 * 60));
 
-    public string Sign(ApprovalRow row) => new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+    public string Sign(ApprovalRow row)
     {
-        Issuer = _o.Issuer,
-        Audience = _o.Audience,
-        TokenType = TokenType,
-        IssuedAt = row.DecidedAt!.Value.UtcDateTime,
-        NotBefore = row.DecidedAt!.Value.UtcDateTime,
-        Expires = row.GrantExpiresAt!.Value.UtcDateTime,
-        Claims = new Dictionary<string, object>
+        var claims = new Dictionary<string, object>
         {
             ["jti"] = row.GrantJti!,
             ["approval_id"] = row.Id,
@@ -77,7 +72,23 @@ public sealed class GrantSigner
             ["tool"] = row.Tool,
             ["args_hash"] = row.ArgumentsHash,
             ["approved_by"] = row.DecidedBy!
-        },
+        };
+        // A confirmation on the user's device (CIBA) stands in for step-up; an approval requested after step-up was met
+        // carries it, so the approver's time doesn't count against the step-up window.
+        if (row.Kind == ApprovalKind.Confirmation) claims["kind"] = "confirmation";
+        else if (row.StepUpMet) claims["step_up"] = true;
+        return Create(row, claims);
+    }
+
+    private string Create(ApprovalRow row, Dictionary<string, object> claims) => new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+    {
+        Issuer = _o.Issuer,
+        Audience = _o.Audience,
+        TokenType = TokenType,
+        IssuedAt = row.DecidedAt!.Value.UtcDateTime,
+        NotBefore = row.DecidedAt!.Value.UtcDateTime,
+        Expires = row.GrantExpiresAt!.Value.UtcDateTime,
+        Claims = claims,
         SigningCredentials = new SigningCredentials(_key, SecurityAlgorithms.RsaSha256)
     });
 

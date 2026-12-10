@@ -32,11 +32,20 @@ public sealed class FakeApprovals : IApprovalGateway
         Task.FromResult<ApprovalStatusView?>(null);
 
     /// <summary>Issues a grant for exactly this call, as the approval service would after someone approved it.</summary>
-    public string Approve(DecisionRequest call, string subject = "user:alice", string agent = "agent:invoice-assistant")
+    public string Approve(DecisionRequest call, string subject = "user:alice", string agent = "agent:invoice-assistant", bool stepUp = false)
     {
         var id = $"grant:{Grants.Count + 1}";
         Grants[id] = new ApprovalGrant($"apr_{Grants.Count + 1}", $"jti-{Grants.Count + 1}", call.Tool,
-            CanonicalJson.Hash(call.Arguments), subject, [agent], DateTimeOffset.UtcNow.AddMinutes(15));
+            CanonicalJson.Hash(call.Arguments), subject, [agent], DateTimeOffset.UtcNow.AddMinutes(15), StepUp: stepUp);
+        return id;
+    }
+
+    /// <summary>Issues a confirmation grant, as the approval service would after the user confirmed on their device (CIBA).</summary>
+    public string Confirm(DecisionRequest call, string subject = "user:alice", string agent = "agent:invoice-assistant")
+    {
+        var id = $"grant:{Grants.Count + 1}";
+        Grants[id] = new ApprovalGrant($"apr_{Grants.Count + 1}", $"jti-{Grants.Count + 1}", call.Tool,
+            CanonicalJson.Hash(call.Arguments), subject, [agent], DateTimeOffset.UtcNow.AddMinutes(15), ApprovalKind.Confirmation, StepUp: true);
         return id;
     }
 }

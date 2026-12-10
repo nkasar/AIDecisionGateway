@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <Description>DEVELOPMENT ONLY: plays the users' phones. Receives Keycloak's CIBA requests and lets you confirm or decline them, and shows the seeded authenticator codes.</Description>
+  </PropertyGroup>
+</Project>

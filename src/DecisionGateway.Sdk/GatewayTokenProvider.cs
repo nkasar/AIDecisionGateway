@@ -54,6 +54,14 @@ public sealed class GatewayAgentOptions
     /// <c>step_up_required</c> with the challenge.
     /// </summary>
     public Func<DecisionGateway.Abstractions.StepUpChallenge, CancellationToken, Task<bool>>? StepUp { get; set; }
+
+    /// <summary>
+    /// Opt-in, for a user who may not be at the screen: when a call still needs step-up (no <see cref="StepUp"/> handler, or
+    /// it returned false), send the exact call to the user's device to confirm (CIBA) and wait up to this long. Once they
+    /// confirm, the same call is resubmitted once with the confirmation grant. Null (default): the model gets
+    /// <c>step_up_required</c>.
+    /// </summary>
+    public TimeSpan? ConfirmOnDevice { get; set; }
 }
 
 /// <summary>

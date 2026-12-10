@@ -120,6 +120,26 @@ await using (var stepping = await Session.StartAsync("alice", "invoice-assistant
     Check("alice/invoice-assistant: paid after step-up", $"{Prop(paid, "requestedFor")} {Prop(paid, "amount")}", "user:alice 400");
 }
 
+// ---- Pilot 1e: confirmation on the user's device (P2.3, CIBA) ------------------------------------
+// alice isn't at the screen to sign in again. With GatewayAgentOptions.ConfirmOnDevice the SDK asks the gateway to
+// send the exact call to her phone (Keycloak CIBA; the mock authenticator plays the phone), waits for her answer,
+// and runs the same call once with the confirmation grant. Here a stand-in for alice taps Confirm, then Decline.
+await using (var away = await Session.StartAsync("alice", "invoice-assistant", mfa: false, confirmOnDevice: TimeSpan.FromSeconds(60)))
+{
+    var phone = new PhoneStandIn(settings, "alice");
+    var amount = 400 + (int)(long.Parse(runId) % 100);
+    var tapping = phone.AnswerAsync("payments.pay", confirm: true);
+    var paid = await Run(away, $"pay {amount} USD on INV-42 (alice confirms on her phone)", "payments.pay",
+        new() { ["invoiceId"] = "INV-42", ["amount"] = amount, ["currency"] = "USD" }, "ok", callId: $"pilot-cf-{runId}");
+    Check("alice's phone showed the payment", await tapping, "confirmed payments.pay");
+    Check("alice/invoice-assistant: paid after confirmation", $"{Prop(paid, "requestedFor")} {Prop(paid, "amount")}", $"user:alice {amount}");
+
+    var declining = phone.AnswerAsync("payments.pay", confirm: false);
+    await Run(away, $"pay {amount + 1} USD on INV-42 (alice declines)", "payments.pay",
+        new() { ["invoiceId"] = "INV-42", ["amount"] = amount + 1, ["currency"] = "USD" }, GatewayToolOutcome.StepUpDeclined, callId: $"pilot-cf2-{runId}");
+    Check("alice declined it on her phone", await declining, "declined payments.pay");
+}
+
 // ---- Pilot 2: support-copilot acting for bob (support) -----------------------------------------
 await using (var bob = await Session.StartAsync("bob", "support-copilot"))
 {
@@ -241,14 +261,17 @@ sealed class Session : IAsyncDisposable
 
     /// <param name="mfa">How the user signs in: with their authenticator code (the default), or the password alone.</param>
     /// <param name="stepUp">Signs the user in again when the gateway asks for step-up; true when they did.</param>
+    /// <param name="confirmOnDevice">How long to wait for the user to confirm on their device when a call needs step-up.</param>
     public static async Task<Session> StartAsync(string? user, string agent, TimeSpan? approvalWait = null, bool mfa = true,
-                                                 Func<KeycloakDevLogin, DecisionGateway.Abstractions.StepUpChallenge, bool>? stepUp = null)
+                                                 Func<KeycloakDevLogin, DecisionGateway.Abstractions.StepUpChallenge, bool>? stepUp = null,
+                                                 TimeSpan? confirmOnDevice = null)
     {
         var s = Settings;
         var login = user is null ? null : new KeycloakDevLogin(s.KeycloakUrl, user) { Mfa = mfa };
         var gateway = new GatewayAgentClient(new GatewayAgentOptions
         {
             ApprovalWait = approvalWait,
+            ConfirmOnDevice = confirmOnDevice,
             StepUp = stepUp is null || login is null ? null : (challenge, _) => Task.FromResult(stepUp(login, challenge)),
             StsTokenUrl = $"{s.StsUrl}/connect/token",
             ClientId = agent,
@@ -419,7 +442,34 @@ sealed class ApproverStandIn(Settings settings, string user)
     }
 }
 
-sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string McpUrl, string KeycloakUrl, string DirectToolUrl, string ApprovalsUrl)
+/// <summary>
+/// DEVELOPMENT ONLY: plays a user tapping Confirm or Decline on their phone, through the mock authenticator's API. In real
+/// use the user reads the request on their own device.
+/// </summary>
+sealed class PhoneStandIn(Settings settings, string user)
+{
+    private static readonly HttpClient Http = new();
+
+    /// <summary>Waits for a request about <paramref name="tool"/> to reach the phone, then answers it.</summary>
+    public async Task<string> AnswerAsync(string tool, bool confirm)
+    {
+        for (var i = 0; i < 240; i++)
+        {
+            var pending = await Http.GetFromJsonAsync<JsonElement>($"{settings.PhoneUrl}/api/requests?user={user}");
+            foreach (var r in pending.EnumerateArray())
+                if (r.GetProperty("bindingMessage").GetString()!.StartsWith(tool + "-", StringComparison.Ordinal))
+                {
+                    var answer = confirm ? "confirm" : "decline";
+                    (await Http.PostAsync($"{settings.PhoneUrl}/api/requests/{r.GetProperty("id").GetString()}/{answer}", null)).EnsureSuccessStatusCode();
+                    return $"{(confirm ? "confirmed" : "declined")} {tool}";
+                }
+            await Task.Delay(250);
+        }
+        return "never showed up";
+    }
+}
+
+sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string McpUrl, string KeycloakUrl, string DirectToolUrl, string ApprovalsUrl, string PhoneUrl)
 {
     public static Settings FromEnvironment()
     {
@@ -431,6 +481,7 @@ sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string Mcp
             Env("AGENT_MCP_URL", "http://localhost:5400/mcp"),
             Env("AGENT_KEYCLOAK_URL", "http://localhost:8081/realms/gateway"),
             Env("AGENT_DIRECT_TOOL_URL", "http://invoices-api:8080/invoices/INV-42"),
-            Env("AGENT_APPROVALS_URL", "http://localhost:5700"));
+            Env("AGENT_APPROVALS_URL", "http://localhost:5700"),
+            Env("AGENT_PHONE_URL", "http://localhost:5800"));
     }
 }

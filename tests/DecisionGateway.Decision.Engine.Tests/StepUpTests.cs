@@ -123,6 +123,95 @@ public sealed class StepUpTests
         Assert.Empty(approvals.Used); // not spent
     }
 
+    // ---- Confirmation on the user's device (CIBA): step-up for a user who isn't at the screen ----
+
+    [Fact]
+    public async Task Asking_for_a_device_confirmation_opens_one_for_exactly_this_call()
+    {
+        var approvals = new FakeApprovals();
+        var r = await Harness(approvals).Engine.DecideAsync(Pay(500) with { ConfirmOnDevice = true }, Alice("pwd", TimeSpan.FromMinutes(1)), Ct);
+
+        Assert.Equal(DecisionOutcome.RequireStepUp, r.Decision);
+        Assert.Equal("apr_1", r.ApprovalId);
+        Assert.Equal(new StepUpChallenge("mfa", 600), r.StepUp);
+        Assert.Contains(r.Reasons, x => x.Code == "STEPUP.CONFIRMATION_REQUESTED");
+        var d = Assert.Single(approvals.Requests);
+        Assert.Equal((ApprovalKind.Confirmation, "user:alice"), (d.Kind, d.Subject));
+        Assert.Equal(["user:alice"], d.Policy.Approvers); // only the user answers it
+        Assert.Equal(CanonicalJson.Hash(Pay(500).Arguments), d.ArgumentsHash);
+
+        var plain = await Harness(approvals).Engine.DecideAsync(Pay(500), Alice("pwd", TimeSpan.FromMinutes(1)), Ct);
+        Assert.Null(plain.ApprovalId); // nothing is sent to the device unless the agent asks
+        Assert.Single(approvals.Requests);
+    }
+
+    [Fact]
+    public async Task A_confirmation_grant_satisfies_step_up_for_that_call_once()
+    {
+        var approvals = new FakeApprovals();
+        var h = Harness(approvals);
+        var grant = approvals.Confirm(Pay(500));
+
+        var r = await h.Engine.DecideAsync(Pay(500) with { Approval = grant }, Alice("pwd", TimeSpan.FromHours(2)), Ct);
+        Assert.Equal(DecisionOutcome.PermitWithObligations, r.Decision);
+        Assert.Contains(r.Reasons, x => x.Code == "STEPUP.CONFIRMED");
+        Assert.Single(approvals.Used);
+
+        var again = await h.Engine.DecideAsync(Pay(500) with { Approval = grant }, Alice("pwd", TimeSpan.FromHours(2)), Ct);
+        Assert.Equal((DecisionOutcome.Deny, "APPROVAL.GRANT_USED"), (again.Decision, again.Reasons[0].Code));
+
+        var other = await h.Engine.DecideAsync(Pay(600) with { Approval = approvals.Confirm(Pay(500)) }, Alice("pwd", null), Ct);
+        Assert.Equal((DecisionOutcome.Deny, "APPROVAL.GRANT_MISMATCH"), (other.Decision, other.Reasons[0].Code));
+    }
+
+    [Fact]
+    public async Task A_confirmation_is_not_an_approval_but_carries_step_up_into_the_approval_request()
+    {
+        var approvals = new FakeApprovals();
+        var h = Harness(approvals);
+
+        var r = await h.Engine.DecideAsync(Pay(2500) with { Approval = approvals.Confirm(Pay(2500)) }, Alice("pwd", null), Ct);
+        Assert.Equal(DecisionOutcome.RequireApproval, r.Decision); // still needs a person
+        Assert.Empty(approvals.Used);                                // the confirmation is not spent
+        var d = Assert.Single(approvals.Requests);
+        Assert.Equal((ApprovalKind.Approval, true), (d.Kind, d.StepUpMet));
+    }
+
+    [Fact]
+    public async Task An_approval_requested_after_step_up_satisfies_it_however_long_the_approver_took()
+    {
+        var approvals = new FakeApprovals();
+        var h = Harness(approvals);
+        await h.Engine.DecideAsync(Pay(2500), Alice("mfa", TimeSpan.FromMinutes(1)), Ct);
+        Assert.True(Assert.Single(approvals.Requests).StepUpMet);
+
+        // The approver took an hour; the user's MFA sign-in is now too old, but the grant says step-up was met.
+        var r = await h.Engine.DecideAsync(Pay(2500) with { Approval = approvals.Approve(Pay(2500), stepUp: true) }, Alice("mfa", TimeSpan.FromHours(1)), Ct);
+        Assert.Equal(DecisionOutcome.PermitWithObligations, r.Decision);
+        Assert.Contains(r.Stages, s => s.Stage == "ApprovalCheck" && s.Detail!.Contains("step-up was met"));
+    }
+
+    [Fact]
+    public async Task Autonomous_agents_cannot_ask_a_device_and_a_failed_send_says_so()
+    {
+        var approvals = new FakeApprovals();
+        var auto = new TestHarness
+        {
+            StepUp = true, Clock = new FixedClock(), Approvals = approvals,
+            Registry = LoadRegistry(tool: t => t.Id == "kb.search" ? t with { StepUp = new StepUpPolicy() } : t)
+        };
+        var r = await auto.Engine.DecideAsync(Call("kb.search", new { query = "x" }) with { ConfirmOnDevice = true }, Autonomous("report-bot", "kb.search"), Ct);
+        Assert.Equal(DecisionOutcome.Permit, r.Decision);
+        Assert.Empty(approvals.Requests);
+
+        approvals.Down = true;
+        var down = await Harness(approvals).Engine.DecideAsync(Pay(500) with { ConfirmOnDevice = true }, Alice("pwd", null), Ct);
+        Assert.Equal(DecisionOutcome.RequireStepUp, down.Decision);
+        Assert.Null(down.ApprovalId);
+        Assert.Contains(down.Reasons, x => x.Code == "STEPUP.CONFIRMATION_UNAVAILABLE");
+        Assert.Contains("sign in again", Outcomes.ForNonPermit(down)!.Body!.ToString());
+    }
+
     [Fact]
     public async Task A_deny_still_wins_over_step_up()
     {
