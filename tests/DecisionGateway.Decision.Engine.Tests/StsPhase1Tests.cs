@@ -162,4 +162,56 @@ public sealed class StsPhase1Tests
         Assert.Equal("invalid_grant", userToken.Error);
         Assert.Equal("invalid_request", noDecision.Error);
     }
+
+    // ---- Sign-in strength for step-up (P2.3) ----------------------------------------------------------
+
+    [Theory]
+    [InlineData(new[] { "pwd" }, "pwd")]
+    [InlineData(new[] { "pwd", "otp" }, "mfa")] // Keycloak's password grant with a TOTP code
+    public async Task Keycloak_sign_in_methods_become_the_gateway_acr_and_travel_to_tool_tokens(string[] amr, string expected)
+    {
+        var (sts, idp) = WithKeycloak();
+        var claims = KeycloakClaims();
+        claims["acr"] = "1";
+        claims["amr"] = amr;
+        var gateway = await sts.ExchangeAsync(sts.AuthenticateClient("invoice-assistant", "s1"), idp.Token(claims), TokenService.AccessTokenType, null, null);
+        var jwt = new JsonWebToken(gateway.AccessToken);
+
+        Assert.Equal(expected, jwt.GetPayloadValue<string>("acr"));
+        // No auth_time from the password grant: the user token's issue time stands in.
+        Assert.InRange(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - jwt.GetPayloadValue<long>("auth_time"), 0, 5);
+
+        var tool = await sts.ToolTokenAsync(sts.AuthenticateClient("gateway-proxy", "s4"), gateway.AccessToken, TokenService.AccessTokenType,
+            "tool:invoices-api", "invoices.read", "dec_1", null);
+        Assert.Equal(expected, new JsonWebToken(tool.AccessToken).GetPayloadValue<string>("acr"));
+    }
+
+    [Fact]
+    public async Task The_providers_auth_time_is_kept_and_an_agent_chain_cannot_freshen_it()
+    {
+        var (sts, idp) = WithKeycloak();
+        var signedIn = DateTimeOffset.UtcNow.AddMinutes(-30).ToUnixTimeSeconds();
+        var claims = KeycloakClaims();
+        claims["amr"] = new[] { "pwd", "otp" };
+        claims["auth_time"] = signedIn;
+        var first = await sts.ExchangeAsync(sts.AuthenticateClient("invoice-assistant", "s1"), idp.Token(claims), TokenService.AccessTokenType, null, null);
+        Assert.Equal(signedIn, new JsonWebToken(first.AccessToken).GetPayloadValue<long>("auth_time"));
+
+        // Agent-to-agent: the next agent's token keeps the user's original sign-in, never a newer one.
+        var second = await sts.ExchangeAsync(sts.AuthenticateClient("support-copilot", "s2"), first.AccessToken, TokenService.AccessTokenType, "invoices.read", null);
+        var jwt = new JsonWebToken(second.AccessToken);
+        Assert.Equal(("mfa", signedIn), (jwt.GetPayloadValue<string>("acr"), jwt.GetPayloadValue<long>("auth_time")));
+    }
+
+    [Fact]
+    public async Task Dev_login_says_how_the_user_signed_in()
+    {
+        var sts = TokenServiceTests.Sts();
+        var agent = sts.AuthenticateClient("invoice-assistant", "s1");
+        foreach (var (mfa, acr) in new[] { (false, "pwd"), (true, "mfa") })
+        {
+            var token = await sts.ExchangeAsync(agent, sts.DevLogin("alice", mfa).AccessToken, TokenService.AccessTokenType, null, null);
+            Assert.Equal(acr, new JsonWebToken(token.AccessToken).GetPayloadValue<string>("acr"));
+        }
+    }
 }

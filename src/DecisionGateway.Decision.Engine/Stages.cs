@@ -265,3 +265,32 @@ public sealed class ApprovalStage(IApprovalGateway? approvals = null) : IDecisio
         return StageResult.Ok($"approval {grant.ApprovalId} verified");
     }
 }
+
+/// <summary>
+/// Step-up (RFC 9470): a delegated call to a tool whose policy needs it (by default every tier-3 tool) must come from a
+/// user who signed in with MFA within the tool's max age. Otherwise the call escalates to RequireStepUp with the
+/// <c>acr_values</c> and <c>max_age</c> the user must meet; the agent has the user sign in again and retries.
+/// Autonomous agents have no user to step up (their irreversible calls need approval instead).
+/// </summary>
+public sealed class StepUpStage : IDecisionStage
+{
+    public string Name => "StepUp";
+    public int Order => 650;
+
+    public ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var p = ctx.Principal;
+        var policy = StepUpPolicy.Effective(ctx.Tool!);
+        if (!policy.Required) return ValueTask.FromResult(StageResult.Continue);
+        if (!p.IsDelegated) return ValueTask.FromResult(StageResult.Ok("no user to step up (autonomous)"));
+        if (AuthStrength.Meets(p.Acr, p.AuthTime, policy, ctx.Now))
+            return ValueTask.FromResult(StageResult.Ok($"{p.Acr} sign-in {(int)(ctx.Now - p.AuthTime!.Value).TotalSeconds} s ago"));
+
+        ctx.StepUp = new StepUpChallenge(policy.Acr, policy.MaxAgeSeconds);
+        var why = !AuthStrength.Satisfies(p.Acr, policy.Acr)
+            ? $"signed in with {p.Acr ?? "an unknown method"}"
+            : p.AuthTime is { } t ? $"signed in {(int)(ctx.Now - t).TotalMinutes} minutes ago" : "sign-in time unknown";
+        return ValueTask.FromResult<StageResult>(new StageResult.EscalateResult(DecisionOutcome.RequireStepUp,
+            new Reason("STEPUP.REQUIRED", $"{ctx.Tool!.Id} needs a {policy.Acr} sign-in within {policy.MaxAgeSeconds / 60} minutes; the user {why}.")));
+    }
+}

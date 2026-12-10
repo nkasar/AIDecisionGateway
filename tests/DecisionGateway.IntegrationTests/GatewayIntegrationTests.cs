@@ -48,14 +48,32 @@ public sealed class GatewayIntegrationTests(GatewayStack stack)
     {
         // tuples.json has no user->group tuples: alice's finance membership reaches OpenFGA only as a
         // contextual tuple from her Keycloak token, and it is what lets her pay.
-        var alice = await stack.DelegatedTokenAsync("alice", "invoice-assistant");
-        var bob = await stack.DelegatedTokenAsync("bob", "invoice-assistant");
+        var alice = await stack.DelegatedTokenAsync("alice", "invoice-assistant", mfa: true);
+        var bob = await stack.DelegatedTokenAsync("bob", "invoice-assistant", mfa: true);
 
         Assert.Equal(DecisionOutcome.PermitWithObligations, (await stack.DecideAsync(alice, "payments.pay", new { invoiceId = "INV-42", amount = 500, currency = "USD" })).Decision);
         Assert.Equal(DecisionOutcome.RequireApproval, (await stack.DecideAsync(alice, "payments.pay", new { invoiceId = "INV-42", amount = 1200, currency = "USD" })).Decision);
         Assert.Equal(DecisionOutcome.Deny, (await stack.DecideAsync(alice, "payments.pay", new { invoiceId = "INV-42", amount = 6000, currency = "USD" })).Decision);
         var bobPays = await stack.DecideAsync(bob, "payments.pay", new { invoiceId = "INV-42", amount = 100, currency = "USD" });
         Assert.Equal(DecisionOutcome.Deny, bobPays.Decision);
+    }
+
+    [Fact]
+    public async Task Payments_need_an_mfa_sign_in_and_keycloak_password_sign_ins_are_asked_to_step_up()
+    {
+        // demo-cli signs in with the password alone (amr pwd); demo-cli-mfa also takes the TOTP code (amr pwd, otp).
+        var weak = await stack.DecideAsync(await stack.DelegatedTokenAsync("alice", "invoice-assistant"), "payments.pay",
+            new { invoiceId = "INV-42", amount = 500, currency = "USD" });
+        Assert.Equal(DecisionOutcome.RequireStepUp, weak.Decision);
+        Assert.Equal(new StepUpChallenge("mfa", 600), weak.StepUp);
+
+        var strong = await stack.DecideAsync(await stack.DelegatedTokenAsync("alice", "invoice-assistant", mfa: true), "payments.pay",
+            new { invoiceId = "INV-42", amount = 500, currency = "USD" });
+        Assert.Equal(DecisionOutcome.PermitWithObligations, strong.Decision);
+
+        // Lower tiers don't ask: reading an invoice with a password sign-in is fine.
+        Assert.Equal(DecisionOutcome.Permit, (await stack.DecideAsync(await stack.DelegatedTokenAsync("alice", "invoice-assistant"), "invoices.get",
+            new { invoiceId = "INV-42" })).Decision);
     }
 
     [Fact]

@@ -26,6 +26,9 @@ public sealed class DecisionContext
     /// <summary>Gives back what the Budget stage charged (quota, cost, run calls) if the call ends up not permitted.</summary>
     public Func<CancellationToken, ValueTask>? BudgetRefund { get; set; }
 
+    /// <summary>Set by the StepUp stage when the user must sign in again more strongly.</summary>
+    public StepUpChallenge? StepUp { get; set; }
+
     /// <summary>Set by the Budget stage when it refuses a call that could succeed later.</summary>
     public DateTimeOffset? RetryAt { get; set; }
 }

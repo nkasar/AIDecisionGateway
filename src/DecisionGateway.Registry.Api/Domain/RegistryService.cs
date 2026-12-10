@@ -516,6 +516,8 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         if (tool.Http is not null && tool.Mcp is not null) throw new RegistryException(400, "BINDING", "A tool has an http or an mcp binding, not both.");
         if (tool.Limits is { } l && (l.RatePerMinute < 0 || l.DailyQuota < 0 || l.MonthlyQuota < 0 || l.CostUsd < 0 || l.LoopMaxRepeats < 0 || l.LoopWindowSeconds < 0))
             throw new RegistryException(400, "INVALID_LIMITS", "limits can't be negative (0 means no limit).");
+        if (tool.StepUp is { Required: true } s && (AuthStrength.Rank(s.Acr) == 0 || s.MaxAgeSeconds is < 30 or > 86400))
+            throw new RegistryException(400, "INVALID_STEP_UP", "stepUp.acr must be pwd or mfa, and maxAgeSeconds 30 to 86400.");
     }
 
     private void AddVersion(string type, string id, IRegistryItem row, string manifest, string actor, DateTimeOffset now, bool approved = false)

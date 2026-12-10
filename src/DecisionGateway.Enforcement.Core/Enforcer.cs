@@ -20,12 +20,24 @@ public sealed record EnforcementResult(bool Forward, int StatusCode, object? Bod
         new(false, status, new
         {
             error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons,
-            approvalId = decision?.ApprovalId, retryAfter = decision?.RetryAfterSeconds
+            approvalId = decision?.ApprovalId, retryAfter = decision?.RetryAfterSeconds,
+            acr_values = decision?.StepUp?.AcrValues, max_age = decision?.StepUp?.MaxAge
         }, null, decision)
         { Error = error };
 
     /// <summary>Refusal code for a call stopped by a rate, quota, cost, run or loop limit.</summary>
     public const string LimitExceeded = "limit_exceeded";
+
+    /// <summary>Refusal code when the user must sign in again more strongly (RFC 9470).</summary>
+    public const string StepUpRequired = "insufficient_user_authentication";
+
+    /// <summary>
+    /// The RFC 9470 <c>WWW-Authenticate</c> challenge for a step-up refusal, e.g.
+    /// <c>Bearer error="insufficient_user_authentication", acr_values="mfa", max_age=600</c>; null otherwise.
+    /// </summary>
+    public string? WwwAuthenticate => Error == StepUpRequired && Decision?.StepUp is { } s
+        ? $"Bearer error=\"{StepUpRequired}\", error_description=\"A stronger or more recent sign-in is required\", acr_values=\"{s.AcrValues}\", max_age={s.MaxAge}"
+        : null;
 }
 
 public static partial class Obligations
@@ -79,8 +91,9 @@ public static class Outcomes
         // Not forwarded: an approval workflow (Phase 2) will resume the call once a human approves it.
         DecisionOutcome.RequireApproval => EnforcementResult.Stop(StatusCodes.Status202Accepted, "approval_required",
             "This call needs human approval; it was not executed.", d),
-        DecisionOutcome.RequireStepUp => EnforcementResult.Stop(StatusCodes.Status401Unauthorized, "insufficient_user_authentication",
-            "The user must re-authenticate before this call.", d),
+        // RFC 9470: the body (and, over HTTP, WWW-Authenticate) says which sign-in is needed: acr_values and max_age.
+        DecisionOutcome.RequireStepUp => EnforcementResult.Stop(StatusCodes.Status401Unauthorized, EnforcementResult.StepUpRequired,
+            d.Reasons.FirstOrDefault(r => r.Code == "STEPUP.REQUIRED")?.Message ?? "The user must sign in again before this call.", d),
         // Over a limit: 429, and retryAfter (seconds) in the body when waiting helps.
         _ when d.Reasons.Count > 0 && BudgetCodes.IsBudget(d.Reasons[0].Code) && d.Reasons[0].Code != BudgetCodes.Unavailable =>
             EnforcementResult.Stop(StatusCodes.Status429TooManyRequests, EnforcementResult.LimitExceeded, d.Reasons[0].Message, d),

@@ -39,6 +39,13 @@ export interface ToolLimits {
   loopWindowSeconds?: number | null;
 }
 
+/** Step-up (P2.3): delegated calls need a recent sign-in of this strength. Unset: tier 3 needs mfa within 600 s. */
+export interface StepUpPolicy {
+  required?: boolean;
+  acr?: "pwd" | "mfa";
+  maxAgeSeconds?: number;
+}
+
 export interface ToolManifest {
   id: string;
   description: string;
@@ -50,6 +57,7 @@ export interface ToolManifest {
   requiredScopes?: string[];
   requiredArguments?: string[];
   limits?: ToolLimits | null;
+  stepUp?: StepUpPolicy | null;
   [key: string]: unknown;
 }
 
@@ -147,4 +155,6 @@ export interface CallApproval {
   /** The server's verdict for the signed-in person: separation of duties and the tool's approvers. */
   canDecide: boolean;
   whyNot?: string | null;
+  /** Approving (not rejecting) needs a fresh MFA sign-in first: tier-3 calls, P2.3. */
+  stepUpToApprove?: boolean;
 }

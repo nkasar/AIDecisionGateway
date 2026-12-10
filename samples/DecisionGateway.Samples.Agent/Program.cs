@@ -4,7 +4,8 @@
 // the function-invocation loop. The agent has no tool credentials and no network path to the tools.
 //
 // DEVELOPMENT ONLY: uses the throwaway test clients and users from appsettings.Development.json and
-// deploy/keycloak/gateway-realm.json, and Keycloak's dev-only password-grant client 'demo-cli'.
+// deploy/keycloak/gateway-realm.json, and Keycloak's dev-only password-grant clients 'demo-cli' (password only) and
+// 'demo-cli-mfa' (password plus the code of the user's seeded authenticator).
 using System.Diagnostics;
 using System.Net.Http.Json;
 using OpenTelemetry.Resources;
@@ -95,6 +96,28 @@ using (GatewayCall.BeginRun($"pilot-run-{runId}"))
     var over = await Run(alice, "email statement copy 6 (run budget spent)", "email.send",
         new() { ["to"] = "ap@contoso.com", ["subject"] = $"Statement copy 6 {runId}" }, GatewayToolOutcome.LimitExceeded);
     Check("alice/invoice-assistant: refused for the run's cost budget", FirstReason(over), "BUDGET.COST");
+}
+
+// ---- Pilot 1d: step-up (P2.3) ----------------------------------------------------------------------
+// Payments are tier 3: they need an MFA sign-in from the last 10 minutes. alice signed in with her password only,
+// so the gateway asks for step-up (RFC 9470: acr_values=mfa, max_age=600). Without a handler the model hears
+// step_up_required; with GatewayAgentOptions.StepUp the app asks alice for her authenticator code, gets a new
+// token, and the SDK tries the same call once more.
+await using (var weak = await Session.StartAsync("alice", "invoice-assistant", mfa: false))
+{
+    await Run(weak, "show invoice INV-42 (password sign-in is enough)", "invoices.get", new() { ["invoiceId"] = "INV-42" }, "ok");
+    var refused = await Run(weak, "pay 400 USD on INV-42 (password sign-in only)", "payments.pay",
+        new() { ["invoiceId"] = "INV-42", ["amount"] = 400, ["currency"] = "USD" }, GatewayToolOutcome.StepUpRequired);
+    Check("alice/invoice-assistant: told which sign-in is needed", $"{Prop(refused, "acr_values")} {Prop(refused, "max_age")}", "mfa 600");
+}
+var askedFor = "";
+await using (var stepping = await Session.StartAsync("alice", "invoice-assistant", mfa: false,
+    stepUp: (login, challenge) => { askedFor = $"{challenge.AcrValues} within {challenge.MaxAge} s"; login.Mfa = true; return true; }))
+{
+    var paid = await Run(stepping, "pay 400 USD on INV-42 (alice enters her code)", "payments.pay",
+        new() { ["invoiceId"] = "INV-42", ["amount"] = 400, ["currency"] = "USD" }, "ok", callId: $"pilot-stepup-{runId}");
+    Check("alice was asked to step up", askedFor, "mfa within 600 s");
+    Check("alice/invoice-assistant: paid after step-up", $"{Prop(paid, "requestedFor")} {Prop(paid, "amount")}", "user:alice 400");
 }
 
 // ---- Pilot 2: support-copilot acting for bob (support) -----------------------------------------
@@ -216,19 +239,24 @@ sealed class Session : IAsyncDisposable
         ["report-bot"] = "dev-only-report-bot-secret"
     };
 
-    public static async Task<Session> StartAsync(string? user, string agent, TimeSpan? approvalWait = null)
+    /// <param name="mfa">How the user signs in: with their authenticator code (the default), or the password alone.</param>
+    /// <param name="stepUp">Signs the user in again when the gateway asks for step-up; true when they did.</param>
+    public static async Task<Session> StartAsync(string? user, string agent, TimeSpan? approvalWait = null, bool mfa = true,
+                                                 Func<KeycloakDevLogin, DecisionGateway.Abstractions.StepUpChallenge, bool>? stepUp = null)
     {
         var s = Settings;
+        var login = user is null ? null : new KeycloakDevLogin(s.KeycloakUrl, user) { Mfa = mfa };
         var gateway = new GatewayAgentClient(new GatewayAgentOptions
         {
             ApprovalWait = approvalWait,
+            StepUp = stepUp is null || login is null ? null : (challenge, _) => Task.FromResult(stepUp(login, challenge)),
             StsTokenUrl = $"{s.StsUrl}/connect/token",
             ClientId = agent,
             ClientSecret = Secrets[agent],
             PdpUrl = s.PdpUrl,
             ProxyUrl = s.ProxyUrl,
             McpUrl = s.McpUrl
-        }, user is null ? null : new KeycloakDevLogin(s.KeycloakUrl, user));
+        }, login);
 
         // MCP tools: the MCP proxy already offers only registered, pin-verified tools this caller may use.
         var mcp = await gateway.ConnectMcpAsync();
@@ -287,32 +315,76 @@ sealed class Session : IAsyncDisposable
     }
 }
 
-/// <summary>DEVELOPMENT ONLY: signs a test user in through Keycloak's password-grant client 'demo-cli'.</summary>
+/// <summary>
+/// DEVELOPMENT ONLY: signs a test user in through Keycloak's password grant: 'demo-cli' with the password alone, or with
+/// <see cref="Mfa"/> 'demo-cli-mfa' with the password and the current code of the user's seeded authenticator (what the
+/// user would read off their phone). Keycloak accepts each code once, so an MFA sign-in is kept for the run.
+/// </summary>
 sealed class KeycloakDevLogin(string realmUrl, string user) : ISubjectTokenSource
 {
     private static readonly HttpClient Http = new();
+    private static readonly Dictionary<string, string> MfaTokens = [];
+    private static readonly SemaphoreSlim MfaLock = new(1, 1);
+
+    public bool Mfa { get; set; }
 
     public async ValueTask<string> GetSubjectTokenAsync(CancellationToken ct)
     {
+        if (!Mfa) return await SignInAsync("demo-cli", null, ct);
+        await MfaLock.WaitAsync(ct);
+        try
+        {
+            if (MfaTokens.TryGetValue(user, out var token)) return token;
+            for (var attempt = 0; ; attempt++)
+            {
+                try { return MfaTokens[user] = await SignInAsync("demo-cli-mfa", DevTotp.Code($"dev-only-totp-{user}-not-a-secret", DateTimeOffset.UtcNow), ct); }
+                catch (HttpRequestException) when (attempt == 0)
+                {
+                    // This code was just used (e.g. by the demo script): wait for the next one.
+                    await Task.Delay(TimeSpan.FromSeconds(31 - DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 30), ct);
+                }
+            }
+        }
+        finally { MfaLock.Release(); }
+    }
+
+    private async Task<string> SignInAsync(string client, string? totp, CancellationToken ct)
+    {
         var form = new Dictionary<string, string>
         {
-            ["grant_type"] = "password", ["client_id"] = "demo-cli",
+            ["grant_type"] = "password", ["client_id"] = client,
             ["username"] = user, ["password"] = $"dev-only-{user}"
         };
+        if (totp is not null) form["totp"] = totp;
         using var resp = await Http.PostAsync($"{realmUrl}/protocol/openid-connect/token", new FormUrlEncodedContent(form), ct);
         resp.EnsureSuccessStatusCode();
         return (await resp.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("access_token").GetString()!;
     }
 }
 
+/// <summary>DEVELOPMENT ONLY: the TOTP code (RFC 6238, SHA-1, 6 digits, 30 s) for a seeded dev secret, as Keycloak checks it.</summary>
+static class DevTotp
+{
+    public static string Code(string secret, DateTimeOffset at)
+    {
+        Span<byte> counter = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(counter, at.ToUnixTimeSeconds() / 30);
+        var hash = System.Security.Cryptography.HMACSHA1.HashData(System.Text.Encoding.UTF8.GetBytes(secret), counter);
+        var offset = hash[^1] & 0x0f;
+        var value = (System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(hash.AsSpan(offset, 4)) & 0x7fffffff) % 1_000_000;
+        return value.ToString("D6");
+    }
+}
+
 /// <summary>
 /// DEVELOPMENT ONLY: plays a person deciding in the admin portal's inbox (the same API the portal calls), signed
-/// in through Keycloak's dev-only password grant. In real use a person clicks Approve.
+/// in through Keycloak's dev-only password grant with their authenticator code: approving a tier-3 call needs a
+/// recent MFA sign-in. In real use a person clicks Approve.
 /// </summary>
 sealed class ApproverStandIn(Settings settings, string user)
 {
     private static readonly HttpClient Http = new();
-    private readonly KeycloakDevLogin _login = new(settings.KeycloakUrl, user);
+    private readonly KeycloakDevLogin _login = new(settings.KeycloakUrl, user) { Mfa = true };
 
     /// <summary>Waits for alice's payment of <paramref name="amount"/> to show up in the inbox, then approves it.</summary>
     public async Task<string> ApproveAsync(string tool, string subject, int amount, string note)

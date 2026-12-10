@@ -59,6 +59,12 @@ public sealed class TrustedIssuer
     public string UsernameClaim { get; set; } = "preferred_username";
     public string GroupsClaim { get; set; } = "groups";
     public string? Tenant { get; set; }
+
+    /// <summary>Provider <c>acr</c> values that mean MFA (mapped to the gateway's <c>mfa</c>).</summary>
+    public List<string> MfaAcrValues { get; set; } = ["mfa"];
+
+    /// <summary>Provider <c>amr</c> methods that mean a second factor (RFC 8176), e.g. Keycloak's <c>otp</c>.</summary>
+    public List<string> MfaMethods { get; set; } = [.. DecisionGateway.Abstractions.AuthStrength.DefaultMfaMethods];
 }
 
 public sealed class StsUser

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { User, UserManager } from "oidc-client-ts";
 import { ApprovalsApi, RegistryApi } from "./api";
+import { signInAgain } from "./auth";
 import { SessionContext, type Session } from "./context";
 import type { Me } from "./types";
 import { AccessMatrix } from "./views/AccessMatrix";
@@ -43,7 +44,8 @@ export function App({ users, user, apiUrl, approvalsUrl }: { users: UserManager;
       api: new RegistryApi(apiUrl, token),
       approvals: approvalsUrl ? new ApprovalsApi(approvalsUrl, token) : null,
       me,
-      notify: (text, error = false) => setStatus({ text, error })
+      notify: (text, error = false) => setStatus({ text, error }),
+      stepUp: () => void signInAgain(users)
     };
   }, [apiUrl, approvalsUrl, users, user, me]);
 

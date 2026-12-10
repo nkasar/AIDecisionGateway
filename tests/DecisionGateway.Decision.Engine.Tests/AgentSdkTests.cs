@@ -9,6 +9,7 @@ using Microsoft.SemanticKernel;
 using ModelContextProtocol.Protocol;
 using FunctionCallContent = Microsoft.Extensions.AI.FunctionCallContent;
 using FunctionResultContent = Microsoft.Extensions.AI.FunctionResultContent;
+using StepUpChallenge = DecisionGateway.Abstractions.StepUpChallenge;
 
 namespace DecisionGateway.Decision.Engine.Tests;
 
@@ -586,5 +587,66 @@ public sealed class AgentSdkTests
         Assert.Equal(GatewayToolOutcome.LimitExceeded, o.Status);
         Assert.Single(fake.Requests, r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/"));
         if (code.StartsWith("LOOP")) Assert.Contains("looks like a loop", o.Guidance);
+    }
+
+    // ---- Step-up (P2.3) ------------------------------------------------------------------------------
+
+    private const string Weak = """{"error":"insufficient_user_authentication","message":"payments.pay needs a mfa sign-in within 10 minutes.","decisionId":"dec_3","decision":"RequireStepUp","reasons":[{"code":"STEPUP.REQUIRED","message":"x"}],"acr_values":"mfa","max_age":600}""";
+
+    /// <summary>The proxy asks for step-up until the call comes with a gateway token exchanged from the user's new sign-in.</summary>
+    private static FakeGateway ProxyWantingStepUp(string strongToken) => new()
+    {
+        Tool = r => r.Headers.Authorization?.Parameter == strongToken
+            ? FakeGateway.Json("""{"paymentId":"PAY-3"}""")
+            : FakeGateway.Json(Weak, HttpStatusCode.Unauthorized)
+    };
+
+    [Fact]
+    public async Task Without_a_step_up_handler_the_model_hears_which_sign_in_is_needed()
+    {
+        Assert.True(GatewayRefusal.TryParse(Weak, out var r));
+        Assert.Equal(new StepUpChallenge("mfa", 600), r.StepUp);
+
+        var fake = ProxyWantingStepUp("tok-2");
+        using var gw = Client(fake, new DelegateSubjectTokenSource(_ => ValueTask.FromResult("user-pwd")));
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_su_1");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal((GatewayToolOutcome.StepUpRequired, "mfa", 600), (o.Status, o.AcrValues, o.MaxAge));
+        Assert.Contains("sign in again with mfa (within 10 minutes)", o.Guidance);
+    }
+
+    [Fact]
+    public async Task With_a_step_up_handler_the_user_signs_in_again_and_the_same_call_runs_once_more()
+    {
+        var fake = ProxyWantingStepUp("tok-2");
+        var userToken = "user-pwd";
+        StepUpChallenge? asked = null;
+        var options = Options();
+        options.StepUp = (challenge, _) => { asked = challenge; userToken = "user-mfa"; return Task.FromResult(true); };
+        using var gw = new GatewayAgentClient(options, new DelegateSubjectTokenSource(_ => ValueTask.FromResult(userToken)), fake);
+
+        var result = (JsonElement)(await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_su_2"))!;
+
+        Assert.Equal("PAY-3", result.GetProperty("paymentId").GetString());
+        Assert.Equal(new StepUpChallenge("mfa", 600), asked);
+        var exchanges = fake.FormsTo("/connect/token").ToList();
+        Assert.Equal(2, exchanges.Count); // a new gateway token, from the new user token
+        Assert.Contains("subject_token=user-mfa", exchanges[1]);
+        var calls = fake.Requests.Where(c => c.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")).Select(c => c.Request).ToList();
+        Assert.Equal(2, calls.Count);
+        Assert.All(calls, c => Assert.Equal("call_su_2", c.Headers.GetValues("Idempotency-Key").Single()));
+    }
+
+    [Fact]
+    public async Task If_the_user_does_not_step_up_the_call_is_not_retried()
+    {
+        var fake = ProxyWantingStepUp("tok-2");
+        var options = Options();
+        options.StepUp = (_, _) => Task.FromResult(false);
+        using var gw = new GatewayAgentClient(options, new DelegateSubjectTokenSource(_ => ValueTask.FromResult("user-pwd")), fake);
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_su_3");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.StepUpRequired, o.Status);
+        Assert.Single(fake.Requests, c => c.Request.RequestUri!.AbsolutePath.StartsWith("/tools/"));
     }
 }

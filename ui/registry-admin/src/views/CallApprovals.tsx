@@ -63,6 +63,7 @@ export function ApprovalCard({ approval: a, api, onDone, onOpen }: {
   onOpen?: () => void;
 }) {
   const { busy, run } = useAction();
+  const { stepUp } = useSession();
   const [note, setNote] = useState("");
   const pending = a.status === "Pending";
   const forUser = a.subject !== a.actors[0];
@@ -98,13 +99,17 @@ export function ApprovalCard({ approval: a, api, onDone, onOpen }: {
       {pending && (
         <div className="decide">
           {!a.canDecide && <p className="warn" role="note">{a.whyNot ?? "You can't decide this request."}</p>}
+          {a.canDecide && a.stepUpToApprove && <p className="warn" role="note">
+            Approving a tier-{a.riskTier} call needs a sign-in with your authenticator code from the last 10 minutes. Rejecting doesn't.</p>}
           <label>Note (optional)
             <textarea value={note} onChange={e => setNote(e.target.value)} disabled={busy || !a.canDecide}
               placeholder="e.g. checked the invoice with treasury" />
           </label>
           <div className="actions">
-            <button className="primary" disabled={busy || !a.canDecide} title={a.canDecide ? "" : a.whyNot ?? ""}
-              onClick={() => void run("Approved. The agent can now run this exact call once.", () => api.decide(a.id, "approve", note), onDone)}>Approve</button>
+            {a.canDecide && a.stepUpToApprove && stepUp
+              ? <button className="primary" disabled={busy} onClick={stepUp}>Sign in again to approve</button>
+              : <button className="primary" disabled={busy || !a.canDecide} title={a.canDecide ? "" : a.whyNot ?? ""}
+                  onClick={() => void run("Approved. The agent can now run this exact call once.", () => api.decide(a.id, "approve", note), onDone)}>Approve</button>}
             <button className="danger" disabled={busy || !a.canDecide} title={a.canDecide ? "" : a.whyNot ?? ""}
               onClick={() => void run("Rejected. The call will not run.", () => api.decide(a.id, "reject", note), onDone)}>Reject</button>
           </div>

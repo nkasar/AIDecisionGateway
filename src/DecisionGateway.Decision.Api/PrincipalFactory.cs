@@ -22,7 +22,9 @@ public static class PrincipalFactory
             TenantId: user.FindFirstValue("tid") ?? "default",
             Scopes: scopes,
             TaskId: user.FindFirstValue("task_id"),
-            Groups: GroupsOf(user));
+            Groups: GroupsOf(user),
+            Acr: user.FindFirstValue("acr") is AuthStrength.Mfa or AuthStrength.Password ? user.FindFirstValue("acr") : null,
+            AuthTime: long.TryParse(user.FindFirstValue("auth_time"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null);
     }
 
     /// <summary>

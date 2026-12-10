@@ -38,6 +38,7 @@ app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
     var result = await enforcer.EnforceAsync(http, tool, ToolRoutes.RouteParameters(tool.Http.Path));
     if (!result.Forward)
     {
+        if (result.WwwAuthenticate is { } challenge) http.Response.Headers.WWWAuthenticate = challenge;
         await Results.Json(result.Body, statusCode: result.StatusCode).ExecuteAsync(http);
         return;
     }

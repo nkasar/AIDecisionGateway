@@ -33,7 +33,9 @@ public sealed record GatewayToolOutcome(
     string? DecisionId = null,
     IReadOnlyList<Reason>? Reasons = null,
     string? ApprovalId = null,
-    int? RetryAfter = null)
+    int? RetryAfter = null,
+    [property: System.Text.Json.Serialization.JsonPropertyName("acr_values")] string? AcrValues = null,
+    [property: System.Text.Json.Serialization.JsonPropertyName("max_age")] int? MaxAge = null)
 {
     public const string PendingApproval = "pending_approval";
     public const string LimitExceeded = "limit_exceeded";
@@ -55,8 +57,10 @@ public sealed record GatewayToolOutcome(
                 r.DecisionId, r.Reasons, r.ApprovalId);
         if (r.IsStepUp)
             return new(StepUpRequired, tool, r.Error, r.Message,
-                "The call was NOT executed: the user must sign in again (step-up) first. Ask the user to re-authenticate, then the call may be tried again.",
-                r.DecisionId, r.Reasons);
+                r.StepUp is { } s
+                    ? $"The call was NOT executed: the user must sign in again with {s.AcrValues} (within {s.MaxAge / 60} minutes) first. Ask the user to sign in again, then the call may be tried again."
+                    : "The call was NOT executed: the user must sign in again (step-up) first. Ask the user to re-authenticate, then the call may be tried again.",
+                r.DecisionId, r.Reasons, AcrValues: r.StepUp?.AcrValues, MaxAge: r.StepUp?.MaxAge);
         if (r.IsLimit)
             return new(LimitExceeded, tool, GatewayRefusal.LimitExceeded, r.Message,
                 r.IsLoop
@@ -171,6 +175,16 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
         span?.SetTag("gateway.enforcement", (binding?.Enforcement ?? GatewayEnforcement.Proxy).ToString());
 
         var outcome = await RunAsync(tool, binding, arguments, invoke, ct);
+        if (gateway.Options.StepUp is { } stepUp && GatewayToolOutcome.TryRead(outcome, out var weak)
+            && weak.Status == GatewayToolOutcome.StepUpRequired && weak.AcrValues is { } acr && weak.MaxAge is { } maxAge)
+        {
+            span?.AddEvent(new("gateway.step_up.requested", tags: new() { ["gateway.acr_values"] = acr }));
+            if (await stepUp(new StepUpChallenge(acr, maxAge), ct))
+            {
+                gateway.Tokens.Invalidate(); // the next call exchanges the user's new token
+                outcome = await RunAsync(tool, binding, arguments, invoke, ct);
+            }
+        }
         if (gateway.Options.ApprovalWait is { } wait && GatewayToolOutcome.TryRead(outcome, out var held)
             && held.Status == GatewayToolOutcome.PendingApproval && held.ApprovalId is { } approvalId)
             outcome = await ResumeAfterApprovalAsync(tool, binding, arguments, invoke, held, approvalId, wait, span, ct);

@@ -131,6 +131,9 @@ public sealed record ToolDescriptor
 
     /// <summary>Rate, quota, cost and loop limits. Anything unset comes from the risk tier's defaults.</summary>
     public ToolLimits? Limits { get; init; }
+
+    /// <summary>When delegated calls need a recent MFA sign-in. Unset: tier-3 tools need MFA within 10 minutes.</summary>
+    public StepUpPolicy? StepUp { get; init; }
 }
 
 public interface IRegistry

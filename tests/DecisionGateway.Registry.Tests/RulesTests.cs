@@ -54,6 +54,17 @@ public sealed class RulesTests
     }
 
     [Fact]
+    public void Turning_off_weakening_or_lengthening_step_up_needs_review_and_tightening_does_not()
+    {
+        var t3 = Tool with { RiskTier = 3 }; // tier 3: MFA within 600 s by default
+        Assert.NotEmpty(Rules.ToolExpansions(t3, t3 with { StepUp = StepUpPolicy.Off }));
+        Assert.NotEmpty(Rules.ToolExpansions(t3, t3 with { StepUp = new StepUpPolicy { Acr = "pwd" } }));
+        Assert.NotEmpty(Rules.ToolExpansions(t3, t3 with { StepUp = new StepUpPolicy { MaxAgeSeconds = 3600 } }));
+        Assert.Empty(Rules.ToolExpansions(t3, t3 with { StepUp = new StepUpPolicy { MaxAgeSeconds = 300 } }));
+        Assert.Empty(Rules.ToolExpansions(Tool, Tool with { StepUp = new StepUpPolicy() })); // adding step-up to a lower tier
+    }
+
+    [Fact]
     public void Raising_removing_or_cheapening_limits_needs_review_and_tightening_does_not()
     {
         var limited = Tool with { Limits = new ToolLimits { RatePerMinute = 10, DailyQuota = 5, CostUsd = 0.10m } };

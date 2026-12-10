@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using DecisionGateway.Abstractions;
 using DecisionGateway.Approvals.Api.Domain;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 
@@ -57,11 +58,17 @@ public static class ApprovalsAuth
         return services;
     }
 
-    /// <summary>The signed-in person: <c>user:bob</c>, with realm roles and Keycloak groups (<c>/finance</c> → <c>finance</c>).</summary>
+    /// <summary>
+    /// The signed-in person: <c>user:bob</c>, with realm roles and Keycloak groups (<c>/finance</c> → <c>finance</c>), and
+    /// how strongly they signed in: <c>mfa</c> when Keycloak's <c>acr</c> or <c>amr</c> (e.g. <c>otp</c>) says so, when
+    /// from <c>auth_time</c> (or the token's issue time when Keycloak sends none, as with the password grant).
+    /// </summary>
     public static Approver Approver(this ClaimsPrincipal user) => new(
         user.FindFirstValue("preferred_username") is { Length: > 0 } name ? $"user:{name}" : user.FindFirstValue("sub") ?? "unknown",
         user.FindAll("roles").Select(c => c.Value).ToHashSet(StringComparer.Ordinal),
-        user.FindAll("groups").Select(c => c.Value.TrimStart('/')).ToHashSet(StringComparer.Ordinal));
+        user.FindAll("groups").Select(c => c.Value.TrimStart('/')).ToHashSet(StringComparer.Ordinal),
+        AuthStrength.FromIdp(user.FindFirstValue("acr"), user.FindAll("amr").Select(c => c.Value)),
+        long.TryParse(user.FindFirstValue("auth_time") ?? user.FindFirstValue("iat"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null);
 
     public static string ServiceActor(this ClaimsPrincipal user) => user.FindFirstValue("sub") ?? "service:unknown";
 }

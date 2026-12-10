@@ -49,3 +49,11 @@ export function agentLimitsForm(l: AgentLimits | null | undefined): Record<keyof
   for (const { key } of AGENT_LIMIT_FIELDS) f[key] = l?.[key] == null ? "" : String(l[key]);
   return f;
 }
+
+/** What a delegated call needs from the user's sign-in (step-up, P2.3), in words; null when nothing. */
+export function describeStepUp(tool: Pick<ToolManifest, "riskTier" | "stepUp">): string | null {
+  const p = tool.stepUp ?? (tool.riskTier >= 3 ? {} : { required: false });
+  if (p.required === false) return null;
+  const minutes = Math.round((p.maxAgeSeconds ?? 600) / 60);
+  return `${(p.acr ?? "mfa") === "mfa" ? "MFA" : "a password"} sign-in within ${minutes} minute${minutes === 1 ? "" : "s"}`;
+}

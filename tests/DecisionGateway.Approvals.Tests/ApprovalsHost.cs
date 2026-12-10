@@ -76,16 +76,23 @@ public sealed class ApprovalsHost : IAsyncLifetime
             });
         });
 
-    /// <summary>A person signed in through Keycloak, with realm roles and groups.</summary>
-    public HttpClient User(string name, string[] roles, string[]? groups = null, WebApplicationFactory<Program>? app = null) =>
-        Client(UserToken(name, roles, groups), app);
+    /// <summary>
+    /// A person signed in through Keycloak, with realm roles and groups. By default with MFA just now (amr pwd, otp), as the
+    /// portal's sign-in does for users with an authenticator; <paramref name="mfa"/> false is a password-only sign-in.
+    /// </summary>
+    public HttpClient User(string name, string[] roles, string[]? groups = null, WebApplicationFactory<Program>? app = null,
+                           bool mfa = true, DateTimeOffset? signedInAt = null) =>
+        Client(UserToken(name, roles, groups, mfa, signedInAt), app);
 
     public HttpClient Approver(string name, params string[] groups) => User(name, [ApprovalsAuth.ApproverRole], groups);
 
-    public string UserToken(string name, string[] roles, string[]? groups = null) => Sign(new Dictionary<string, object>
-    {
-        ["sub"] = Guid.NewGuid().ToString(), ["preferred_username"] = name, ["roles"] = roles, ["groups"] = groups ?? []
-    }, UserIssuer, "approvals-api", "JWT");
+    public string UserToken(string name, string[] roles, string[]? groups = null, bool mfa = true, DateTimeOffset? signedInAt = null) =>
+        Sign(new Dictionary<string, object>
+        {
+            ["sub"] = Guid.NewGuid().ToString(), ["preferred_username"] = name, ["roles"] = roles, ["groups"] = groups ?? [],
+            ["amr"] = mfa ? new[] { "pwd", "otp" } : new[] { "pwd" },
+            ["auth_time"] = (signedInAt ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds()
+        }, UserIssuer, "approvals-api", "JWT");
 
     /// <summary>The decision service, with a Gateway STS token for the approval service.</summary>
     public HttpClient Service(string scope = "approvals.write", WebApplicationFactory<Program>? app = null) => Client(ServiceToken(scope), app);

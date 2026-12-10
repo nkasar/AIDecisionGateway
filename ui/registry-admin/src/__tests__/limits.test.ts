@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentLimitsForm, describeToolLimits, effectiveToolLimits, toAgentLimits } from "../limits";
+import { agentLimitsForm, describeStepUp, describeToolLimits, effectiveToolLimits, toAgentLimits } from "../limits";
 
 describe("limits", () => {
   it("fills tool limits from the tier defaults", () => {
@@ -15,5 +15,14 @@ describe("limits", () => {
     expect(form).toEqual({ ratePerMinute: "", costPerDayUsd: "", costPerRunUsd: "0.25", maxCallsPerRun: "20", maxRunMinutes: "" });
     expect(toAgentLimits({ ...form, maxRunMinutes: " 30 " })).toEqual({ costPerRunUsd: 0.25, maxCallsPerRun: 20, maxRunMinutes: 30 });
     expect(toAgentLimits(agentLimitsForm(null))).toBeNull();
+  });
+});
+
+describe("step-up", () => {
+  it("defaults to MFA within 10 minutes for tier 3 only", () => {
+    expect(describeStepUp({ riskTier: 3 })).toBe("MFA sign-in within 10 minutes");
+    expect(describeStepUp({ riskTier: 2 })).toBeNull();
+    expect(describeStepUp({ riskTier: 2, stepUp: { maxAgeSeconds: 60 } })).toBe("MFA sign-in within 1 minute");
+    expect(describeStepUp({ riskTier: 3, stepUp: { required: false } })).toBeNull();
   });
 });

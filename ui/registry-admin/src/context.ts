@@ -9,6 +9,8 @@ export interface Session {
   me: Me | null;
   /** Shows a short message in the status bar (errors in red). */
   notify: (message: string, error?: boolean) => void;
+  /** Signs the person in again (password and their authenticator code), then comes back to this page. */
+  stepUp?: () => void;
 }
 
 export const SessionContext = createContext<Session | null>(null);

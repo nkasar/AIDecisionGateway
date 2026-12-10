@@ -10,7 +10,8 @@
 .NOTES
   Uses the throwaway development clients from src/DecisionGateway.Sts/appsettings.Development.json and
   the throwaway Keycloak users from deploy/keycloak/gateway-realm.json. Users sign in to Keycloak through
-  the dev-only 'demo-cli' password-grant client; -UseDevLogin uses the STS stand-in instead (and skips the
+  the dev-only password-grant clients: 'demo-cli' (password only) and 'demo-cli-mfa' (password plus the code of
+  the user's seeded authenticator, for tier-3 tools). -UseDevLogin uses the STS stand-in instead (and skips the
   registry section, which needs Keycloak users with registry roles).
 #>
 param(
@@ -44,21 +45,50 @@ function Wait-Ready {
     }
 }
 
-function Get-UserToken([string]$User) {
-    if ($UseDevLogin) {
-        return (Invoke-RestMethod -Method Post "$Sts/dev/login" -ContentType "application/json" -Body (@{ username = $User } | ConvertTo-Json)).access_token
-    }
-    # Development-only password grant (Keycloak 'demo-cli' client); real agent apps use authorization code + PKCE.
-    $body = @{ grant_type = "password"; client_id = "demo-cli"; username = $User; password = "dev-only-$User" }
-    (Invoke-RestMethod -Method Post "$Keycloak/protocol/openid-connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
+# DEVELOPMENT ONLY: the current code of a user's seeded authenticator (TOTP, RFC 6238: HMAC-SHA1, 6 digits, 30 s),
+# from the throwaway secret in deploy/keycloak/gateway-realm.json. Stands in for the user reading their phone.
+function Get-DevTotp([string]$User) {
+    $hmac = New-Object System.Security.Cryptography.HMACSHA1 (,[Text.Encoding]::UTF8.GetBytes("dev-only-totp-$User-not-a-secret"))
+    $counter = [BitConverter]::GetBytes([long][Math]::Floor([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() / 30))
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($counter) }
+    $hash = $hmac.ComputeHash($counter)
+    $o = $hash[19] -band 0x0f
+    $value = (([int]$hash[$o] -band 0x7f) -shl 24) -bor ([int]$hash[$o + 1] -shl 16) -bor ([int]$hash[$o + 2] -shl 8) -bor [int]$hash[$o + 3]
+    return ($value % 1000000).ToString("D6")
 }
 
-function Get-DelegatedToken([string]$User, [string]$Agent) {
+$script:MfaTokens = @{}
+# A user token. -Mfa: password plus authenticator code (Keycloak 'demo-cli-mfa', amr pwd+otp), which tier-3 tools need
+# (step-up, P2.3); otherwise the password alone ('demo-cli', amr pwd). Keycloak accepts each code once, so MFA sign-ins
+# are kept for the run, and a code used in the last 30 seconds (a back-to-back run) waits for the next one.
+function Get-UserToken([string]$User, [switch]$Mfa) {
+    if ($UseDevLogin) {
+        return (Invoke-RestMethod -Method Post "$Sts/dev/login" -ContentType "application/json" -Body (@{ username = $User; mfa = [bool]$Mfa } | ConvertTo-Json)).access_token
+    }
+    # Development-only password grant; real agent apps use authorization code + PKCE (or device code).
+    if (-not $Mfa) {
+        $body = @{ grant_type = "password"; client_id = "demo-cli"; username = $User; password = "dev-only-$User" }
+        return (Invoke-RestMethod -Method Post "$Keycloak/protocol/openid-connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
+    }
+    if ($script:MfaTokens.ContainsKey($User)) { return $script:MfaTokens[$User] }
+    for ($try = 0; ; $try++) {
+        $body = @{ grant_type = "password"; client_id = "demo-cli-mfa"; username = $User; password = "dev-only-$User"; totp = (Get-DevTotp $User) }
+        try {
+            $script:MfaTokens[$User] = (Invoke-RestMethod -Method Post "$Keycloak/protocol/openid-connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
+            return $script:MfaTokens[$User]
+        } catch {
+            if ($try -ge 1) { throw }
+            Start-Sleep -Seconds (31 - ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() % 30))
+        }
+    }
+}
+
+function Get-DelegatedToken([string]$User, [string]$Agent, [switch]$Mfa) {
     $body = @{
         grant_type         = "urn:ietf:params:oauth:grant-type:token-exchange"
         client_id          = $Agent
         client_secret      = $Secrets[$Agent]
-        subject_token      = (Get-UserToken $User)
+        subject_token      = (Get-UserToken $User -Mfa:$Mfa)
         subject_token_type = "urn:ietf:params:oauth:token-type:access_token"
     }
     (Invoke-RestMethod -Method Post "$Sts/connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
@@ -88,6 +118,10 @@ function Add-Result([string]$Label, $r, [string]$Expect, [string]$ExpectShadow) 
     })
 }
 
+function Add-Check([string]$Label, [string]$Got, [string]$Want) {
+    $Results.Add([pscustomobject]@{ Scenario = $Label; Decision = $Got; Expected = $Want; OK = $(if ($Got -eq $Want) { "yes" } else { "NO" }) })
+}
+
 function Invoke-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Expect, [string]$ExpectShadow = "", [hashtable]$Headers = @{}) {
     $body = @{ tool = $Tool; arguments = $Arguments } | ConvertTo-Json -Depth 5
     $Headers["Authorization"] = "Bearer $Token"
@@ -99,7 +133,9 @@ function Invoke-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtab
 Wait-Ready
 $idp = if ($UseDevLogin) { "STS dev login" } else { "Keycloak" }
 Write-Host "Signing users in with $idp and exchanging tokens at the STS ($Sts)..." -ForegroundColor Cyan
-$aliceInvoice = Get-DelegatedToken "alice" "invoice-assistant"
+# alice confirms with her authenticator: invoice-assistant's payments and email are tier 3 and need a recent MFA sign-in.
+$aliceInvoice = Get-DelegatedToken "alice" "invoice-assistant" -Mfa
+$alicePassword = Get-DelegatedToken "alice" "invoice-assistant"   # the same agent after a password-only sign-in
 $bobInvoice   = Get-DelegatedToken "bob"   "invoice-assistant"
 $bobSupport   = Get-DelegatedToken "bob"   "support-copilot"
 $carolSupport = Get-DelegatedToken "carol" "support-copilot"
@@ -116,6 +152,10 @@ Invoke-Decision "alice/invoice-assistant: pay 6,000 (limit 5k)"  $aliceInvoice "
 Invoke-Decision "alice/invoice-assistant: email internal"        $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance $run" } "PermitWithObligations" | Out-Null
 Invoke-Decision "alice/invoice-assistant: email external"        $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance $run" } "RequireApproval" | Out-Null
 Invoke-Decision "alice/invoice-assistant: search KB (not granted)" $aliceInvoice "kb.search"  @{ query = "vpn" } "Deny" | Out-Null
+# Step-up (P2.3): with a password-only sign-in, reading is fine but paying needs MFA (RFC 9470 acr_values, max_age).
+Invoke-Decision "alice (password only): read INV-42"             $alicePassword "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
+$weak = Invoke-Decision "alice (password only): pay 500 on INV-42" $alicePassword "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "RequireStepUp"
+Add-Check "step-up: the decision says which sign-in is needed" "$($weak.stepUp.acr_values) within $($weak.stepUp.max_age) s" "mfa within 600 s"
 # bob (support) through the same agent: the agent may pay, bob may not
 Invoke-Decision "bob/invoice-assistant: pay 100 on INV-42"       $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "Deny" | Out-Null
 # support-copilot (delegated, tier 2)
@@ -181,9 +221,6 @@ Invoke-Tool "proxy: tool with no HTTP route"             POST "/tools/payments" 
 
 # Through the gateway MCP proxy: agents connect to one MCP endpoint and see only registered, pin-verified
 # tools they may use. Calls are decided, obligations met, and forwarded with a tool token.
-function Add-Check([string]$Label, [string]$Got, [string]$Want) {
-    $Results.Add([pscustomobject]@{ Scenario = $Label; Decision = $Got; Expected = $Want; OK = $(if ($Got -eq $Want) { "yes" } else { "NO" }) })
-}
 $script:rpcId = 100
 function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key, [string]$Run = "") {
     $script:rpcId++
@@ -235,6 +272,8 @@ Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice
 Invoke-McpTool "mcp: bob pays via invoice-assistant"               $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "demo-pay-3-$run" "access_denied" | Out-Null
 Invoke-McpTool "mcp: alice emails ap@contoso.com"                  $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance $run" } "demo-mail-1-$run" "ok" | Out-Null
 Invoke-McpTool "mcp: alice emails outside contoso.com"             $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance $run" } "demo-mail-2-$run" "approval_required" | Out-Null
+$stepUp = Invoke-McpTool "mcp: alice pays after a password-only sign-in" $alicePassword "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-4-$run" "insufficient_user_authentication"
+Add-Check "mcp: step-up challenge (RFC 9470)" "acr_values=$($stepUp.acr_values) max_age=$($stepUp.max_age)" "acr_values=mfa max_age=600"
 Invoke-McpTool "mcp: unregistered upstream tool export_contacts"   $aliceInvoice "export_contacts" @{} "demo-x-$run" "tool_unavailable" | Out-Null
 
 # Kill switch: stop support-copilot everywhere, then restore it.
@@ -383,8 +422,10 @@ Invoke-McpTool "limits: a new run has its own budget"                    $aliceI
 # exactly that call, used once. Alice is the user the payment is for, so she cannot approve it; bob can.
 if (-not $UseDevLogin) {
     Write-Host "Asking a human to approve a payment ($Approvals)..." -ForegroundColor Cyan
-    function Invoke-Approvals([string]$Method, [string]$Path, [string]$User, $Body = $null) {
-        $args_ = @{ UseBasicParsing = $true; Method = $Method; Uri = "$Approvals$Path"; Headers = @{ Authorization = "Bearer $(Get-UserToken $User)" } }
+    # Approvers sign in with their authenticator: approving a tier-3 call needs MFA from the last 10 minutes (P2.3).
+    function Invoke-Approvals([string]$Method, [string]$Path, [string]$User, $Body = $null, [switch]$PasswordOnly) {
+        $token = if ($PasswordOnly) { Get-UserToken $User } else { Get-UserToken $User -Mfa }
+        $args_ = @{ UseBasicParsing = $true; Method = $Method; Uri = "$Approvals$Path"; Headers = @{ Authorization = "Bearer $token" } }
         if ($Method -ne "Get") { $args_.ContentType = "application/json"; $args_.Body = $(if ($null -ne $Body) { $Body | ConvertTo-Json } else { "{}" }) }
         try { $r = Invoke-WebRequest @args_; return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = ($r.Content | ConvertFrom-Json) } }
         catch {
@@ -406,6 +447,8 @@ if (-not $UseDevLogin) {
     $inbox = Invoke-Approvals Get "/v1/approvals?status=Pending" "bob"
     $item = @($inbox.Body | Where-Object { $_.id -eq $id })[0]
     Add-Check "approval: in bob's inbox, which he may decide" "$($item.canDecide)" "True"
+    $weakApprove = Invoke-Approvals Post "/v1/approvals/$($id):approve" "bob" @{ note = "INV-42 checked" } -PasswordOnly
+    Add-Check "approval: bob approves after a password-only sign-in" "$($weakApprove.Status) $($weakApprove.Body.code) $($weakApprove.Body.acr_values)" "401 insufficient_user_authentication mfa"
     $ok = Invoke-Approvals Post "/v1/approvals/$($id):approve" "bob" @{ note = "INV-42 checked" }
     Add-Check "approval: bob approves" $ok.Body.status "Approved"
 

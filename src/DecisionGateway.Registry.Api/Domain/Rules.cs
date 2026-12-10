@@ -63,9 +63,13 @@ public static class Rules
         if (before.Http != after.Http) reasons.Add("HTTP binding changed");
         if (ApprovalLoosened(before.Approval, after.Approval)) reasons.Add("approval policy loosened (approvers changed or waits longer)");
         if (ToolLimitsLoosened(before, after)) reasons.Add("limits raised, removed or made cheaper");
+        if (StepUpLoosened(StepUpPolicy.Effective(before), StepUpPolicy.Effective(after))) reasons.Add("step-up turned off, weakened or allowed an older sign-in");
         if (before.Mcp != after.Mcp) reasons.Add(before.Mcp?.Pin != after.Mcp?.Pin ? "MCP pin changed" : "MCP binding changed");
         return [.. reasons];
     }
+
+    private static bool StepUpLoosened(StepUpPolicy a, StepUpPolicy b) =>
+        a.Required && (!b.Required || AuthStrength.Rank(b.Acr) < AuthStrength.Rank(a.Acr) || b.MaxAgeSeconds > a.MaxAgeSeconds);
 
     /// <summary>Who may approve is a security decision: any change of approvers, or a longer wait, needs review.</summary>
     private static bool ApprovalLoosened(ApprovalPolicy? a, ApprovalPolicy? b)

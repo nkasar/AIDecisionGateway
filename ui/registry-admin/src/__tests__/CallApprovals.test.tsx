@@ -14,15 +14,15 @@ const pending: CallApproval = {
   canDecide: true
 };
 
-function renderCard(approval: CallApproval, decide = vi.fn().mockResolvedValue({ ...approval, status: "Approved" })) {
+function renderCard(approval: CallApproval, decide = vi.fn().mockResolvedValue({ ...approval, status: "Approved" }), stepUp = vi.fn()) {
   const onDone = vi.fn();
   const api = { decide } as unknown as ApprovalsApi;
   render(
-    <SessionContext.Provider value={{ api: {} as RegistryApi, approvals: api, me: null, notify: () => {} }}>
+    <SessionContext.Provider value={{ api: {} as RegistryApi, approvals: api, me: null, notify: () => {}, stepUp }}>
       <ApprovalCard approval={approval} api={api} onDone={onDone} />
     </SessionContext.Provider>
   );
-  return { decide, onDone };
+  return { decide, onDone, stepUp };
 }
 
 describe("ApprovalCard", () => {
@@ -47,6 +47,16 @@ describe("ApprovalCard", () => {
     expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
     expect(screen.getByRole("note")).toHaveTextContent("someone else must decide it");
+  });
+
+  it("asks for a fresh MFA sign-in before approving a tier-3 call, but still lets you reject", () => {
+    const { decide, stepUp } = renderCard({ ...pending, stepUpToApprove: true });
+    expect(screen.getByRole("note")).toHaveTextContent("authenticator code from the last 10 minutes");
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in again to approve" }));
+    expect(stepUp).toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
   });
 
   it("offers no decision once the request is decided", () => {

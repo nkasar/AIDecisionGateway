@@ -45,6 +45,15 @@ public sealed class GatewayAgentOptions
     /// A detected loop is never retried. Null (default): the model gets <c>limit_exceeded</c> with <c>retryAfter</c>.
     /// </summary>
     public TimeSpan? LimitWait { get; set; }
+
+    /// <summary>
+    /// Opt-in: signs the user in again when a call needs step-up (RFC 9470), e.g. by asking for their MFA code or
+    /// sending them through the identity provider with the challenge's <c>acr_values</c> and <c>max_age</c>.
+    /// Return true once the <see cref="ISubjectTokenSource"/> gives the new, stronger user token: the SDK then
+    /// exchanges it for a new gateway token and tries the same call once more. Null (default): the model gets
+    /// <c>step_up_required</c> with the challenge.
+    /// </summary>
+    public Func<DecisionGateway.Abstractions.StepUpChallenge, CancellationToken, Task<bool>>? StepUp { get; set; }
 }
 
 /// <summary>

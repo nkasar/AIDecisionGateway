@@ -72,6 +72,10 @@ public sealed record DecisionResponse
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ApprovalId { get; init; }
 
+    /// <summary>Set with <see cref="DecisionOutcome.RequireStepUp"/>: how the user must sign in again (RFC 9470).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StepUpChallenge? StepUp { get; init; }
+
     /// <summary>Set with a BUDGET.* or LOOP.* deny when waiting helps: seconds until the call could succeed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? RetryAfterSeconds { get; init; }

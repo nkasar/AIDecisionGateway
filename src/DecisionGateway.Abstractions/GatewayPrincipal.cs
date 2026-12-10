@@ -7,13 +7,17 @@ namespace DecisionGateway.Abstractions;
 /// <param name="Subject">Token <c>sub</c>: the user (delegated) or the agent (autonomous).</param>
 /// <param name="Actors">The <c>act</c> chain, current actor first (RFC 8693). Empty for autonomous agents.</param>
 /// <param name="Groups">The user's groups from the identity provider (token <c>groups</c> claim), e.g. <c>finance</c>.</param>
+/// <param name="Acr">How strongly the user signed in (<c>pwd</c> or <c>mfa</c>), as the STS mapped it. Null when unknown.</param>
+/// <param name="AuthTime">When the user signed in (token <c>auth_time</c>). Null when unknown.</param>
 public sealed record GatewayPrincipal(
     string Subject,
     IReadOnlyList<string> Actors,
     string TenantId,
     IReadOnlySet<string> Scopes,
     string? TaskId = null,
-    IReadOnlyList<string>? Groups = null)
+    IReadOnlyList<string>? Groups = null,
+    string? Acr = null,
+    DateTimeOffset? AuthTime = null)
 {
     /// <summary>Most groups taken from one token; OpenFGA limits contextual tuples per check.</summary>
     public const int MaxGroups = 20;

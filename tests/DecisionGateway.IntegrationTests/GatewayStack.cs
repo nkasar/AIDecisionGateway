@@ -113,14 +113,36 @@ public sealed class GatewayStack : IAsyncLifetime
 
     // ---- Tokens ----------------------------------------------------------------------------------
 
-    /// <summary>DEVELOPMENT ONLY: Keycloak password grant through the 'demo-cli' client, throwaway users.</summary>
-    public async Task<string> UserTokenAsync(string user)
+    private readonly Dictionary<string, string> _mfaTokens = [];
+    private readonly SemaphoreSlim _mfaLock = new(1, 1);
+
+    /// <summary>
+    /// DEVELOPMENT ONLY: Keycloak password grant for the throwaway users. With <paramref name="mfa"/>, through 'demo-cli-mfa'
+    /// with the user's seeded TOTP code (amr pwd, otp); otherwise 'demo-cli', password only (amr pwd).
+    /// Keycloak accepts each TOTP code once, so MFA tokens are reused across tests (they live 10 minutes).
+    /// </summary>
+    public async Task<string> UserTokenAsync(string user, bool mfa = false)
     {
-        using var resp = await _http.PostAsync($"{RealmUrl}/protocol/openid-connect/token", new FormUrlEncodedContent(new Dictionary<string, string>
+        if (!mfa) return await PasswordGrantAsync(user, "demo-cli", null);
+        await _mfaLock.WaitAsync();
+        try
         {
-            ["grant_type"] = "password", ["client_id"] = "demo-cli", ["username"] = user, ["password"] = $"dev-only-{user}"
-        }));
-        resp.EnsureSuccessStatusCode();
+            if (!_mfaTokens.TryGetValue(user, out var token))
+                _mfaTokens[user] = token = await PasswordGrantAsync(user, "demo-cli-mfa", DevTotp.Code($"dev-only-totp-{user}-not-a-secret", DateTimeOffset.UtcNow));
+            return token;
+        }
+        finally { _mfaLock.Release(); }
+    }
+
+    private async Task<string> PasswordGrantAsync(string user, string client, string? totp)
+    {
+        var form = new Dictionary<string, string>
+        {
+            ["grant_type"] = "password", ["client_id"] = client, ["username"] = user, ["password"] = $"dev-only-{user}"
+        };
+        if (totp is not null) form["totp"] = totp;
+        using var resp = await _http.PostAsync($"{RealmUrl}/protocol/openid-connect/token", new FormUrlEncodedContent(form));
+        if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"Sign-in failed for {user} via {client}: {await resp.Content.ReadAsStringAsync()}");
         return (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("access_token").GetString()!;
     }
 
@@ -137,7 +159,7 @@ public sealed class GatewayStack : IAsyncLifetime
         return (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("access_token").GetString()!;
     }
 
-    public async Task<string> DelegatedTokenAsync(string user, string agent) => await ExchangeAsync(await UserTokenAsync(user), agent);
+    public async Task<string> DelegatedTokenAsync(string user, string agent, bool mfa = false) => await ExchangeAsync(await UserTokenAsync(user, mfa), agent);
 
     public async Task<string> AgentTokenAsync(string agent)
     {

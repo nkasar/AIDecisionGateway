@@ -20,24 +20,34 @@ public sealed class ApprovalServiceOptions
     public int MaxPendingMinutes { get; set; } = 7 * 24 * 60;
 
     public bool MigrateOnStartup { get; set; } = true;
+
+    /// <summary>
+    /// Approving a call to a tool of this tier or higher needs an MFA sign-in by the approver within
+    /// <see cref="ApproverStepUpMaxAgeSeconds"/> (P2.3). Rejecting never does. Set above 3 to turn it off.
+    /// </summary>
+    public int ApproverStepUpTier { get; set; } = 3;
+    public int ApproverStepUpMaxAgeSeconds { get; set; } = 600;
 }
 
 /// <summary>A refused approval operation, returned as RFC 9457 problem details.</summary>
-public sealed class ApprovalException(int status, string code, string message) : Exception(message)
+public sealed class ApprovalException(int status, string code, string message, StepUpChallenge? challenge = null) : Exception(message)
 {
     public int Status { get; } = status;
     public string Code { get; } = code;
+
+    /// <summary>Set with 401 <c>insufficient_user_authentication</c>: how the approver must sign in again (RFC 9470).</summary>
+    public StepUpChallenge? Challenge { get; } = challenge;
     public static ApprovalException NotFound(string id) => new(404, "NOT_FOUND", $"Approval '{id}' was not found.");
 }
 
-/// <summary>A signed-in person, as the approval rules see them.</summary>
-public sealed record Approver(string Actor, IReadOnlySet<string> Roles, IReadOnlySet<string> Groups);
+/// <summary>A signed-in person, as the approval rules see them, with how strongly (pwd or mfa) and when they signed in.</summary>
+public sealed record Approver(string Actor, IReadOnlySet<string> Roles, IReadOnlySet<string> Groups, string? Acr = null, DateTimeOffset? AuthTime = null);
 
 public sealed record ApprovalView(
     string Id, ApprovalStatus Status, string Summary, string Subject, string[] Actors, string Agent, string? AgentOwner,
     string Tool, int RiskTier, JsonElement Arguments, string ArgumentsHash, string? Resource, JsonElement Reasons,
     string[] Approvers, string DecisionId, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, string? DecidedBy,
-    DateTimeOffset? DecidedAt, string? Note, DateTimeOffset? UsedAt, bool CanDecide, string? WhyNot);
+    DateTimeOffset? DecidedAt, string? Note, DateTimeOffset? UsedAt, bool CanDecide, string? WhyNot, bool StepUpToApprove = false);
 
 public sealed record CreatedApproval(string Id, ApprovalStatus Status, DateTimeOffset ExpiresAt, bool Existing);
 
@@ -159,6 +169,9 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         if (Effective(row) != ApprovalStatus.Pending)
             throw new ApprovalException(409, "NOT_PENDING", $"Approval '{id}' is {Effective(row)}; only a pending request can be decided.");
         if (WhyNot(row, who) is { } why) throw new ApprovalException(403, why.Code, why.Message);
+        if (approve && NeedsStepUp(row, who) is { } challenge)
+            throw new ApprovalException(401, "insufficient_user_authentication",
+                $"Approving a tier-{row.RiskTier} call needs an MFA sign-in within the last {challenge.MaxAge / 60} minutes: sign in again, then approve.", challenge);
 
         var now = Now();
         row.DecidedBy = who.Actor;
@@ -232,6 +245,14 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         return null;
     }
 
+    /// <summary>The sign-in the approver still needs before approving this request; null when they have it.</summary>
+    internal StepUpChallenge? NeedsStepUp(ApprovalRow row, Approver who)
+    {
+        if (row.RiskTier < _o.ApproverStepUpTier) return null;
+        var policy = new StepUpPolicy { Acr = AuthStrength.Mfa, MaxAgeSeconds = _o.ApproverStepUpMaxAgeSeconds };
+        return AuthStrength.Meets(who.Acr, who.AuthTime, policy, clock.GetUtcNow()) ? null : new StepUpChallenge(policy.Acr, policy.MaxAgeSeconds);
+    }
+
     private static bool Matches(string approver, Approver who) =>
         approver.StartsWith("role:") ? who.Roles.Contains(approver["role:".Length..])
         : approver.StartsWith("group:") && who.Groups.Contains(approver["group:".Length..]);
@@ -254,7 +275,8 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         var why = status == ApprovalStatus.Pending ? WhyNot(r, who) : ("NOT_PENDING", $"This request is {status}.");
         return new ApprovalView(r.Id, status, r.Summary, r.Subject, r.Actors, r.Agent, r.AgentOwner, r.Tool, r.RiskTier,
             JsonSerializer.Deserialize<JsonElement>(r.Arguments), r.ArgumentsHash, r.Resource, JsonSerializer.Deserialize<JsonElement>(r.Reasons),
-            r.Approvers, r.DecisionId, r.CreatedAt, r.ExpiresAt, r.DecidedBy, r.DecidedAt, r.Note, r.UsedAt, why is null, why?.Message);
+            r.Approvers, r.DecisionId, r.CreatedAt, r.ExpiresAt, r.DecidedBy, r.DecidedAt, r.Note, r.UsedAt, why is null, why?.Message,
+            why is null && NeedsStepUp(r, who) is not null);
     }
 
     /// <summary>Plain language for the approver: who wants what, with which arguments.</summary>

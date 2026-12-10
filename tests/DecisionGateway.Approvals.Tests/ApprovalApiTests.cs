@@ -131,6 +131,41 @@ public sealed class ApprovalApiTests(ApprovalsHost host)
     }
 
     [Fact]
+    public async Task Approving_a_tier_3_call_needs_a_recent_mfa_sign_in_and_rejecting_does_not()
+    {
+        var id = await OpenAsync(Draft());
+        var passwordOnly = host.User("bob", ["gateway.approver"], ["support"], mfa: false);
+
+        var view = await passwordOnly.GetFromJsonAsync<JsonElement>($"/v1/approvals/{id}", Ct);
+        Assert.True(view.GetProperty("canDecide").GetBoolean());
+        Assert.True(view.GetProperty("stepUpToApprove").GetBoolean());
+
+        var refused = await Decide(passwordOnly, id, "approve");
+        var problem = await Problem(refused, HttpStatusCode.Unauthorized);
+        Assert.Equal(("insufficient_user_authentication", "mfa", 600),
+            (problem.GetProperty("code").GetString(), problem.GetProperty("acr_values").GetString(), problem.GetProperty("max_age").GetInt32()));
+        Assert.Contains("acr_values=\"mfa\"", refused.Headers.WwwAuthenticate.ToString());
+
+        var stale = host.User("bob", ["gateway.approver"], ["support"], signedInAt: DateTimeOffset.UtcNow.AddMinutes(-11));
+        await Problem(await Decide(stale, id, "approve"), HttpStatusCode.Unauthorized);
+
+        var fresh = host.User("bob", ["gateway.approver"], ["support"]);
+        Assert.False((await fresh.GetFromJsonAsync<JsonElement>($"/v1/approvals/{id}", Ct)).GetProperty("stepUpToApprove").GetBoolean());
+        Assert.Equal(HttpStatusCode.OK, (await Decide(fresh, id, "approve")).StatusCode);
+
+        // Saying no is always safe: a password sign-in may reject.
+        var other = await OpenAsync(Draft());
+        Assert.Equal(HttpStatusCode.OK, (await Decide(passwordOnly, other, "reject")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Lower_tier_calls_can_be_approved_with_a_password_sign_in()
+    {
+        var id = await OpenAsync(Draft() with { Tool = "tickets.create", RiskTier = 2 });
+        Assert.Equal(HttpStatusCode.OK, (await Decide(host.User("bob", ["gateway.approver"], ["support"], mfa: false), id, "approve")).StatusCode);
+    }
+
+    [Fact]
     public async Task An_approved_request_hands_its_grant_only_to_the_same_user_and_agent()
     {
         var id = await OpenAsync(Draft());

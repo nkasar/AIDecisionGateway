@@ -85,7 +85,7 @@ if (opts.EnableDevLogin)
     {
         try
         {
-            var r = tokens.DevLogin(body.Username);
+            var r = tokens.DevLogin(body.Username, body.Mfa);
             return Results.Ok(new { access_token = r.AccessToken, token_type = "Bearer", expires_in = r.ExpiresIn, scope = r.Scope });
         }
         catch (TokenError e)
@@ -114,7 +114,7 @@ static (string? Id, string? Secret) ClientAuth(HttpRequest req, IFormCollection 
     return (form["client_id"], form["client_secret"]);
 }
 
-public sealed record DevLoginRequest(string Username);
+public sealed record DevLoginRequest(string Username, bool Mfa = false);
 
 // Entry point for integration tests (WebApplicationFactory).
 public partial class Program;

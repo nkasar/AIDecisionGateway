@@ -49,6 +49,9 @@ public sealed class TestHarness
     public TimeProvider Clock { get; init; } = TimeProvider.System;
     public InMemoryBudgetStore LocalBudgets { get; } = new();
 
+    /// <summary>Include the StepUp stage. Off by default so other tests don't have to sign their users in with MFA.</summary>
+    public bool StepUp { get; init; }
+
     public DecisionEngine Engine => new(
         [
             new KillSwitchStage(KillSwitch),
@@ -57,6 +60,7 @@ public sealed class TestHarness
             new ScopeStage(),
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
+            .. (StepUp ? new IDecisionStage[] { new StepUpStage() } : []),
             new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),
             new ApprovalStage(Approvals)
         ],

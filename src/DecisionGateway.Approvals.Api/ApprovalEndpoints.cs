@@ -56,8 +56,15 @@ public static class ApprovalEndpoints
         try { await next(http); }
         catch (ApprovalException e) when (!http.Response.HasStarted)
         {
-            await Results.Problem(e.Message, statusCode: e.Status, title: e.Code,
-                extensions: new Dictionary<string, object?> { ["code"] = e.Code }).ExecuteAsync(http);
+            var extensions = new Dictionary<string, object?> { ["code"] = e.Code };
+            if (e.Challenge is { } c)
+            {
+                // RFC 9470: say which sign-in is needed, in the header and the body.
+                extensions["acr_values"] = c.AcrValues;
+                extensions["max_age"] = c.MaxAge;
+                http.Response.Headers.WWWAuthenticate = $"Bearer error=\"insufficient_user_authentication\", acr_values=\"{c.AcrValues}\", max_age={c.MaxAge}";
+            }
+            await Results.Problem(e.Message, statusCode: e.Status, title: e.Code, extensions: extensions).ExecuteAsync(http);
         }
     });
 }

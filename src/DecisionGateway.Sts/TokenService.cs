@@ -101,8 +101,8 @@ public sealed partial class TokenService
         return client;
     }
 
-    /// <summary>Dev-only stand-in for OIDC sign-in: a user token an agent app can exchange.</summary>
-    public TokenResult DevLogin(string username)
+    /// <summary>Dev-only stand-in for OIDC sign-in: a user token an agent app can exchange. <paramref name="mfa"/> pretends a second factor was used.</summary>
+    public TokenResult DevLogin(string username, bool mfa = false)
     {
         var user = _options.Users.FirstOrDefault(u => u.Username == username)
                    ?? throw new TokenError("invalid_request", $"Unknown user '{username}'.");
@@ -112,7 +112,9 @@ public sealed partial class TokenService
             ["sub"] = $"user:{user.Username}",
             ["scope"] = scope,
             ["groups"] = user.Groups.ToArray(),
-            ["tid"] = _options.Tenant
+            ["tid"] = _options.Tenant,
+            ["acr"] = mfa ? AuthStrength.Mfa : AuthStrength.Password,
+            ["auth_time"] = _clock.GetUtcNow().ToUnixTimeSeconds()
         }, _options.UserTokenAudience, scope, Lifetime);
     }
 
@@ -187,6 +189,9 @@ public sealed partial class TokenService
             ["task_id"] = string.IsNullOrWhiteSpace(taskId) ? "task_" + Guid.CreateVersion7().ToString("N")[..12] : taskId
         };
         if (subject.Groups.Count > 0) claims["groups"] = subject.Groups.ToArray();
+        // How and when the user signed in travels with every delegated token, so the PDP can ask for step-up (RFC 9470).
+        if (subject.Acr is not null) claims["acr"] = subject.Acr;
+        if (subject.AuthTime is { } at) claims["auth_time"] = at;
         return Issue(claims, _options.GatewayAudience, scope, Lifetime);
     }
 
@@ -226,13 +231,17 @@ public sealed partial class TokenService
         };
         if (gw.TryGetPayloadValue<JsonElement>("act", out var act)) claims["act"] = act;
         if (gw.TryGetPayloadValue<string>("task_id", out var task)) claims["task_id"] = task;
+        if (gw.TryGetPayloadValue<string>("acr", out var acr)) claims["acr"] = acr;
+        if (gw.TryGetPayloadValue<long>("auth_time", out var authTime)) claims["auth_time"] = authTime;
 
         var max = _options.ToolTokenLifetimeSeconds;
         var ttl = TimeSpan.FromSeconds(Math.Clamp(ttlSeconds ?? max, 5, max));
         return Issue(claims, audience, scope, ttl);
     }
 
-    private sealed record Subject(string Sub, IReadOnlyList<string> Scopes, IReadOnlyList<string> Groups, string Tenant, JsonElement? Act);
+    /// <summary>A validated user token: Acr is the gateway's sign-in level (pwd or mfa), AuthTime when, in Unix seconds.</summary>
+    private sealed record Subject(string Sub, IReadOnlyList<string> Scopes, IReadOnlyList<string> Groups, string Tenant, JsonElement? Act,
+                                  string? Acr = null, long? AuthTime = null);
 
     private async Task<Subject> ValidateSubjectAsync(string? token, string? tokenType)
     {
@@ -252,7 +261,9 @@ public sealed partial class TokenService
                 throw new TokenError("invalid_grant", "Delegation must start from a user.");
             return new Subject(jwt.Subject, ScopesOf(jwt), StringsOf(jwt, "groups"),
                 jwt.TryGetPayloadValue<string>("tid", out var t) ? t : _options.Tenant,
-                jwt.TryGetPayloadValue<JsonElement>("act", out var a) ? a : null);
+                jwt.TryGetPayloadValue<JsonElement>("act", out var a) ? a : null,
+                jwt.TryGetPayloadValue<string>("acr", out var acr) && acr is AuthStrength.Mfa or AuthStrength.Password ? acr : null,
+                jwt.TryGetPayloadValue<long>("auth_time", out var at) ? at : null);
         }
 
         var trusted = _external?.Find(issuer) ?? throw new TokenError("invalid_grant", "subject_token issuer is not trusted.");
@@ -273,8 +284,13 @@ public sealed partial class TokenService
         var username = ext.TryGetPayloadValue<string>(trusted.UsernameClaim, out var u) ? u : null;
         if (string.IsNullOrWhiteSpace(username) || !UsernamePattern().IsMatch(username))
             throw new TokenError("invalid_grant", $"subject_token has no usable '{trusted.UsernameClaim}' claim.");
+        // The provider's acr, or a second factor among its amr methods (Keycloak's password grant reports acr "pwd"
+        // with amr ["pwd","otp"]), maps to the gateway's mfa. No auth_time claim: the token's issue time stands in.
+        var acrLevel = AuthStrength.FromIdp(ext.TryGetPayloadValue<string>("acr", out var idpAcr) ? idpAcr : null,
+            AmrOf(ext), trusted.MfaAcrValues, trusted.MfaMethods);
+        var authTime = ext.TryGetPayloadValue<long>("auth_time", out var extAuth) ? extAuth : new DateTimeOffset(ext.IssuedAt, TimeSpan.Zero).ToUnixTimeSeconds();
         return new Subject($"user:{username}", ScopesOf(ext), StringsOf(ext, trusted.GroupsClaim),
-            trusted.Tenant ?? _options.Tenant, null);
+            trusted.Tenant ?? _options.Tenant, null, acrLevel, authTime);
     }
 
     private TokenValidationParameters OwnParameters(IEnumerable<string> audiences) => new()
@@ -301,6 +317,17 @@ public sealed partial class TokenService
             _ => []
         };
         return values.Select(v => v.TrimStart('/')).Where(v => UsernamePattern().IsMatch(v)).Distinct().ToList();
+    }
+
+    private static List<string> AmrOf(JsonWebToken jwt)
+    {
+        if (!jwt.TryGetPayloadValue<JsonElement>("amr", out var e)) return [];
+        return e.ValueKind switch
+        {
+            JsonValueKind.Array => e.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList(),
+            JsonValueKind.String => [e.GetString()!],
+            _ => []
+        };
     }
 
     private static string Narrow(string? requested, IReadOnlyCollection<string> allowed)

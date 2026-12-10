@@ -111,6 +111,7 @@ public sealed class DecisionEngine(
             DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
             ShadowDecision = shadow,
             ApprovalId = approvalId,
+            StepUp = outcome == DecisionOutcome.RequireStepUp ? ctx.StepUp : null,
             RetryAfterSeconds = RetryAfter(ctx, outcome, reasons)
         };
 

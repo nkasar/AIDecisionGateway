@@ -23,12 +23,25 @@ export function createUserManager(config: Config): UserManager {
   });
 }
 
+const RETURN_KEY = "dg.returnTo";
+
+/**
+ * Step-up (P2.3): a fresh sign-in, so Keycloak asks for the password and the authenticator code again, and the new
+ * token shows an MFA sign-in from just now. The page comes back where it was.
+ */
+export function signInAgain(users: UserManager): Promise<void> {
+  window.sessionStorage.setItem(RETURN_KEY, window.location.hash);
+  return users.signinRedirect({ prompt: "login", max_age: 0 });
+}
+
 /** Finishes a sign-in redirect if this page load is one, then returns the signed-in user (or null). */
 export async function currentUser(users: UserManager): Promise<User | null> {
   const params = new URLSearchParams(window.location.search);
   if (params.has("code") && params.has("state")) {
     const user = await users.signinRedirectCallback();
-    window.history.replaceState({}, "", window.location.pathname + window.location.hash);
+    const back = window.sessionStorage.getItem(RETURN_KEY) ?? window.location.hash;
+    window.sessionStorage.removeItem(RETURN_KEY);
+    window.history.replaceState({}, "", window.location.pathname + back);
     return user;
   }
   const user = await users.getUser();
