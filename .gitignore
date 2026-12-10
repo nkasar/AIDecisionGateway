@@ -1,4 +1,6 @@
 bin/
+# Rust binaries live in src/bin (the Cedar spike sidecar); not build output.
+!engine/cedar/src/bin/
 obj/
 .vs/
 .idea/
