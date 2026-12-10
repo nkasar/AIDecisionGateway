@@ -60,7 +60,7 @@ Every service (STS, PDP, both proxies, the sample tools and MCP servers, the sam
 sample-agent        agent alice/invoice-assistant: pay 500 USD on INV-42
                     └ gateway.tool_call payments.pay
 gateway-mcp-proxy     └ tools/call payments.pay └ gateway.enforce payments.pay
-pdp                       ├ POST /v1/decisions └ gateway.decide └ gateway.stage KillSwitch ... Relationship ... ArgumentRules
+pdp                       ├ POST /v1/decisions └ gateway.decide └ gateway.stage KillSwitch ... Relationship ... ArgumentRules ... Budget ... ApprovalCheck
 openfga                   │                                          └ BatchCheck └ ResolveCheck ...
 sts                       ├ POST /connect/token   (60 s tool token)
 payments-mcp              └ POST /mcp └ tools/call pay_invoice
@@ -95,6 +95,7 @@ agent ──Bearer gateway token──▶ proxy :5300 /tools/invoices/INV-42
 |---|---|
 | Permit / PermitWithObligations | the tool's response, plus `X-Gateway-Decision-Id` |
 | Deny | 403 with reason codes |
+| Over a rate, quota, cost, run or loop limit | 429 `limit_exceeded`, with `retryAfter` when waiting helps |
 | RequireApproval | 202, not executed (approval workflow comes in Phase 2) |
 | RequireStepUp | 401 `insufficient_user_authentication` |
 | side-effecting tool without `Idempotency-Key` | 428 |
@@ -241,6 +242,33 @@ The **sample agent** (`docker compose --profile agent run --rm sample-agent`) ru
 - **Waiting:** the agent waits, a scripted stand-in for bob approves in the inbox, and the agent pays.
 - **Step by step:** alice is refused as her own approver. The app then collects the grant, which is refused for a different amount, works once, and is refused when replayed.
 
+## Limits and loop detection
+
+The `Budget` stage (P2.4) limits how much an agent can do. It runs after the authorization stages and before the approval check, and it checks and charges every counter a call touches in one atomic step. If any counter has no room, nothing is charged.
+
+| Limit | Where it is set | Counted per | Refusal |
+|---|---|---|---|
+| Calls a minute (sliding window) | tool `limits.ratePerMinute` (default by tier: 600 / 300 / 60 / 20) | tool, agent and user | `BUDGET.RATE` |
+| | agent `limits.ratePerMinute` | agent | `BUDGET.RATE` |
+| Calls a day and a month (UTC) | tool `limits.dailyQuota`, `monthlyQuota` | tool and user (or autonomous agent) | `BUDGET.QUOTA` |
+| Cost in USD, from the tool's `limits.costUsd` | agent `limits.costPerDayUsd`, `costPerRunUsd` | agent, per day or per run | `BUDGET.COST` |
+| Calls and minutes in one run | agent `limits.maxCallsPerRun`, `maxRunMinutes` | agent and run | `BUDGET.RUN` |
+| The same call again and again | tool `limits.loopMaxRepeats` in `loopWindowSeconds` (default 20 in 60 s) | agent, user, tool and arguments hash | `LOOP.REPEATED` |
+
+How calls are counted:
+- **Rate and loop counters** count every call that reaches the stage.
+- **Quota, cost and run counters** are given back when the call ends up not permitted, for example when it waits for approval or a later stage denies it. They count only calls that run.
+- **A run** is the `Gateway-Run` header, or `_meta["io.decisiongateway/run"]`, or else the token's `task_id`. The SDK sets the header inside `using (GatewayCall.BeginRun()) { ... }`. The agent chooses its run id, so per-run limits stop runaway runs, not a determined caller; the agent-wide and per-day limits do that.
+- A value of 0 means no limit. Raising or removing a limit, or making a call cheaper, sends the tool or agent back to review in the registry.
+
+**Over a limit.** The MCP proxy answers `{"error":"limit_exceeded","reasons":[{"code":"BUDGET.RATE",…}],"retryAfter":42}` as an `isError` result; the HTTP proxy answers 429. `retryAfter` (in seconds) is left out when waiting won't help, such as a run over its budget. The SDK gives the model `limit_exceeded` with guidance: for a loop, stop repeating; otherwise, wait or tell the user. With `GatewayAgentOptions.LimitWait` set, the SDK waits out a short `retryAfter` and tries once more. It never retries a loop.
+
+**Where the counters live.** By default they are kept in the PDP's memory, which is right for one node. With `Gateway__Budget__Provider=Redis` (the durable overlay sets it), every PDP node shares them through one Lua script per call. If Redis is down, tier 0–1 tools fall back to a limiter local to each node, and tier 2–3 tools fail closed (`BUDGET.UNAVAILABLE`).
+
+**Watching limits.** Refusals are counted in the `gateway.budget.refusals` metric. A counter passing 80% of its limit adds to `gateway.budget.soft_limit` and logs a warning naming the agent's owner. Both show in the Aspire dashboard.
+
+The demo sends the same email four times (the fourth is refused as `LOOP.REPEATED`, with `retryAfter`), and runs a run out of its 0.25 USD budget at 0.05 USD an email (`BUDGET.COST`, no `retryAfter`). A new run then has its own budget. The sample agent does the same through the SDK with `GatewayCall.BeginRun`.
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -249,7 +277,7 @@ docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build -d
 docker compose -f docker-compose.yml -f docker-compose.durable.yml down      # add -v to delete the data volume
 ```
 
-This also keeps audit records and OpenFGA data in PostgreSQL (the registry always does), stores the kill switch in Redis, and uses Redis as the second-level cache.
+This also keeps audit records and OpenFGA data in PostgreSQL (the registry always does), stores the kill switch and the limit counters in Redis, and uses Redis as the second-level cache.
 
 ## Storage and caching options
 
@@ -257,6 +285,7 @@ This also keeps audit records and OpenFGA data in PostgreSQL (the registry alway
 |---|---|---|
 | `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` |
 | `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`) | `InMemory` |
+| `Gateway__Budget__Provider` | `InMemory` (single node) · `Redis` (shared counters, needs `ConnectionStrings__redis`) | `InMemory` |
 | `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 | unset |
 | `Gateway__OpenFga__CacheSeconds` | TTL for cached FGA results | `30` |
 | `Gateway__KillSwitch__CacheSeconds` | How long a node reuses its Redis kill-switch snapshot | `1` |
@@ -282,7 +311,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-112 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed).
+132 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`).
 
 Integration tests need Docker:
 
@@ -290,7 +319,7 @@ Integration tests need Docker:
 dotnet test --project tests/DecisionGateway.IntegrationTests
 ```
 
-They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain. About 40 seconds, most of it Keycloak starting.
+They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
 
 ```powershell
 dotnet test --project tests/DecisionGateway.Registry.Tests

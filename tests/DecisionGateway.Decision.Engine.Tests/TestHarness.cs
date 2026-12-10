@@ -45,6 +45,9 @@ public sealed class TestHarness
     public IRegistry Registry { get; init; } = LoadRegistry();
     public DecisionMetrics? Metrics { get; init; }
     public IApprovalGateway? Approvals { get; init; }
+    public IBudgetStore Budgets { get; init; } = new InMemoryBudgetStore();
+    public TimeProvider Clock { get; init; } = TimeProvider.System;
+    public InMemoryBudgetStore LocalBudgets { get; } = new();
 
     public DecisionEngine Engine => new(
         [
@@ -54,9 +57,10 @@ public sealed class TestHarness
             new ScopeStage(),
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
+            new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),
             new ApprovalStage(Approvals)
         ],
-        Audit, TimeProvider.System, NullLogger<DecisionEngine>.Instance, Metrics, Approvals);
+        Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals);
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
     public static IRegistry LoadRegistry(Func<AgentDescriptor, AgentDescriptor>? agent = null, Func<ToolDescriptor, ToolDescriptor>? tool = null)

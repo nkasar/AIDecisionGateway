@@ -17,8 +17,15 @@ public sealed record EnforcementResult(bool Forward, int StatusCode, object? Bod
     public string? Error { get; init; }
 
     public static EnforcementResult Stop(int status, string error, string message, DecisionResponse? decision = null) =>
-        new(false, status, new { error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons, approvalId = decision?.ApprovalId }, null, decision)
+        new(false, status, new
+        {
+            error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons,
+            approvalId = decision?.ApprovalId, retryAfter = decision?.RetryAfterSeconds
+        }, null, decision)
         { Error = error };
+
+    /// <summary>Refusal code for a call stopped by a rate, quota, cost, run or loop limit.</summary>
+    public const string LimitExceeded = "limit_exceeded";
 }
 
 public static partial class Obligations
@@ -74,6 +81,9 @@ public static class Outcomes
             "This call needs human approval; it was not executed.", d),
         DecisionOutcome.RequireStepUp => EnforcementResult.Stop(StatusCodes.Status401Unauthorized, "insufficient_user_authentication",
             "The user must re-authenticate before this call.", d),
+        // Over a limit: 429, and retryAfter (seconds) in the body when waiting helps.
+        _ when d.Reasons.Count > 0 && BudgetCodes.IsBudget(d.Reasons[0].Code) && d.Reasons[0].Code != BudgetCodes.Unavailable =>
+            EnforcementResult.Stop(StatusCodes.Status429TooManyRequests, EnforcementResult.LimitExceeded, d.Reasons[0].Message, d),
         _ => EnforcementResult.Stop(StatusCodes.Status403Forbidden, "access_denied", d.Reasons.FirstOrDefault()?.Message ?? "Denied.", d)
     };
 }

@@ -18,6 +18,7 @@ public static class ServiceCollectionExtensions
     /// <list type="bullet">
     /// <item><c>Gateway:Audit:Provider</c> = <c>InMemory</c> (default) | <c>Postgres</c> (needs <c>ConnectionStrings:auditdb</c>)</item>
     /// <item><c>Gateway:KillSwitch:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
+    /// <item><c>Gateway:Budget:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
     /// <item>HybridCache always has an in-process L1; Redis becomes its L2 when <c>ConnectionStrings:redis</c> is set.</item>
     /// </list>
     /// </summary>
@@ -72,6 +73,15 @@ public static class ServiceCollectionExtensions
         else
         {
             services.AddSingleton<IKillSwitch, InMemoryKillSwitch>();
+        }
+
+        // ---- Budgets (P2.4) ----  InMemory (default, registered by the engine) | Redis: shared by every PDP node.
+        var budgetProvider = configuration["Gateway:Budget:Provider"] ?? "InMemory";
+        if (budgetProvider.Equals("Redis", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(redisConnection))
+                throw new InvalidOperationException("Gateway:Budget:Provider is Redis but ConnectionStrings:redis is not set.");
+            services.AddSingleton<IBudgetStore, DecisionGateway.Infrastructure.Budgets.RedisBudgetStore>();
         }
         return services;
     }

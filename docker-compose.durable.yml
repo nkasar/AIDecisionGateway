@@ -34,6 +34,7 @@ services:
     environment:
       Gateway__Audit__Provider: Postgres
       Gateway__KillSwitch__Provider: Redis
+      Gateway__Budget__Provider: Redis
       ConnectionStrings__auditdb: Host=postgres;Port=5432;Database=auditdb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable
       ConnectionStrings__redis: redis:6379
     depends_on:

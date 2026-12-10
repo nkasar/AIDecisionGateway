@@ -53,6 +53,24 @@ public sealed class RulesTests
         Assert.Empty(Rules.ToolExpansions(Tool, Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 100 }] }));
     }
 
+    [Fact]
+    public void Raising_removing_or_cheapening_limits_needs_review_and_tightening_does_not()
+    {
+        var limited = Tool with { Limits = new ToolLimits { RatePerMinute = 10, DailyQuota = 5, CostUsd = 0.10m } };
+        Assert.NotEmpty(Rules.ToolExpansions(limited, limited with { Limits = limited.Limits! with { RatePerMinute = 20 } }));
+        Assert.NotEmpty(Rules.ToolExpansions(limited, limited with { Limits = limited.Limits! with { DailyQuota = null } }));
+        Assert.NotEmpty(Rules.ToolExpansions(limited, limited with { Limits = limited.Limits! with { CostUsd = 0.01m } }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Limits = new ToolLimits { LoopMaxRepeats = 0 } })); // loop detection off
+        Assert.Empty(Rules.ToolExpansions(limited, limited with { Limits = limited.Limits! with { RatePerMinute = 5, MonthlyQuota = 50 } }));
+        Assert.Empty(Rules.ToolExpansions(Tool, Tool with { Limits = new ToolLimits { RatePerMinute = 60 } })); // the tier 2 default, written out
+
+        var agent = Agent with { Limits = new AgentLimits { CostPerRunUsd = 1m, MaxCallsPerRun = 10 } };
+        Assert.NotEmpty(Rules.AgentExpansions(agent, agent with { Limits = agent.Limits! with { MaxCallsPerRun = 0 } }));
+        Assert.NotEmpty(Rules.AgentExpansions(agent, agent with { Limits = null }));
+        Assert.Empty(Rules.AgentExpansions(agent, agent with { Limits = agent.Limits! with { CostPerRunUsd = 0.5m, MaxRunMinutes = 30 } }));
+        Assert.Empty(Rules.AgentExpansions(Agent, agent)); // adding limits
+    }
+
     [Theory]
     [InlineData(LifecycleStatus.Approved, true, LifecycleStatus.PendingReview)]
     [InlineData(LifecycleStatus.Suspended, true, LifecycleStatus.PendingReview)]

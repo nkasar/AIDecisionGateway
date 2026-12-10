@@ -1,0 +1,205 @@
+using System.Globalization;
+using DecisionGateway.Abstractions;
+using Microsoft.Extensions.Logging;
+
+namespace DecisionGateway.Decision.Engine;
+
+/// <summary>
+/// Stage 7: rate limits, quotas, cost budgets, run limits and loop detection (P2.4). Every counter a call touches is
+/// checked and charged in one atomic step. Rate and loop counters count every attempt that gets this far; quota,
+/// cost and run-call counters are given back when the call ends up not permitted (denied later, or waiting for approval).
+/// If the budget store fails, tier 0–1 tools fall back to a limiter local to this node, and tier 2–3 tools fail closed.
+/// </summary>
+public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger, DecisionMetrics? metrics = null, InMemoryBudgetStore? fallback = null) : IDecisionStage
+{
+    /// <summary>Share of a limit at which the agent's owner is warned (metric and log), once per window.</summary>
+    public const double SoftLimitShare = 0.8;
+
+    private const long MicroUsd = 1_000_000;
+    private const int RunStateHours = 24;
+    private readonly InMemoryBudgetStore _local = fallback ?? new();
+
+    public string Name => "Budget";
+    public int Order => 700;
+
+    public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        var counters = BuildCounters(ctx);
+        if (counters.Count == 0) return StageResult.Ok("no limits apply");
+
+        var active = store;
+        BudgetResult result;
+        try
+        {
+            result = await store.TryConsumeAsync(counters, ctx.Now, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (ctx.Tool!.RiskTier >= 2)
+            {
+                logger.LogError(ex, "Budget store failed; failing closed for tier {Tier} tool {Tool}", ctx.Tool.RiskTier, ctx.Tool.Id);
+                return StageResult.Deny(BudgetCodes.Unavailable, "Limits can't be checked right now; failing closed for a tier 2+ tool.");
+            }
+            logger.LogWarning(ex, "Budget store failed; using this node's local limiter for {Tool}", ctx.Tool.Id);
+            active = _local;
+            result = await _local.TryConsumeAsync(counters, ctx.Now, ct);
+        }
+
+        if (result.Exceeded is { } over)
+        {
+            ctx.RetryAt = over.RetryAt;
+            metrics?.BudgetRefused(over.Code, ctx.Tool!, ctx.Agent);
+            return StageResult.Deny(over.Code, over.Label ?? $"Limit reached ({over.Code}).");
+        }
+
+        var refundable = counters.Where(c => c.Refundable).ToArray();
+        if (refundable.Length > 0)
+            ctx.BudgetRefund = token => active.ReleaseAsync(refundable, token);
+
+        for (var i = 0; i < counters.Count; i++)
+        {
+            var c = counters[i];
+            if (c.Kind != CounterKind.Window || c.Limit <= 0) continue;
+            var threshold = c.Limit * SoftLimitShare;
+            var used = result.Used[i];
+            if (used - c.Amount < threshold && used >= threshold)
+            {
+                metrics?.BudgetSoftLimit(c.Code, ctx.Tool!, ctx.Agent);
+                logger.LogWarning("Soft limit: {Code} at {Used} of {Limit} for {Agent} (owner {Owner}) on {Tool}: {What}",
+                    c.Code, used, c.Limit, ctx.Agent?.Id, ctx.Agent?.Owner, ctx.Tool!.Id, c.Label);
+            }
+        }
+        return StageResult.Ok($"{counters.Count} limits checked");
+    }
+
+    /// <summary>The counters for one call, from the tool's effective limits and the agent's limits.</summary>
+    internal static List<BudgetCounter> BuildCounters(DecisionContext ctx)
+    {
+        var list = new List<BudgetCounter>();
+        if (ctx.Tool is not { } tool || ctx.Agent is not { } agentDescriptor) return list;
+        var limits = ToolLimits.Effective(tool);
+        var agentLimits = agentDescriptor.Limits ?? new AgentLimits();
+        var now = ctx.Now;
+        var agent = agentDescriptor.Id;
+        var subject = ctx.Principal.Subject;
+        var who = ctx.Principal.IsDelegated ? $"{agent} for {subject}" : agent;
+        var run = ctx.Request.RunId ?? ctx.Principal.TaskId;
+        var day = now.UtcDateTime.Date;
+        var endOfDay = new DateTimeOffset(day.AddDays(1), TimeSpan.Zero);
+        var month = new DateTimeOffset(day.Year, day.Month, 1, 0, 0, 0, TimeSpan.Zero);
+        var dayKey = day.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        var monthKey = day.ToString("yyyyMM", CultureInfo.InvariantCulture);
+        var runExpires = now.AddHours(RunStateHours);
+
+        if (limits.RatePerMinute is > 0 and var rate)
+            list.Add(Sliding($"rate:{tool.Id}:{agent}:{subject}", 60, rate, now, BudgetCodes.Rate,
+                $"Rate limit: {who} may call {tool.Id} at most {rate} times a minute."));
+        if (agentLimits.RatePerMinute is > 0 and var agentRate)
+            list.Add(Sliding($"arate:{agent}", 60, agentRate, now, BudgetCodes.Rate,
+                $"Rate limit: {agent} may make at most {agentRate} tool calls a minute."));
+        if (limits.LoopMaxRepeats is > 0 and var repeats && limits.LoopWindowSeconds is > 0 and var window)
+            list.Add(Sliding($"loop:{agent}:{subject}:{tool.Id}:{CanonicalJson.Hash(ctx.Request.Arguments)}", window, repeats, now, BudgetCodes.Loop,
+                $"Loop detected: {who} made the same {tool.Id} call more than {repeats} times in {window} seconds."));
+        if (limits.DailyQuota is > 0 and var daily)
+            list.Add(new BudgetCounter($"qd:{tool.Id}:{subject}:{dayKey}", BudgetCodes.Quota, daily, 1, endOfDay, Refundable: true,
+                Label: $"Daily quota: {subject} may use {tool.Id} {daily} times a day (UTC).") { RetryAt = endOfDay });
+        if (limits.MonthlyQuota is > 0 and var monthly)
+            list.Add(new BudgetCounter($"qm:{tool.Id}:{subject}:{monthKey}", BudgetCodes.Quota, monthly, 1, month.AddMonths(1), Refundable: true,
+                Label: $"Monthly quota: {subject} may use {tool.Id} {monthly} times a month.") { RetryAt = month.AddMonths(1) });
+
+        var cost = (long)Math.Round((limits.CostUsd ?? 0) * MicroUsd);
+        if (cost > 0 && agentLimits.CostPerDayUsd is > 0 and var perDay)
+            list.Add(new BudgetCounter($"cday:{agent}:{dayKey}", BudgetCodes.Cost, (long)(perDay * MicroUsd), cost, endOfDay, Refundable: true,
+                Label: $"Cost budget: {agent} may spend {Usd(perDay)} a day; this call costs {Usd(limits.CostUsd!.Value)}.") { RetryAt = endOfDay });
+
+        if (run is not null)
+        {
+            if (cost > 0 && agentLimits.CostPerRunUsd is > 0 and var perRun)
+                list.Add(new BudgetCounter($"crun:{agent}:{run}", BudgetCodes.Cost, (long)(perRun * MicroUsd), cost, runExpires, Refundable: true,
+                    Label: $"Cost budget: {agent} may spend {Usd(perRun)} in one run; this call costs {Usd(limits.CostUsd!.Value)}."));
+            if (agentLimits.MaxCallsPerRun is > 0 and var calls)
+                list.Add(new BudgetCounter($"rcalls:{agent}:{run}", BudgetCodes.Run, calls, 1, runExpires, Refundable: true,
+                    Label: $"Run limit: {agent} may make {calls} tool calls in one run."));
+            if (agentLimits.MaxRunMinutes is > 0 and var minutes)
+                list.Add(new BudgetCounter($"rstart:{agent}:{run}", BudgetCodes.Run, minutes * 60_000L, 0, runExpires.AddMinutes(minutes), Refundable: false,
+                    CounterKind.Deadline, Label: $"Run limit: a run of {agent} may last {minutes} minutes."));
+        }
+        return list;
+    }
+
+    /// <summary>A sliding window approximated from fixed windows: all of the current one plus the overlapping share of the previous one.</summary>
+    private static BudgetCounter Sliding(string key, int windowSeconds, long limit, DateTimeOffset now, string code, string label)
+    {
+        var seconds = now.ToUnixTimeMilliseconds() / 1000.0;
+        var index = (long)Math.Floor(seconds / windowSeconds);
+        var end = DateTimeOffset.FromUnixTimeSeconds((index + 1) * windowSeconds);
+        var weight = 1 - (seconds - index * windowSeconds) / windowSeconds;
+        return new BudgetCounter($"{key}:{index}", code, limit, 1, end.AddSeconds(windowSeconds), Refundable: false,
+            PreviousKey: $"{key}:{index - 1}", PreviousWeight: weight, Label: label) { RetryAt = end };
+    }
+
+    private static string Usd(decimal v) => v.ToString("0.00##", CultureInfo.InvariantCulture) + " USD";
+}
+
+/// <summary>Budget counters in this process: for tests, single-node runs, and the fail-open fallback of tier 0–1 tools.</summary>
+public sealed class InMemoryBudgetStore : IBudgetStore
+{
+    private readonly Dictionary<string, (long Value, DateTimeOffset Expires)> _counters = new(StringComparer.Ordinal);
+    private readonly Lock _gate = new();
+    private DateTimeOffset _lastSweep;
+
+    public ValueTask<BudgetResult> TryConsumeAsync(IReadOnlyList<BudgetCounter> counters, DateTimeOffset now, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            Sweep(now);
+            var used = new long[counters.Count];
+            for (var i = 0; i < counters.Count; i++)
+            {
+                var c = counters[i];
+                if (c.Kind == CounterKind.Deadline)
+                {
+                    var start = Get(c.Key, now) is var s and > 0 ? s : now.ToUnixTimeMilliseconds();
+                    var elapsed = now.ToUnixTimeMilliseconds() - start;
+                    if (elapsed > c.Limit) return ValueTask.FromResult(new BudgetResult(c, used));
+                    used[i] = elapsed;
+                    continue;
+                }
+                var current = Get(c.Key, now) + (c.PreviousKey is null ? 0 : (long)Math.Floor(Get(c.PreviousKey, now) * c.PreviousWeight));
+                if (current + c.Amount > c.Limit) return ValueTask.FromResult(new BudgetResult(c, used));
+                used[i] = current + c.Amount;
+            }
+            foreach (var c in counters)
+            {
+                if (c.Kind == CounterKind.Deadline)
+                    _counters[c.Key] = (Get(c.Key, now) is var s and > 0 ? s : now.ToUnixTimeMilliseconds(), c.ExpiresAt);
+                else
+                    _counters[c.Key] = (Get(c.Key, now) + c.Amount, c.ExpiresAt);
+            }
+            return ValueTask.FromResult(new BudgetResult(null, used));
+        }
+    }
+
+    public ValueTask ReleaseAsync(IReadOnlyList<BudgetCounter> counters, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            foreach (var c in counters)
+            {
+                if (!c.Refundable || c.Kind != CounterKind.Window) continue;
+                if (_counters.TryGetValue(c.Key, out var e)) _counters[c.Key] = (Math.Max(0, e.Value - c.Amount), e.Expires);
+            }
+        }
+        return ValueTask.CompletedTask;
+    }
+
+    private long Get(string key, DateTimeOffset now) =>
+        _counters.TryGetValue(key, out var e) && e.Expires > now ? e.Value : 0;
+
+    private void Sweep(DateTimeOffset now)
+    {
+        if (now - _lastSweep < TimeSpan.FromMinutes(1)) return;
+        _lastSweep = now;
+        foreach (var key in _counters.Where(kv => kv.Value.Expires <= now).Select(kv => kv.Key).ToList()) _counters.Remove(key);
+    }
+}

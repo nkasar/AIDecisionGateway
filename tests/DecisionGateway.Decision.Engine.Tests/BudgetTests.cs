@@ -1,0 +1,255 @@
+using System.Text.Json;
+using DecisionGateway.Abstractions;
+using DecisionGateway.Enforcement.Core;
+using DecisionGateway.Sdk;
+using static DecisionGateway.Decision.Engine.Tests.TestHarness;
+
+namespace DecisionGateway.Decision.Engine.Tests;
+
+/// <summary>A clock the test moves by hand.</summary>
+public sealed class ManualClock(DateTimeOffset start) : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = start;
+    public override DateTimeOffset GetUtcNow() => Now;
+    public void Advance(TimeSpan by) => Now += by;
+}
+
+/// <summary>A budget store that is down.</summary>
+public sealed class FailingBudgetStore : IBudgetStore
+{
+    public ValueTask<BudgetResult> TryConsumeAsync(IReadOnlyList<BudgetCounter> counters, DateTimeOffset now, CancellationToken ct = default) =>
+        throw new TimeoutException("redis down");
+    public ValueTask ReleaseAsync(IReadOnlyList<BudgetCounter> counters, CancellationToken ct = default) => throw new TimeoutException("redis down");
+}
+
+public sealed class BudgetTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+    private static readonly GatewayPrincipal Alice = Delegated("alice", "invoice-assistant", "payments.pay", "invoices.read", "email.send");
+    private static readonly GatewayPrincipal Bot = Autonomous("report-bot", "kb.search", "invoices.read");
+    private static readonly DateTimeOffset Noon = new(2026, 12, 9, 12, 0, 10, TimeSpan.Zero);
+
+    private static DecisionRequest Get(string id) => Call("invoices.get", new { invoiceId = id });
+    private static DecisionRequest Pay(double amount, string id = "INV-42") => Call("payments.pay", new { invoiceId = id, amount, currency = "USD" });
+
+    private static TestHarness With(Func<ToolDescriptor, ToolDescriptor>? tool = null, Func<AgentDescriptor, AgentDescriptor>? agent = null,
+                                    TimeProvider? clock = null, IBudgetStore? store = null) => new()
+    {
+        Registry = LoadRegistry(agent, tool),
+        Clock = clock ?? new ManualClock(Noon),
+        Budgets = store ?? new InMemoryBudgetStore()
+    };
+
+    private static Func<ToolDescriptor, ToolDescriptor> Limit(string id, ToolLimits limits) => t => t.Id == id ? t with { Limits = limits } : t;
+    private static Func<AgentDescriptor, AgentDescriptor> Limit(string id, AgentLimits limits) => a => a.Id == id ? a with { Limits = limits } : a;
+
+    [Fact]
+    public void Tools_get_tier_defaults_and_the_manifest_overrides_them()
+    {
+        Assert.Equal(600, ToolLimits.DefaultsFor(0).RatePerMinute);
+        Assert.Equal(20, ToolLimits.DefaultsFor(3).RatePerMinute);
+        var effective = ToolLimits.Effective(new ToolDescriptor { Id = "x", RiskTier = 3, Limits = new ToolLimits { RatePerMinute = 5, DailyQuota = 2 } });
+        Assert.Equal((5, 2, 20), (effective.RatePerMinute!.Value, effective.DailyQuota!.Value, effective.LoopMaxRepeats!.Value));
+    }
+
+    [Fact]
+    public async Task Over_the_rate_limit_is_refused_with_retry_after_and_other_users_are_not_affected()
+    {
+        var h = With(Limit("invoices.get", new ToolLimits { RatePerMinute = 3 }));
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get($"INV-{i}"), Alice, Ct)).Decision);
+
+        var refused = await h.Engine.DecideAsync(Get("INV-9"), Alice, Ct);
+        Assert.Equal(DecisionOutcome.Deny, refused.Decision);
+        Assert.Equal(BudgetCodes.Rate, refused.Reasons[0].Code);
+        Assert.Equal(50, refused.RetryAfterSeconds); // the minute window ends 50 s after 12:00:10
+        Assert.Contains(refused.Stages, s => s.Stage == "Budget" && s.Result == "deny");
+
+        var bob = Delegated("bob", "invoice-assistant", "invoices.read");
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-9"), bob, Ct)).Decision);
+    }
+
+    [Fact]
+    public async Task The_rate_window_slides_rather_than_resetting_at_the_minute()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 9, 12, 0, 50, TimeSpan.Zero));
+        var h = With(Limit("invoices.get", new ToolLimits { RatePerMinute = 4 }), clock: clock);
+        for (var i = 0; i < 4; i++) await h.Engine.DecideAsync(Get($"INV-{i}"), Alice, Ct);
+
+        clock.Advance(TimeSpan.FromSeconds(15)); // 12:01:05: 3 of the 4 calls (weight 55/60) still count
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-5"), Alice, Ct)).Decision);
+        Assert.Equal(BudgetCodes.Rate, (await h.Engine.DecideAsync(Get("INV-6"), Alice, Ct)).Reasons[0].Code);
+
+        clock.Advance(TimeSpan.FromSeconds(50)); // 12:01:55: none of the 4 old calls still counts, only the 1 new one
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-7"), Alice, Ct)).Decision);
+    }
+
+    [Fact]
+    public async Task The_same_call_repeated_too_often_is_a_loop_but_different_arguments_are_not()
+    {
+        var h = With(Limit("invoices.get", new ToolLimits { LoopMaxRepeats = 3, LoopWindowSeconds = 60 }));
+        for (var i = 0; i < 3; i++) await h.Engine.DecideAsync(Get("INV-42"), Alice, Ct);
+
+        var loop = await h.Engine.DecideAsync(Get("INV-42"), Alice, Ct);
+        Assert.Equal(BudgetCodes.Loop, loop.Reasons[0].Code);
+        Assert.Contains("same invoices.get call", loop.Reasons[0].Message);
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-43"), Alice, Ct)).Decision);
+    }
+
+    [Fact]
+    public async Task Quota_is_only_spent_by_permitted_calls()
+    {
+        var h = With(Limit("payments.pay", new ToolLimits { DailyQuota = 1, LoopMaxRepeats = 0 }));
+
+        // Needs approval: not executed, so the quota is given back.
+        Assert.Equal(DecisionOutcome.RequireApproval, (await h.Engine.DecideAsync(Pay(2500), Alice, Ct)).Decision);
+        // Denied by FGA, before the Budget stage: never charged.
+        h.Fga.Deny.Add("user:alice can_pay invoice:INV-7");
+        Assert.Equal(DecisionOutcome.Deny, (await h.Engine.DecideAsync(Pay(100, "INV-7"), Alice, Ct)).Decision);
+
+        Assert.Equal(DecisionOutcome.PermitWithObligations, (await h.Engine.DecideAsync(Pay(100), Alice, Ct)).Decision);
+        var second = await h.Engine.DecideAsync(Pay(200), Alice, Ct);
+        Assert.Equal(BudgetCodes.Quota, second.Reasons[0].Code);
+        Assert.Equal((int)(Noon.Date.AddDays(1) - Noon.UtcDateTime).TotalSeconds, second.RetryAfterSeconds);
+    }
+
+    [Fact]
+    public async Task A_call_denied_after_the_budget_stage_gets_its_quota_back()
+    {
+        var approvals = new FakeApprovals();
+        var h = new TestHarness
+        {
+            Registry = LoadRegistry(tool: Limit("payments.pay", new ToolLimits { DailyQuota = 1 })),
+            Clock = new ManualClock(Noon),
+            Approvals = approvals
+        };
+        // A forged grant is refused by the approval check, which runs after Budget.
+        var bad = await h.Engine.DecideAsync(Pay(2500) with { Approval = "not-a-grant" }, Alice, Ct);
+        Assert.Equal("APPROVAL.INVALID_GRANT", bad.Reasons[0].Code);
+        Assert.Equal(DecisionOutcome.PermitWithObligations, (await h.Engine.DecideAsync(Pay(100), Alice, Ct)).Decision);
+    }
+
+    [Fact]
+    public async Task Cost_per_run_stops_a_run_and_a_new_run_starts_fresh()
+    {
+        var h = With(Limit("invoices.get", new ToolLimits { CostUsd = 0.40m }),
+                     Limit("invoice-assistant", new AgentLimits { CostPerRunUsd = 1.00m }));
+        var run1 = Get("INV-1") with { RunId = "run-1" };
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(run1, Alice, Ct)).Decision);
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(run1 with { Arguments = Get("INV-2").Arguments }, Alice, Ct)).Decision);
+
+        var third = await h.Engine.DecideAsync(run1 with { Arguments = Get("INV-3").Arguments }, Alice, Ct);
+        Assert.Equal(BudgetCodes.Cost, third.Reasons[0].Code);
+        Assert.Contains("1.00 USD in one run", third.Reasons[0].Message);
+        Assert.Null(third.RetryAfterSeconds); // waiting won't help this run
+
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-3") with { RunId = "run-2" }, Alice, Ct)).Decision);
+    }
+
+    [Fact]
+    public async Task Cost_per_day_counts_across_runs_for_the_agent()
+    {
+        var h = With(Limit("invoices.get", new ToolLimits { CostUsd = 1m }),
+                     Limit("invoice-assistant", new AgentLimits { CostPerDayUsd = 2m }));
+        await h.Engine.DecideAsync(Get("INV-1") with { RunId = "a" }, Alice, Ct);
+        await h.Engine.DecideAsync(Get("INV-2") with { RunId = "b" }, Delegated("bob", "invoice-assistant", "invoices.read"), Ct);
+        var third = await h.Engine.DecideAsync(Get("INV-3") with { RunId = "c" }, Alice, Ct);
+        Assert.Equal(BudgetCodes.Cost, third.Reasons[0].Code);
+        Assert.NotNull(third.RetryAfterSeconds);
+    }
+
+    [Fact]
+    public async Task Runs_are_limited_in_calls_and_minutes()
+    {
+        var clock = new ManualClock(Noon);
+        var h = With(agent: Limit("invoice-assistant", new AgentLimits { MaxCallsPerRun = 2, MaxRunMinutes = 5 }), clock: clock);
+        // Without a run id in the request, the token's task id is the run.
+        var task = Alice with { TaskId = "task_1" };
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-1"), task, Ct)).Decision);
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-2"), task, Ct)).Decision);
+        var third = await h.Engine.DecideAsync(Get("INV-3"), task, Ct);
+        Assert.Equal((BudgetCodes.Run, (int?)null), (third.Reasons[0].Code, third.RetryAfterSeconds));
+
+        var other = Alice with { TaskId = "task_2" };
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-1"), other, Ct)).Decision);
+        clock.Advance(TimeSpan.FromMinutes(6));
+        var late = await h.Engine.DecideAsync(Get("INV-2"), other, Ct);
+        Assert.Equal(BudgetCodes.Run, late.Reasons[0].Code);
+        Assert.Contains("5 minutes", late.Reasons[0].Message);
+    }
+
+    [Fact]
+    public async Task When_the_store_is_down_low_tier_tools_use_a_local_limiter_and_high_tier_tools_fail_closed()
+    {
+        var h = With(Limit("invoices.get", new ToolLimits { RatePerMinute = 1 }), store: new FailingBudgetStore());
+
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-1"), Alice, Ct)).Decision);
+        Assert.Equal(BudgetCodes.Rate, (await h.Engine.DecideAsync(Get("INV-2"), Alice, Ct)).Reasons[0].Code); // still limited, locally
+
+        var pay = await h.Engine.DecideAsync(Pay(100), Alice, Ct);
+        Assert.Equal((DecisionOutcome.Deny, BudgetCodes.Unavailable), (pay.Decision, pay.Reasons[0].Code));
+        Assert.Null(pay.RetryAfterSeconds);
+    }
+
+    [Fact]
+    public async Task Shadow_mode_lets_an_over_limit_call_through_and_records_it()
+    {
+        var h = With(t => t.Id == "kb.search" ? t with { Enforcement = EnforcementMode.Shadow, Limits = new ToolLimits { RatePerMinute = 1 } } : t);
+        var search = Call("kb.search", new { query = "x" });
+        await h.Engine.DecideAsync(search, Bot, Ct);
+        var second = await h.Engine.DecideAsync(search, Bot, Ct);
+        Assert.Equal((DecisionOutcome.Permit, DecisionOutcome.Deny), (second.Decision, second.ShadowDecision!.Value));
+        Assert.Contains(second.Reasons, r => r.Code == BudgetCodes.Rate);
+        Assert.Null(second.RetryAfterSeconds);
+    }
+
+    [Fact]
+    public async Task The_proxy_answers_429_with_retry_after_and_the_sdk_reads_it()
+    {
+        var h = With(Limit("invoices.get", new ToolLimits { RatePerMinute = 1 }));
+        await h.Engine.DecideAsync(Get("INV-1"), Alice, Ct);
+        var refused = await h.Engine.DecideAsync(Get("INV-2"), Alice, Ct);
+
+        var stop = Outcomes.ForNonPermit(refused)!;
+        Assert.Equal((429, EnforcementResult.LimitExceeded), (stop.StatusCode, stop.Error));
+        var body = JsonSerializer.Serialize(stop.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.True(GatewayRefusal.TryParse(body, out var parsed));
+        Assert.Equal((50, true, false), (parsed.RetryAfter!.Value, parsed.IsLimit, parsed.IsLoop));
+
+        var outcome = GatewayToolOutcome.From(parsed, "invoices.get");
+        Assert.Equal((GatewayToolOutcome.LimitExceeded, 50), (outcome.Status, outcome.RetryAfter!.Value));
+        Assert.Contains("after 50 seconds", outcome.Guidance);
+
+        var fromDecision = GatewayRefusal.FromDecision(refused)!;
+        Assert.Equal((GatewayRefusal.LimitExceeded, 50), (fromDecision.Error, fromDecision.RetryAfter!.Value));
+    }
+
+    [Fact]
+    public async Task A_store_failure_is_not_a_limit_and_is_reported_as_a_deny()
+    {
+        var h = With(store: new FailingBudgetStore());
+        var pay = await h.Engine.DecideAsync(Pay(100), Alice, Ct);
+        var stop = Outcomes.ForNonPermit(pay)!;
+        Assert.Equal((403, "access_denied"), (stop.StatusCode, stop.Error));
+        Assert.False(GatewayRefusal.FromDecision(pay)!.IsLimit);
+    }
+
+    [Fact]
+    public async Task The_in_memory_store_charges_all_counters_or_none()
+    {
+        var store = new InMemoryBudgetStore();
+        var end = Noon.AddMinutes(1);
+        BudgetCounter A(long limit) => new("a", BudgetCodes.Quota, limit, 1, end, Refundable: true);
+        BudgetCounter B(long limit) => new("b", BudgetCodes.Quota, limit, 1, end, Refundable: true);
+
+        Assert.True((await store.TryConsumeAsync([A(5), B(1)], Noon, Ct)).Allowed);
+        var refused = await store.TryConsumeAsync([A(5), B(1)], Noon, Ct);
+        Assert.Equal("b", refused.Exceeded!.Key);
+        var used = await store.TryConsumeAsync([A(5)], Noon, Ct);
+        Assert.Equal([2L], used.Used); // the refused call did not charge "a"
+
+        await store.ReleaseAsync([A(5)], Ct);
+        Assert.Equal([2L], (await store.TryConsumeAsync([A(5)], Noon, Ct)).Used);
+        Assert.Equal([1L], (await store.TryConsumeAsync([A(5)], end, Ct)).Used); // expired with its window
+    }
+}

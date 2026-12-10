@@ -113,8 +113,8 @@ Invoke-Decision "alice/invoice-assistant: read INV-42"           $aliceInvoice "
 Invoke-Decision "alice/invoice-assistant: pay 500 on INV-42"     $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "PermitWithObligations" | Out-Null
 Invoke-Decision "alice/invoice-assistant: pay 1,200 on INV-42"   $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "RequireApproval" | Out-Null
 Invoke-Decision "alice/invoice-assistant: pay 6,000 (limit 5k)"  $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 6000; currency = "USD" } "Deny" | Out-Null
-Invoke-Decision "alice/invoice-assistant: email internal"        $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance" } "PermitWithObligations" | Out-Null
-Invoke-Decision "alice/invoice-assistant: email external"        $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance" } "RequireApproval" | Out-Null
+Invoke-Decision "alice/invoice-assistant: email internal"        $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance $run" } "PermitWithObligations" | Out-Null
+Invoke-Decision "alice/invoice-assistant: email external"        $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance $run" } "RequireApproval" | Out-Null
 Invoke-Decision "alice/invoice-assistant: search KB (not granted)" $aliceInvoice "kb.search"  @{ query = "vpn" } "Deny" | Out-Null
 # bob (support) through the same agent: the agent may pay, bob may not
 Invoke-Decision "bob/invoice-assistant: pay 100 on INV-42"       $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "Deny" | Out-Null
@@ -185,21 +185,23 @@ function Add-Check([string]$Label, [string]$Got, [string]$Want) {
     $Results.Add([pscustomobject]@{ Scenario = $Label; Decision = $Got; Expected = $Want; OK = $(if ($Got -eq $Want) { "yes" } else { "NO" }) })
 }
 $script:rpcId = 100
-function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key) {
+function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key, [string]$Run = "") {
     $script:rpcId++
     $headers = @{ Authorization = "Bearer $Token"; Accept = "application/json, text/event-stream" }
     if ($Key) { $headers["Idempotency-Key"] = $Key }
+    # The agent run a call belongs to, for per-run limits (P2.4); without it the token's task_id is the run.
+    if ($Run) { $headers["Gateway-Run"] = $Run }
     $body = @{ jsonrpc = "2.0"; id = $script:rpcId; method = $Method; params = $Params } | ConvertTo-Json -Depth 8 -Compress
     $resp = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $headers -ContentType "application/json" -Body $body
     $data = ($resp.Content -split "`n" | Where-Object { $_ -like "data: *" } | Select-Object -First 1)
     if ($data) { $data = $data.Substring(6) } else { $data = $resp.Content }
     return ($data | ConvertFrom-Json).result
 }
-function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Key, [string]$Expect, [string]$Grant = "") {
+function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Key, [string]$Expect, [string]$Grant = "", [string]$Run = "") {
     $params = @{ name = $Tool; arguments = $Arguments }
     # A call that was approved carries its signed grant in _meta (see docs/adr/0001).
     if ($Grant) { $params["_meta"] = @{ "io.decisiongateway/approval" = $Grant } }
-    $r = Invoke-Mcp $Token "tools/call" $params $Key
+    $r = Invoke-Mcp $Token "tools/call" $params $Key $Run
     $payload = $r.content[0].text | ConvertFrom-Json
     $got = if ($r.isError) { $payload.error } else { "ok" }
     Add-Check $Label $got $Expect
@@ -231,8 +233,8 @@ Add-Check "mcp: retry returned the same payment" $(if ($pay1.paymentId -and $pay
 Invoke-McpTool "mcp: payment without Idempotency-Key"              $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "" "idempotency_key_required" | Out-Null
 Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "demo-pay-2-$run" "approval_required" | Out-Null
 Invoke-McpTool "mcp: bob pays via invoice-assistant"               $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "demo-pay-3-$run" "access_denied" | Out-Null
-Invoke-McpTool "mcp: alice emails ap@contoso.com"                  $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance" } "demo-mail-1-$run" "ok" | Out-Null
-Invoke-McpTool "mcp: alice emails outside contoso.com"             $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance" } "demo-mail-2-$run" "approval_required" | Out-Null
+Invoke-McpTool "mcp: alice emails ap@contoso.com"                  $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance $run" } "demo-mail-1-$run" "ok" | Out-Null
+Invoke-McpTool "mcp: alice emails outside contoso.com"             $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance $run" } "demo-mail-2-$run" "approval_required" | Out-Null
 Invoke-McpTool "mcp: unregistered upstream tool export_contacts"   $aliceInvoice "export_contacts" @{} "demo-x-$run" "tool_unavailable" | Out-Null
 
 # Kill switch: stop support-copilot everywhere, then restore it.
@@ -280,8 +282,11 @@ if (-not $UseDevLogin) {
     # Waits until the decision service sees the change (it polls the registry every 2 s), then records the result.
     function Wait-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Expect, [string]$ExpectShadow = "") {
         $sw = [Diagnostics.Stopwatch]::StartNew()
+        $poll = 0
         do {
-            $body = @{ tool = $Tool; arguments = $Arguments } | ConvertTo-Json -Depth 5
+            # A probe, not an agent: each poll asks about a slightly different call so loop detection (P2.4) doesn't count it as a repeat.
+            $probe = $Arguments.Clone(); $probe["query"] = "$($Arguments.query) #$run-$((++$poll))"
+            $body = @{ tool = $Tool; arguments = $probe } | ConvertTo-Json -Depth 5
             $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $body
             if ($r.decision -eq $Expect -and "$($r.shadowDecision)" -eq $ExpectShadow) { break }
             Start-Sleep -Milliseconds 250
@@ -353,6 +358,27 @@ if (-not $UseDevLogin) {
     Add-Check "registry: change log hash chain" "$($chain.Body.valid)" "True"
 }
 
+# ---- Limits (P2.4): rate, quota, cost, run and loop limits from the tool and agent manifests. Over a limit, the MCP
+# proxy refuses the call with limit_exceeded, the BUDGET.* / LOOP.* reason, and retryAfter when waiting helps.
+# email.send: 0.05 USD a call, a loop is the same email more than 3 times a minute. invoice-assistant: 0.25 USD a run.
+$loopRun = "demo-loop-$run"
+$sameMail = @{ to = "ap@contoso.com"; subject = "Statement $run" }
+foreach ($i in 1..3) {
+    Invoke-McpTool "limits: alice's agent sends the same email ($i of 3)" $aliceInvoice "email.send" $sameMail "demo-loop-$i-$run" "ok" -Run $loopRun | Out-Null
+}
+$loop = Invoke-McpTool "limits: ...and a 4th time"                       $aliceInvoice "email.send" $sameMail "demo-loop-4-$run" "limit_exceeded" -Run $loopRun
+Add-Check "limits: refused as a loop" "$(@($loop.reasons)[0].code)" "LOOP.REPEATED"
+Add-Check "limits: retryAfter says when it could work" $(if ($loop.retryAfter -ge 1 -and $loop.retryAfter -le 60) { "1-60 s" } else { "$($loop.retryAfter)" }) "1-60 s"
+
+$costRun = "demo-cost-$run"
+foreach ($i in 1..5) {
+    Invoke-McpTool "limits: run spends 0.05 USD on email $i of 5"         $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Copy $i $run" } "demo-cost-$i-$run" "ok" -Run $costRun | Out-Null
+}
+$broke = Invoke-McpTool "limits: a 6th email in the same run"            $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Copy 6 $run" } "demo-cost-6-$run" "limit_exceeded" -Run $costRun
+Add-Check "limits: run is over its cost budget" "$(@($broke.reasons)[0].code)" "BUDGET.COST"
+Add-Check "limits: no retryAfter (waiting won't help this run)" $(if ($null -eq $broke.retryAfter) { "none" } else { "$($broke.retryAfter)" }) "none"
+Invoke-McpTool "limits: a new run has its own budget"                    $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Copy 6 $run" } "demo-cost-7-$run" "ok" -Run "demo-cost2-$run" | Out-Null
+
 # ---- Human approval (P2.1): a call that needs approval waits for a person; the approval is a signed grant for
 # exactly that call, used once. Alice is the user the payment is for, so she cannot approve it; bob can.
 if (-not $UseDevLogin) {
@@ -404,5 +430,8 @@ $verify = Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers $adminHeaders
 Write-Host ("Audit chain: valid={0}, records={1} ({2})" -f $verify.valid, $verify.recordsChecked, $verify.message) -ForegroundColor Cyan
 
 $failed = @($Results | Where-Object { $_.OK -ne "yes" }).Count
-if ($failed -gt 0) { Write-Host "$failed scenario(s) did not match the expected decision." -ForegroundColor Red; exit 1 }
+if ($failed -gt 0) {
+    $Results | Where-Object { $_.OK -ne "yes" } | Format-List Scenario, Decision, Expected, Reason | Out-String -Width 200 | Write-Host
+    Write-Host "$failed scenario(s) did not match the expected decision." -ForegroundColor Red; exit 1
+}
 Write-Host "All $($Results.Count) scenarios returned the expected decision." -ForegroundColor Green

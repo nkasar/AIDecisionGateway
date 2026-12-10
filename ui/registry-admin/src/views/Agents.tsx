@@ -3,6 +3,7 @@ import { canEdit } from "../access";
 import { EventList, ModeBadge, Section, StatusBadge, Tier, VersionList, when } from "../components";
 import { useSession } from "../context";
 import { useAction, useLoad } from "../hooks";
+import { AGENT_LIMIT_FIELDS, agentLimitsForm, toAgentLimits } from "../limits";
 import type { Agent } from "../types";
 import { LifecycleButtons } from "./LifecycleButtons";
 
@@ -36,6 +37,7 @@ function AgentDetail({ agent, onDone }: { agent: Agent; onDone: () => void }) {
   const { busy, run } = useAction();
   const [form, setForm] = useState({ description: agent.description, owner: agent.owner, autonomy: agent.autonomy,
     riskTier: agent.riskTier, enforcement: agent.enforcement, reviewBy: agent.reviewBy ?? "", reason: "" });
+  const [limits, setLimits] = useState(() => agentLimitsForm(agent.limits));
   const versions = useLoad(() => api.versions("agents", agent.id), [agent.id, agent.version]);
   const events = useLoad(() => api.events({ entityType: "agent", entityId: agent.id, limit: 20 }), [agent.id, agent.version]);
   const editor = canEdit(me);
@@ -52,7 +54,7 @@ function AgentDetail({ agent, onDone }: { agent: Agent; onDone: () => void }) {
       <form className="form-grid" onSubmit={e => {
         e.preventDefault();
         const { reason, reviewBy, ...rest } = form;
-        void run(`${agent.id} saved.`, () => api.updateAgent(agent, { ...rest, reviewBy: reviewBy || null }, reason || undefined), onDone);
+        void run(`${agent.id} saved.`, () => api.updateAgent(agent, { ...rest, reviewBy: reviewBy || null, limits: toAgentLimits(limits) }, reason || undefined), onDone);
       }}>
         <fieldset disabled={!editor || busy || agent.status === "Retired"}>
           <label>Description<input value={form.description} onChange={e => set("description", e.target.value)} /></label>
@@ -64,10 +66,16 @@ function AgentDetail({ agent, onDone }: { agent: Agent; onDone: () => void }) {
           <label>Enforcement<select value={form.enforcement} onChange={e => set("enforcement", e.target.value as Agent["enforcement"])}>
             <option>Enforce</option><option>Shadow</option></select></label>
           <label>Review by<input type="date" value={form.reviewBy} onChange={e => set("reviewBy", e.target.value)} /></label>
+          <fieldset className="span2 limits" aria-label="Limits">
+            <legend>Limits across all tools <span className="muted small">(blank: no limit)</span></legend>
+            {AGENT_LIMIT_FIELDS.map(f => (
+              <label key={f.key}>{f.label}<input type="number" min="0" step={f.step} value={limits[f.key]}
+                onChange={e => setLimits(l => ({ ...l, [f.key]: e.target.value }))} /></label>))}
+          </fieldset>
           <label className="span2">Reason for change<input value={form.reason} onChange={e => set("reason", e.target.value)} /></label>
           <div className="span2">
             <button className="primary">Save</button>
-            <span className="muted small"> Raising the tier, autonomy, or moving to Shadow sends the agent back for review.</span>
+            <span className="muted small"> Raising the tier, autonomy, moving to Shadow, or raising or removing a limit sends the agent back for review.</span>
           </div>
         </fieldset>
       </form>

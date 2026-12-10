@@ -83,6 +83,20 @@ await using (var alice = await Session.StartAsync("alice", "invoice-assistant", 
     }
 }
 
+// ---- Pilot 1c: limits (P2.4) -----------------------------------------------------------------------
+// One task of the agent is one run (GatewayCall.BeginRun). invoice-assistant may spend 0.25 USD a run and an email
+// costs 0.05 USD, so the 6th email in the run is refused: the model hears limit_exceeded and why, not an error.
+await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
+using (GatewayCall.BeginRun($"pilot-run-{runId}"))
+{
+    for (var i = 1; i <= 5; i++)
+        await Run(alice, $"email statement copy {i} to ap@contoso.com", "email.send",
+            new() { ["to"] = "ap@contoso.com", ["subject"] = $"Statement copy {i} {runId}" }, "ok");
+    var over = await Run(alice, "email statement copy 6 (run budget spent)", "email.send",
+        new() { ["to"] = "ap@contoso.com", ["subject"] = $"Statement copy 6 {runId}" }, GatewayToolOutcome.LimitExceeded);
+    Check("alice/invoice-assistant: refused for the run's cost budget", FirstReason(over), "BUDGET.COST");
+}
+
 // ---- Pilot 2: support-copilot acting for bob (support) -----------------------------------------
 await using (var bob = await Session.StartAsync("bob", "support-copilot"))
 {
@@ -168,6 +182,10 @@ async Task<JsonElement> Run(Session s, string ask, string tool, Dictionary<strin
 }
 
 void Check(string scenario, string got, string want) => results.Add((scenario, got, want, ""));
+
+static string? FirstReason(JsonElement e) =>
+    e.ValueKind == JsonValueKind.Object && e.TryGetProperty("reasons", out var r) && r.ValueKind == JsonValueKind.Array && r.GetArrayLength() > 0
+        ? r[0].GetProperty("code").GetString() : null;
 
 static string? Prop(JsonElement e, string name) =>
     e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v.ToString() : null;

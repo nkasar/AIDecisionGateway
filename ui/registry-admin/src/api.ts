@@ -50,7 +50,7 @@ export class RegistryApi extends HttpApi {
   updateAgent = (a: Agent, changes: Partial<Agent>, reason?: string) =>
     this.call<Agent>("PUT", `/v1/agents/${encodeURIComponent(a.id)}`, {
       description: a.description, owner: a.owner, autonomy: a.autonomy, riskTier: a.riskTier,
-      enforcement: a.enforcement, reviewBy: a.reviewBy ?? null, ...changes, reason
+      enforcement: a.enforcement, reviewBy: a.reviewBy ?? null, limits: a.limits ?? null, ...changes, reason
     }, a.version);
   updateTool = (t: Tool, manifest: ToolManifest, reason?: string) =>
     this.call<Tool>("PUT", `/v1/tools/${encodeURIComponent(t.id)}` + (reason ? `?reason=${encodeURIComponent(reason)}` : ""), manifest, t.version);

@@ -2,6 +2,7 @@ import { canEdit } from "../access";
 import { EventList, ModeBadge, Section, StatusBadge, Tier, VersionList, when } from "../components";
 import { useSession } from "../context";
 import { useAction, useLoad } from "../hooks";
+import { describeToolLimits } from "../limits";
 import type { Tool } from "../types";
 import { LifecycleButtons } from "./LifecycleButtons";
 
@@ -57,6 +58,8 @@ function ToolDetail({ tool, onDone }: { tool: Tool; onDone: () => void }) {
               void run(`${tool.id} switched to ${next}.`, () => api.updateTool(tool, { ...tool.manifest, enforcement: next }, reason || undefined), onDone);
             }}>Switch to {next}</button>
         </dd>
+        <dt>Limits</dt><dd>{describeToolLimits(tool.manifest).map(l => <span key={l} className="chip">{l}</span>)}
+          {!tool.manifest.limits && <span className="muted small"> (tier defaults)</span>}</dd>
         <dt>Scopes</dt><dd>{tool.manifest.requiredScopes?.map(s => <code key={s} className="chip">{s}</code>) ?? <span className="muted">none</span>}</dd>
         <dt>Last change</dt><dd>{tool.lastChangedBy}, {when(tool.updatedAt)}</dd>
       </dl>

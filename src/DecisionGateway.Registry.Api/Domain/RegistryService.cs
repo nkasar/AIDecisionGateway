@@ -42,7 +42,8 @@ public sealed class RegistryException(int status, string code, string message, I
 
 public sealed record AgentView(
     string Id, string Description, string Owner, AgentAutonomy Autonomy, int RiskTier, LifecycleStatus Status,
-    EnforcementMode Enforcement, DateOnly? ReviewBy, int Version, string LastChangedBy, DateTimeOffset UpdatedAt, string[] Tools);
+    EnforcementMode Enforcement, DateOnly? ReviewBy, int Version, string LastChangedBy, DateTimeOffset UpdatedAt, string[] Tools,
+    AgentLimits? Limits = null);
 
 public sealed record ToolView(
     string Id, string Description, string Owner, int RiskTier, SideEffect SideEffect, LifecycleStatus Status,
@@ -164,7 +165,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         var agentDescriptors = agents.Select(a => new AgentDescriptor
         {
             Id = a.Id, Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier,
-            Status = a.Status, Enforcement = a.Enforcement,
+            Status = a.Status, Enforcement = a.Enforcement, Limits = LimitsOf(a),
             Tools = live.Where(g => g.AgentId == a.Id).Select(g => g.ToolId).Order(StringComparer.Ordinal).ToArray()
         }).ToList();
         var toolDescriptors = tools.Select(ToDescriptor).ToList();
@@ -504,6 +505,8 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         if (spec.RiskTier is < 0 or > 3) throw new RegistryException(400, "INVALID_TIER", "riskTier must be 0 to 3.");
         if (string.IsNullOrWhiteSpace(spec.Owner)) throw new RegistryException(400, "OWNER_REQUIRED", "owner is required (e.g. group:finance-engineering).");
+        if (spec.Limits is { } l && (l.RatePerMinute < 0 || l.CostPerDayUsd < 0 || l.CostPerRunUsd < 0 || l.MaxCallsPerRun < 0 || l.MaxRunMinutes < 0))
+            throw new RegistryException(400, "INVALID_LIMITS", "limits can't be negative (0 means no limit).");
     }
 
     private static void CheckTool(ToolDescriptor tool)
@@ -511,6 +514,8 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         if (tool.RiskTier is < 0 or > 3) throw new RegistryException(400, "INVALID_TIER", "riskTier must be 0 to 3.");
         if (string.IsNullOrWhiteSpace(tool.Owner)) throw new RegistryException(400, "OWNER_REQUIRED", "owner is required.");
         if (tool.Http is not null && tool.Mcp is not null) throw new RegistryException(400, "BINDING", "A tool has an http or an mcp binding, not both.");
+        if (tool.Limits is { } l && (l.RatePerMinute < 0 || l.DailyQuota < 0 || l.MonthlyQuota < 0 || l.CostUsd < 0 || l.LoopMaxRepeats < 0 || l.LoopWindowSeconds < 0))
+            throw new RegistryException(400, "INVALID_LIMITS", "limits can't be negative (0 means no limit).");
     }
 
     private void AddVersion(string type, string id, IRegistryItem row, string manifest, string actor, DateTimeOffset now, bool approved = false)
@@ -564,7 +569,10 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         row.RiskTier = spec.RiskTier;
         row.Enforcement = spec.Enforcement;
         row.ReviewBy = spec.ReviewBy;
+        row.Limits = spec.Limits is null ? null : Serialize(spec.Limits);
     }
+
+    private static AgentLimits? LimitsOf(AgentRow r) => r.Limits is null ? null : JsonSerializer.Deserialize<AgentLimits>(r.Limits, Json);
 
     private static void Apply(ToolRow row, ToolDescriptor tool)
     {
@@ -578,12 +586,13 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
 
     private static AgentSpec SpecOf(AgentRow r) => new()
     {
-        Description = r.Description, Owner = r.Owner, Autonomy = r.Autonomy, RiskTier = r.RiskTier, Enforcement = r.Enforcement, ReviewBy = r.ReviewBy
+        Description = r.Description, Owner = r.Owner, Autonomy = r.Autonomy, RiskTier = r.RiskTier, Enforcement = r.Enforcement, ReviewBy = r.ReviewBy,
+        Limits = LimitsOf(r)
     };
 
     private static AgentSpec SpecOf(AgentDescriptor a) => new()
     {
-        Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier, Enforcement = a.Enforcement
+        Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier, Enforcement = a.Enforcement, Limits = a.Limits
     };
 
     public static ToolDescriptor ToDescriptor(ToolRow r) =>
@@ -609,7 +618,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
 
     private static AgentView View(AgentRow r, Dictionary<string, string> authors, Dictionary<string, string[]> tools) => new(
         r.Id, r.Description, r.Owner, r.Autonomy, r.RiskTier, r.Status, r.Enforcement, r.ReviewBy, r.CurrentVersion,
-        authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, tools.GetValueOrDefault(r.Id, []));
+        authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, tools.GetValueOrDefault(r.Id, []), LimitsOf(r));
 
     private static ToolView View(ToolRow r, Dictionary<string, string> authors, Dictionary<string, string[]> agents) => new(
         r.Id, r.Description, r.Owner, r.RiskTier, r.SideEffect, r.Status, r.Enforcement, r.CurrentVersion,

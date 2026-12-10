@@ -40,6 +40,13 @@ public sealed record DecisionRequest
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Approval { get; init; }
+
+    /// <summary>
+    /// The agent run this call belongs to, for per-run limits (calls, cost, wall-clock time). Defaults to the token's
+    /// <c>task_id</c>. Chosen by the agent, so it bounds runaway runs, not a determined caller: agent-wide limits do that.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RunId { get; init; }
 }
 
 public sealed record StageTrace(string Stage, string Result, double DurationMs, string? Detail = null);
@@ -64,4 +71,8 @@ public sealed record DecisionResponse
     /// <summary>Set with <see cref="DecisionOutcome.RequireApproval"/>: the approval request opened for this call.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ApprovalId { get; init; }
+
+    /// <summary>Set with a BUDGET.* or LOOP.* deny when waiting helps: seconds until the call could succeed.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? RetryAfterSeconds { get; init; }
 }

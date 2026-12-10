@@ -110,10 +110,20 @@ public sealed class DecisionEngine(
             Resource = ctx.ResourceObject,
             DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
             ShadowDecision = shadow,
-            ApprovalId = approvalId
+            ApprovalId = approvalId,
+            RetryAfterSeconds = RetryAfter(ctx, outcome, reasons)
         };
 
         response = await AuditAsync(response, ctx, enforcementPoint, ct);
+        if (ctx.BudgetRefund is { } refund && response.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
+        {
+            try { await refund(ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Errs towards the caller's limits running out a little early, never towards extra calls.
+                logger.LogWarning(ex, "Could not give back the budget charged for {DecisionId}", decisionId);
+            }
+        }
         activity?.SetTag("gateway.decision", response.Decision.ToString());
         if (response.ShadowDecision is { } sd) activity?.SetTag("gateway.shadow_decision", sd.ToString());
         activity?.SetTag("gateway.decision_id", decisionId);
@@ -171,6 +181,13 @@ public sealed class DecisionEngine(
             logger.LogError(ex, "Could not open an approval request for {DecisionId}", decisionId);
             return (outcome, [.. reasons, new Reason("APPROVAL.UNAVAILABLE", "No approval request could be opened; try again later.", "ApprovalCheck")], null);
         }
+    }
+
+    /// <summary>Whole seconds until a call refused by a limit could succeed; null for other outcomes or when waiting won't help.</summary>
+    private static int? RetryAfter(DecisionContext ctx, DecisionOutcome outcome, IReadOnlyList<Reason> reasons)
+    {
+        if (outcome != DecisionOutcome.Deny || ctx.RetryAt is not { } at || reasons.Count == 0 || !BudgetCodes.IsBudget(reasons[0].Code)) return null;
+        return Math.Max(1, (int)Math.Ceiling((at - ctx.Now).TotalSeconds));
     }
 
     /// <summary>Deny &gt; RequireStepUp &gt; RequireApproval &gt; Permit.</summary>

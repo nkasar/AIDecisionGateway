@@ -1,0 +1,90 @@
+using DecisionGateway.Abstractions;
+using DecisionGateway.Infrastructure.Budgets;
+using DotNet.Testcontainers.Builders;
+using DotNet.Testcontainers.Containers;
+using StackExchange.Redis;
+
+namespace DecisionGateway.IntegrationTests;
+
+/// <summary>Runs the budget Lua scripts against a real Redis.</summary>
+public sealed class RedisBudgetStoreTests : IAsyncLifetime
+{
+    private IContainer _redis = null!;
+    private ConnectionMultiplexer _mux = null!;
+    private RedisBudgetStore _store = null!;
+    private static readonly DateTimeOffset Now = new(2026, 12, 9, 12, 0, 10, TimeSpan.Zero);
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public async ValueTask InitializeAsync()
+    {
+        _redis = new ContainerBuilder("redis:7-alpine")
+            .WithPortBinding(6379, true)
+            .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("Ready to accept connections"))
+            .Build();
+        await _redis.StartAsync();
+        _mux = await ConnectionMultiplexer.ConnectAsync($"{_redis.Hostname}:{_redis.GetMappedPublicPort(6379)}");
+        _store = new RedisBudgetStore(_mux);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _mux.DisposeAsync();
+        await _redis.DisposeAsync();
+    }
+
+    // Far-future expiry, so Redis (which uses its own clock) keeps the keys for the test.
+    private static readonly DateTimeOffset Later = DateTimeOffset.UtcNow.AddHours(1);
+
+    private static BudgetCounter Window(string key, long limit, long amount = 1, bool refundable = true) =>
+        new(key, BudgetCodes.Quota, limit, amount, Later, refundable);
+
+    [Fact]
+    public async Task Charges_every_counter_or_none()
+    {
+        Assert.True((await _store.TryConsumeAsync([Window("t1:a", 5), Window("t1:b", 1)], Now, Ct)).Allowed);
+        var refused = await _store.TryConsumeAsync([Window("t1:a", 5), Window("t1:b", 1)], Now, Ct);
+        Assert.Equal("t1:b", refused.Exceeded!.Key);
+
+        var db = _mux.GetDatabase();
+        Assert.Equal(1, (long)await db.StringGetAsync(RedisBudgetStore.Prefix + "t1:a")); // not charged by the refused call
+        Assert.True((await db.KeyTimeToLiveAsync(RedisBudgetStore.Prefix + "t1:a")) > TimeSpan.FromMinutes(50));
+    }
+
+    [Fact]
+    public async Task Concurrent_calls_never_overshoot_the_limit()
+    {
+        var results = await Task.WhenAll(Enumerable.Range(0, 50).Select(_ => _store.TryConsumeAsync([Window("t2:c", 20)], Now, Ct).AsTask()));
+        Assert.Equal(20, results.Count(r => r.Allowed));
+        Assert.Equal(20, (long)await _mux.GetDatabase().StringGetAsync(RedisBudgetStore.Prefix + "t2:c"));
+    }
+
+    [Fact]
+    public async Task Release_gives_back_refundable_amounts_and_never_goes_below_zero()
+    {
+        var cost = Window("t3:cost", 1_000_000, amount: 400_000);
+        await _store.TryConsumeAsync([cost], Now, Ct);
+        await _store.TryConsumeAsync([cost], Now, Ct);
+        Assert.False((await _store.TryConsumeAsync([cost], Now, Ct)).Allowed);
+
+        await _store.ReleaseAsync([cost], Ct);
+        Assert.Equal([800_000L], (await _store.TryConsumeAsync([cost], Now, Ct)).Used);
+
+        await _store.ReleaseAsync([Window("t3:other", 5), Window("t3:rate", 5, refundable: false)], Ct);
+        Assert.False(await _mux.GetDatabase().KeyExistsAsync(RedisBudgetStore.Prefix + "t3:other")); // release never creates keys
+    }
+
+    [Fact]
+    public async Task Sliding_windows_weigh_the_previous_window_and_deadlines_remember_the_first_call()
+    {
+        var db = _mux.GetDatabase();
+        await db.StringSetAsync(RedisBudgetStore.Prefix + "t4:prev", 10, TimeSpan.FromMinutes(5));
+        var sliding = new BudgetCounter("t4:cur", BudgetCodes.Rate, 10, 1, Later, false, PreviousKey: "t4:prev", PreviousWeight: 0.5);
+        for (var i = 0; i < 5; i++) Assert.True((await _store.TryConsumeAsync([sliding], Now, Ct)).Allowed); // 5 from the previous window + 5
+        Assert.Equal(BudgetCodes.Rate, (await _store.TryConsumeAsync([sliding], Now, Ct)).Exceeded!.Code);
+
+        var deadline = new BudgetCounter("t4:run", BudgetCodes.Run, 60_000, 0, Later, false, CounterKind.Deadline);
+        Assert.True((await _store.TryConsumeAsync([deadline], Now, Ct)).Allowed);
+        Assert.Equal([30_000L], (await _store.TryConsumeAsync([deadline], Now.AddSeconds(30), Ct)).Used);
+        Assert.False((await _store.TryConsumeAsync([deadline], Now.AddSeconds(61), Ct)).Allowed);
+    }
+}

@@ -11,6 +11,7 @@ public sealed record AgentSpec
     public int RiskTier { get; init; }
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
     public DateOnly? ReviewBy { get; init; }
+    public AgentLimits? Limits { get; init; }
 }
 
 /// <summary>Pure registry rules: lifecycle transitions and which edits need a fresh review.</summary>
@@ -22,7 +23,27 @@ public static class Rules
         if (after.RiskTier > before.RiskTier) reasons.Add($"risk tier raised {before.RiskTier} -> {after.RiskTier}");
         if (before.Autonomy == AgentAutonomy.Delegated && after.Autonomy == AgentAutonomy.Autonomous) reasons.Add("now autonomous");
         if (before.Enforcement == EnforcementMode.Enforce && after.Enforcement == EnforcementMode.Shadow) reasons.Add("enforcement relaxed to Shadow");
+        var a = before.Limits ?? new AgentLimits(); var b = after.Limits ?? new AgentLimits();
+        if (Loosened(a.RatePerMinute, b.RatePerMinute) || Loosened(a.CostPerDayUsd, b.CostPerDayUsd) || Loosened(a.CostPerRunUsd, b.CostPerRunUsd)
+            || Loosened(a.MaxCallsPerRun, b.MaxCallsPerRun) || Loosened(a.MaxRunMinutes, b.MaxRunMinutes))
+            reasons.Add("limits raised or removed");
         return [.. reasons];
+    }
+
+    /// <summary>A limit is loosened when it goes up, or goes away (unset or 0, both meaning "no limit").</summary>
+    private static bool Loosened(decimal? before, decimal? after) =>
+        before is > 0 && (after is null or <= 0 || after > before);
+
+    private static bool Loosened(int? before, int? after) => Loosened((decimal?)before, (decimal?)after);
+
+    private static bool ToolLimitsLoosened(ToolDescriptor before, ToolDescriptor after)
+    {
+        // Compared as enforced, so dropping a value that only repeated the tier default changes nothing.
+        var a = ToolLimits.Effective(before); var b = ToolLimits.Effective(after);
+        return Loosened(a.RatePerMinute, b.RatePerMinute) || Loosened(a.DailyQuota, b.DailyQuota) || Loosened(a.MonthlyQuota, b.MonthlyQuota)
+            || Loosened(a.LoopMaxRepeats, b.LoopMaxRepeats) || (b.LoopWindowSeconds < a.LoopWindowSeconds)
+            // A lower cost lets an agent make more calls within its cost budget.
+            || (a.CostUsd is > 0 && (b.CostUsd is null or <= 0 || b.CostUsd < a.CostUsd));
     }
 
     /// <summary>
@@ -41,6 +62,7 @@ public static class Rules
         if (!Same(before.Resource, after.Resource)) reasons.Add("resource binding changed");
         if (before.Http != after.Http) reasons.Add("HTTP binding changed");
         if (ApprovalLoosened(before.Approval, after.Approval)) reasons.Add("approval policy loosened (approvers changed or waits longer)");
+        if (ToolLimitsLoosened(before, after)) reasons.Add("limits raised, removed or made cheaper");
         if (before.Mcp != after.Mcp) reasons.Add(before.Mcp?.Pin != after.Mcp?.Pin ? "MCP pin changed" : "MCP binding changed");
         return [.. reasons];
     }

@@ -69,6 +69,19 @@
           "expiresAfterMinutes": { "type": "integer", "minimum": 1, "maximum": 10080 }
         }
       },
+      "limits": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Rate, quota, cost and loop limits (P2.4). Unset values come from the risk tier (600/300/60/20 calls a minute for tiers 0-3; a loop is 20 repeats in 60 s). 0 means no limit.",
+        "properties": {
+          "ratePerMinute": { "type": "integer", "minimum": 0, "description": "Calls a minute for one agent acting for one user (or for itself)." },
+          "dailyQuota": { "type": "integer", "minimum": 0, "description": "Permitted calls per UTC day for one user (or autonomous agent)." },
+          "monthlyQuota": { "type": "integer", "minimum": 0, "description": "Permitted calls per UTC month for one user (or autonomous agent)." },
+          "costUsd": { "type": "number", "minimum": 0, "description": "Cost of one permitted call in USD, counted against the agent's cost budgets." },
+          "loopMaxRepeats": { "type": "integer", "minimum": 0, "description": "The same call (agent, user, tool and arguments) more often than this in the loop window is refused as a loop." },
+          "loopWindowSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 }
+        }
+      },
       "mcp": {
         "type": "object",
         "additionalProperties": false,

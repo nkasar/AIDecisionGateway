@@ -34,6 +34,9 @@ public sealed record AgentDescriptor
     /// Only Approved agents get grants.
     /// </summary>
     public string[] Tools { get; init; } = [];
+
+    /// <summary>Rate, cost and run limits across all the agent's tools. Unset: no agent-wide limits.</summary>
+    public AgentLimits? Limits { get; init; }
 }
 
 /// <summary>Maps tool arguments to the FGA object the call acts on.</summary>
@@ -125,6 +128,9 @@ public sealed record ToolDescriptor
 
     /// <summary>Who approves calls that need a human (argument rules with RequireApproval). Default: role gateway.approver, 60 minutes.</summary>
     public ApprovalPolicy? Approval { get; init; }
+
+    /// <summary>Rate, quota, cost and loop limits. Anything unset comes from the risk tier's defaults.</summary>
+    public ToolLimits? Limits { get; init; }
 }
 
 public interface IRegistry

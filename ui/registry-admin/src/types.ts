@@ -17,6 +17,26 @@ export interface Agent {
   lastChangedBy: string;
   updatedAt: string;
   tools: string[];
+  limits?: AgentLimits | null;
+}
+
+/** Agent-wide limits (P2.4); unset or 0 means no limit. */
+export interface AgentLimits {
+  ratePerMinute?: number | null;
+  costPerDayUsd?: number | null;
+  costPerRunUsd?: number | null;
+  maxCallsPerRun?: number | null;
+  maxRunMinutes?: number | null;
+}
+
+/** Per-tool limits (P2.4); unset values come from the risk tier. */
+export interface ToolLimits {
+  ratePerMinute?: number | null;
+  dailyQuota?: number | null;
+  monthlyQuota?: number | null;
+  costUsd?: number | null;
+  loopMaxRepeats?: number | null;
+  loopWindowSeconds?: number | null;
 }
 
 export interface ToolManifest {
@@ -29,6 +49,7 @@ export interface ToolManifest {
   status?: Lifecycle;
   requiredScopes?: string[];
   requiredArguments?: string[];
+  limits?: ToolLimits | null;
   [key: string]: unknown;
 }
 

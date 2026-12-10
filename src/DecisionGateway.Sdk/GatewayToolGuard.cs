@@ -32,9 +32,11 @@ public sealed record GatewayToolOutcome(
     string Guidance,
     string? DecisionId = null,
     IReadOnlyList<Reason>? Reasons = null,
-    string? ApprovalId = null)
+    string? ApprovalId = null,
+    int? RetryAfter = null)
 {
     public const string PendingApproval = "pending_approval";
+    public const string LimitExceeded = "limit_exceeded";
     public const string ApprovalRejected = "approval_rejected";
     public const string Denied = "denied";
     public const string StepUpRequired = "step_up_required";
@@ -55,6 +57,14 @@ public sealed record GatewayToolOutcome(
             return new(StepUpRequired, tool, r.Error, r.Message,
                 "The call was NOT executed: the user must sign in again (step-up) first. Ask the user to re-authenticate, then the call may be tried again.",
                 r.DecisionId, r.Reasons);
+        if (r.IsLimit)
+            return new(LimitExceeded, tool, GatewayRefusal.LimitExceeded, r.Message,
+                r.IsLoop
+                    ? "The call was NOT executed: the same call was repeated too often, which looks like a loop. Do not repeat it. Stop and tell the user what you were trying to do."
+                    : r.RetryAfter is { } s
+                        ? $"The call was NOT executed: a usage limit was reached. It may succeed after {s} seconds. Tell the user, and do not try to get around the limit with other tools."
+                        : "The call was NOT executed: a usage limit was reached and waiting won't help in this run. Tell the user, and do not try to get around the limit with other tools.",
+                r.DecisionId, r.Reasons, RetryAfter: r.RetryAfter);
         if (r.Error == GatewayRefusal.AccessDenied || r.Decision == DecisionOutcome.Deny)
             return new(Denied, tool, r.Error, r.Message,
                 "The call was NOT executed: the gateway's policy does not allow it. Tell the user it is not allowed and why. Do not retry it or try to reach the same result another way.",
@@ -117,7 +127,8 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
                 Arguments = ToJsonArguments(arguments),
                 RequestId = GatewayCall.IdempotencyKey,
                 TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString(),
-                Approval = GatewayCall.ApprovalGrant
+                Approval = GatewayCall.ApprovalGrant,
+                RunId = GatewayCall.RunId
             }, ct);
         }
         catch (DecisionGatewayException ex)
@@ -163,6 +174,15 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
         if (gateway.Options.ApprovalWait is { } wait && GatewayToolOutcome.TryRead(outcome, out var held)
             && held.Status == GatewayToolOutcome.PendingApproval && held.ApprovalId is { } approvalId)
             outcome = await ResumeAfterApprovalAsync(tool, binding, arguments, invoke, held, approvalId, wait, span, ct);
+        if (gateway.Options.LimitWait is { } limitWait && GatewayToolOutcome.TryRead(outcome, out var limited)
+            && limited.Status == GatewayToolOutcome.LimitExceeded && limited.RetryAfter is { } retryAfter
+            && !(limited.Reasons is [var first, ..] && first.Code.StartsWith("LOOP.", StringComparison.Ordinal))
+            && TimeSpan.FromSeconds(retryAfter) <= limitWait)
+        {
+            span?.AddEvent(new("gateway.limit.waiting", tags: new() { ["gateway.retry_after"] = retryAfter }));
+            await Task.Delay(TimeSpan.FromSeconds(retryAfter), gateway.Clock, ct);
+            outcome = await RunAsync(tool, binding, arguments, invoke, ct);
+        }
         if (span is not null)
         {
             var refused = GatewayToolOutcome.TryRead(outcome, out var o);

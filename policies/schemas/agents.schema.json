@@ -21,6 +21,18 @@
         "uniqueItems": true,
         "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$" },
         "description": "Tool grants (allowed_agent). Synced to OpenFGA at startup; tool owners review changes."
+      },
+      "limits": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Agent-wide limits across all its tools (P2.4). Unset or 0: no limit.",
+        "properties": {
+          "ratePerMinute": { "type": "integer", "minimum": 0, "description": "Tool calls a minute across all tools and users." },
+          "costPerDayUsd": { "type": "number", "minimum": 0, "description": "Spend per UTC day, from the tools' costUsd." },
+          "costPerRunUsd": { "type": "number", "minimum": 0, "description": "Spend in one run (Gateway-Run header, _meta io.decisiongateway/run, or the token's task_id)." },
+          "maxCallsPerRun": { "type": "integer", "minimum": 0, "description": "Permitted tool calls in one run." },
+          "maxRunMinutes": { "type": "integer", "minimum": 0, "description": "Minutes from a run's first call after which its calls are refused." }
+        }
       }
     }
   }

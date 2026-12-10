@@ -500,4 +500,91 @@ public sealed class AgentSdkTests
         Assert.Equal(GatewayToolOutcome.Denied, o.Status);
         Assert.Equal("payments.pay", o.Tool);
     }
+
+    // ---- Runs and limits (P2.4) --------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_run_is_sent_with_proxied_calls_and_in_process_decisions()
+    {
+        var fake = new FakeGateway { Tool = _ => FakeGateway.Json("""{"ok":true}""") };
+        using var gw = Client(fake);
+        using (GatewayCall.BeginRun("run-42"))
+        {
+            Assert.Equal("run-42", GatewayCall.RunId);
+            await gw.Http.GetAsync("tools/invoices/INV-1", Ct);
+            await new GatewayToolGuard(gw).CheckAsync("kb.search", new Dictionary<string, object?> { ["query"] = "x" }, Ct);
+        }
+        await gw.Http.GetAsync("tools/invoices/INV-2", Ct);
+
+        var calls = fake.Requests.Where(r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")).Select(r => r.Request).ToList();
+        Assert.Equal("run-42", calls[0].Headers.GetValues(GatewayCall.RunHeader).Single());
+        Assert.False(calls[1].Headers.Contains(GatewayCall.RunHeader)); // the run ended
+        Assert.Contains("\"runId\":\"run-42\"", fake.FormsTo("/v1/decisions").Single());
+        Assert.Null(GatewayCall.RunId);
+        Assert.StartsWith("run-", BeginAndRead());
+        Assert.Throws<ArgumentException>(() => GatewayCall.BeginRun("no spaces allowed"));
+
+        static string BeginAndRead() { using var _ = GatewayCall.BeginRun(); return GatewayCall.RunId!; }
+    }
+
+    private static string Limited(string code, int? retryAfter) => JsonSerializer.Serialize(new
+    {
+        error = "limit_exceeded", message = "Over a limit.", decisionId = "dec_5", decision = "Deny",
+        reasons = new[] { new { code, message = "Over a limit." } }, retryAfter
+    });
+
+    private static GatewayAgentClient Limiting(FakeGateway fake, TimeSpan? wait) => new(new GatewayAgentOptions
+    {
+        StsTokenUrl = "http://sts/connect/token", ClientId = "invoice-assistant", ClientSecret = "test-secret",
+        PdpUrl = "http://pdp", ProxyUrl = "http://proxy", LimitWait = wait
+    }, null, fake);
+
+    /// <summary>The proxy refuses the first call with <paramref name="refusal"/>, then runs later ones.</summary>
+    private static FakeGateway ProxyLimitingOnce(string refusal)
+    {
+        var calls = 0;
+        return new FakeGateway
+        {
+            Tool = _ => Interlocked.Increment(ref calls) == 1
+                ? FakeGateway.Json(refusal, HttpStatusCode.TooManyRequests)
+                : FakeGateway.Json("""{"paymentId":"PAY-2"}""")
+        };
+    }
+
+    [Fact]
+    public async Task Over_a_limit_the_model_hears_limit_exceeded_with_retry_after()
+    {
+        var fake = ProxyLimitingOnce(Limited("BUDGET.RATE", 7));
+        using var gw = Limiting(fake, wait: null);
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_lim_1");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal((GatewayToolOutcome.LimitExceeded, 7), (o.Status, o.RetryAfter!.Value));
+        Assert.Contains("after 7 seconds", o.Guidance);
+        Assert.Single(fake.Requests, r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/"));
+    }
+
+    [Fact]
+    public async Task Opted_in_the_pipeline_waits_out_a_short_limit_and_tries_once_more()
+    {
+        var fake = ProxyLimitingOnce(Limited("BUDGET.RATE", 1));
+        using var gw = Limiting(fake, TimeSpan.FromSeconds(5));
+        var result = (JsonElement)(await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_lim_2"))!;
+        Assert.Equal("PAY-2", result.GetProperty("paymentId").GetString());
+        Assert.Equal(2, fake.Requests.Count(r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")));
+    }
+
+    [Theory]
+    [InlineData("LOOP.REPEATED", 30)]   // a loop is never retried
+    [InlineData("BUDGET.RATE", 60)]     // longer than the agent is willing to wait
+    [InlineData("BUDGET.COST", null)]   // waiting won't help
+    public async Task Loops_long_waits_and_spent_budgets_are_not_retried(string code, int? retryAfter)
+    {
+        var fake = ProxyLimitingOnce(Limited(code, retryAfter));
+        using var gw = Limiting(fake, TimeSpan.FromSeconds(45));
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_lim_3");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.LimitExceeded, o.Status);
+        Assert.Single(fake.Requests, r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/"));
+        if (code.StartsWith("LOOP")) Assert.Contains("looks like a loop", o.Guidance);
+    }
 }

@@ -96,7 +96,8 @@ public sealed class GatewayMcpHandlers(
                 RequestId = http.Request.Headers["X-Request-Id"].FirstOrDefault(),
                 TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString(),
                 // _meta (any MCP client) or the Gateway-Approval header (the gateway SDK, which can't touch _meta).
-                Approval = ApprovalGrantOf(request.Params) ?? NonEmpty(http.Request.Headers[ApprovalHeader].FirstOrDefault())
+                Approval = ApprovalGrantOf(request.Params) ?? NonEmpty(http.Request.Headers[ApprovalHeader].FirstOrDefault()),
+                RunId = RunIdOf(MetaString(request.Params, RunMetaKey) ?? NonEmpty(http.Request.Headers[RunHeader].FirstOrDefault()))
             }, ct);
         }
         catch (AgentUnauthorizedException) { return Refused(call, "invalid_token", "The agent token was not accepted."); }
@@ -147,7 +148,19 @@ public sealed class GatewayMcpHandlers(
 
     public const string ApprovalHeader = "Gateway-Approval";
 
+    /// <summary>Key in a tools/call's <c>_meta</c> for the agent run the call belongs to (per-run limits).</summary>
+    public const string RunMetaKey = "io.decisiongateway/run";
+
+    public const string RunHeader = "Gateway-Run";
+
     private static string? NonEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
+
+    private static string? MetaString(CallToolRequestParams? p, string key) =>
+        p?.Meta?[key] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
+
+    /// <summary>A run id goes into budget keys: letters, digits and <c>-_.:</c>, at most 128 characters; anything else is ignored.</summary>
+    internal static string? RunIdOf(string? s) =>
+        s is { Length: > 0 and <= 128 } && s.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.' or ':') ? s : null;
 
     internal static string? ApprovalGrantOf(CallToolRequestParams? p) =>
         p?.Meta?[ApprovalMetaKey] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;

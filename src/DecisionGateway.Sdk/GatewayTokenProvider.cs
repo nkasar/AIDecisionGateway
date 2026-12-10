@@ -38,6 +38,13 @@ public sealed class GatewayAgentOptions
     /// <summary>First and longest pause between status checks while waiting for approval (it doubles in between).</summary>
     public TimeSpan ApprovalPollMin { get; set; } = TimeSpan.FromSeconds(1);
     public TimeSpan ApprovalPollMax { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Opt-in: when a call is refused by a rate, quota or cost limit and the gateway says it could succeed within
+    /// this long (<c>retryAfter</c>), the agent-framework integrations wait that long and try once more.
+    /// A detected loop is never retried. Null (default): the model gets <c>limit_exceeded</c> with <c>retryAfter</c>.
+    /// </summary>
+    public TimeSpan? LimitWait { get; set; }
 }
 
 /// <summary>

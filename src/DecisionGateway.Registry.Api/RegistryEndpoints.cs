@@ -145,15 +145,15 @@ public static class RegistryEndpoints
 }
 
 public sealed record NewAgent(string Id, string Description, string Owner, AgentAutonomy Autonomy, int RiskTier,
-    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null)
+    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, AgentLimits? Limits = null)
 {
-    public AgentSpec Spec => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy };
+    public AgentSpec Spec => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits };
 }
 
 public sealed record AgentSpecBody(string Description, string Owner, AgentAutonomy Autonomy, int RiskTier,
-    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, string? Reason = null)
+    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, string? Reason = null, AgentLimits? Limits = null)
 {
-    public AgentSpec ToSpec() => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy };
+    public AgentSpec ToSpec() => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits };
 }
 
 public static class RegistryStartup

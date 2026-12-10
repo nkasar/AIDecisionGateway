@@ -22,6 +22,12 @@ public sealed class DecisionContext
 
     /// <summary>A verified approval grant that satisfied this call's RequireApproval; spent once if the call is permitted.</summary>
     public ApprovalGrant? Approval { get; set; }
+
+    /// <summary>Gives back what the Budget stage charged (quota, cost, run calls) if the call ends up not permitted.</summary>
+    public Func<CancellationToken, ValueTask>? BudgetRefund { get; set; }
+
+    /// <summary>Set by the Budget stage when it refuses a call that could succeed later.</summary>
+    public DateTimeOffset? RetryAt { get; set; }
 }
 
 public abstract record StageResult

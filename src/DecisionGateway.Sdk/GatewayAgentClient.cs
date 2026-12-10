@@ -33,6 +33,9 @@ public sealed class GatewayAgentClient : IDisposable
     }
 
     public GatewayAgentOptions Options { get; }
+
+    /// <summary>The clock the SDK waits with (approvals, limits).</summary>
+    public TimeProvider Clock => _clock;
     public GatewayTokenProvider Tokens { get; }
     public GatewayDecisionClient Decisions { get; }
 

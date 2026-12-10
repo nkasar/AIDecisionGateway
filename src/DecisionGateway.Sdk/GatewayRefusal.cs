@@ -16,17 +16,27 @@ public sealed record GatewayRefusal(
     DecisionOutcome? Decision = null,
     IReadOnlyList<Reason>? Reasons = null,
     int? HttpStatus = null,
-    string? ApprovalId = null)
+    string? ApprovalId = null,
+    int? RetryAfter = null)
 {
     public const string ApprovalRequired = "approval_required";
     public const string StepUpRequired = "insufficient_user_authentication";
     public const string AccessDenied = "access_denied";
     public const string GatewayUnavailable = "gateway_unavailable";
+    public const string LimitExceeded = "limit_exceeded";
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public bool IsPendingApproval => Error == ApprovalRequired || Decision == DecisionOutcome.RequireApproval;
     public bool IsStepUp => Error == StepUpRequired || Decision == DecisionOutcome.RequireStepUp;
+
+    /// <summary>Refused by a rate, quota, cost, run or loop limit (BUDGET.* / LOOP.*).</summary>
+    public bool IsLimit => Error == LimitExceeded || (Decision == DecisionOutcome.Deny && Reasons is [var first, ..] && IsLimitCode(first.Code));
+
+    /// <summary>A detected loop: repeating the same call won't help.</summary>
+    public bool IsLoop => Reasons is [var first, ..] && first.Code.StartsWith("LOOP.", StringComparison.Ordinal);
+
+    private static bool IsLimitCode(string code) => BudgetCodes.IsBudget(code) && code != BudgetCodes.Unavailable;
 
     /// <summary>Parses a gateway refusal body; anything else (including a tool's own error) is not one.</summary>
     public static bool TryParse(string? json, out GatewayRefusal refusal)
@@ -61,7 +71,8 @@ public sealed record GatewayRefusal(
             error.GetString()!, message.GetString()!,
             e.TryGetProperty("decisionId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null,
             decision, reasons,
-            ApprovalId: e.TryGetProperty("approvalId", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null);
+            ApprovalId: e.TryGetProperty("approvalId", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null,
+            RetryAfter: e.TryGetProperty("retryAfter", out var ra) && ra.ValueKind == JsonValueKind.Number && ra.TryGetInt32(out var secs) ? secs : null);
         return true;
     }
 
@@ -71,6 +82,7 @@ public sealed record GatewayRefusal(
         DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations => null,
         DecisionOutcome.RequireApproval => new(ApprovalRequired, "This call needs human approval; it was not executed.", d.DecisionId, d.Decision, d.Reasons, ApprovalId: d.ApprovalId),
         DecisionOutcome.RequireStepUp => new(StepUpRequired, "The user must re-authenticate before this call.", d.DecisionId, d.Decision, d.Reasons),
+        _ when d.Reasons is [var first, ..] && IsLimitCode(first.Code) => new(LimitExceeded, first.Message, d.DecisionId, d.Decision, d.Reasons, RetryAfter: d.RetryAfterSeconds),
         _ => new(AccessDenied, d.Reasons.FirstOrDefault()?.Message ?? "Denied.", d.DecisionId, d.Decision, d.Reasons)
     };
 
@@ -97,7 +109,7 @@ public static class GatewayHttpResponseExtensions
 {
     /// <summary>
     /// Reads a tool's JSON answer from the gateway proxy. A gateway refusal (403 deny, 202 approval,
-    /// 401 step-up, 428 missing idempotency key, 503 gateway down...) throws <see cref="GatewayRefusalException"/>;
+    /// 401 step-up, 428 missing idempotency key, 429 over a limit, 503 gateway down...) throws <see cref="GatewayRefusalException"/>;
     /// any other failure throws <see cref="HttpRequestException"/>.
     /// </summary>
     public static async Task<JsonElement> ReadToolResultAsync(this HttpResponseMessage response, CancellationToken ct = default)

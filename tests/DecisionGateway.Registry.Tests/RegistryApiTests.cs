@@ -114,6 +114,15 @@ public sealed class RegistryApiTests(RegistryHost host)
 
         var versions = await Json(await Alice.GetAsync("/v1/agents/test-agent/versions", Ct));
         Assert.Equal(3, versions.GetArrayLength());
+
+        // Agent limits are stored, shown and published in the snapshot.
+        var limited = await Alice.PostAsJsonAsync("/v1/agents", new { id = "limited-agent", description = "t", owner = "group:qa", autonomy = "Delegated", riskTier = 1,
+            limits = new { costPerRunUsd = 0.5, maxCallsPerRun = 20 } }, Ct);
+        Assert.Equal(20, (await Json(limited)).GetProperty("limits").GetProperty("maxCallsPerRun").GetInt32());
+        Assert.Equal(HttpStatusCode.BadRequest, (await Alice.PostAsJsonAsync("/v1/agents", new { id = "bad-limits", description = "t", owner = "group:qa", autonomy = "Delegated", riskTier = 1,
+            limits = new { maxCallsPerRun = -1 } }, Ct)).StatusCode);
+        Assert.Equal(0.5m, Find((await Json(await host.Service().GetAsync("/v1/snapshot", Ct))).GetProperty("agents"), "limited-agent")
+            .GetProperty("limits").GetProperty("costPerRunUsd").GetDecimal());
         Assert.Equal("user:bob", versions[0].GetProperty("approvedBy").GetString());
         var events = await Json(await Alice.GetAsync("/v1/events?entityType=agent&entityId=test-agent", Ct));
         Assert.Contains(events.EnumerateArray(), e => e.GetProperty("action").GetString() == "agent.suspend" && e.GetProperty("reason").GetString() == "incident 42");

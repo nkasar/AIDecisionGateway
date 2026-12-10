@@ -16,6 +16,8 @@ public sealed class DecisionMetrics
     private readonly Counter<long> _shadowed;
     private readonly Histogram<double> _duration;
     private readonly Histogram<double> _stageDuration;
+    private readonly Counter<long> _budgetRefused;
+    private readonly Counter<long> _budgetSoftLimit;
 
     public DecisionMetrics(IMeterFactory meters)
     {
@@ -30,7 +32,17 @@ public sealed class DecisionMetrics
         _stageDuration = meter.CreateHistogram<double>("gateway.decision.stage.duration", "ms",
             "Time spent in each decision stage.",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100] });
+        _budgetRefused = meter.CreateCounter<long>("gateway.budget.refusals", "{call}",
+            "Calls refused by a rate, quota, cost, run or loop limit, by code, tool and agent.");
+        _budgetSoftLimit = meter.CreateCounter<long>("gateway.budget.soft_limit", "{event}",
+            "A limit passed 80% of its value (once per window), by code, tool and agent.");
     }
+
+    internal void BudgetRefused(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
+        _budgetRefused.Add(1, new TagList { { "gateway.code", code }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });
+
+    internal void BudgetSoftLimit(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
+        _budgetSoftLimit.Add(1, new TagList { { "gateway.code", code }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });
 
     internal void Record(DecisionResponse response, ToolDescriptor? tool, AgentDescriptor? agent, string? enforcementPoint)
     {

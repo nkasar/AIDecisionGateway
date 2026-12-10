@@ -16,6 +16,31 @@ public static partial class GatewayCall
     public const string ApprovalHeader = "Gateway-Approval";
     private static readonly AsyncLocal<string?> Key = new();
     private static readonly AsyncLocal<string?> Grant = new();
+    private static readonly AsyncLocal<string?> CurrentRun = new();
+
+    /// <summary>Names the agent run a call belongs to, for the gateway's per-run limits (the MCP proxy also accepts <c>_meta</c>).</summary>
+    public const string RunHeader = "Gateway-Run";
+
+    /// <summary>The run gateway calls are counted against, if one was started with <see cref="BeginRun"/>.</summary>
+    public static string? RunId => CurrentRun.Value;
+
+    /// <summary>
+    /// Starts a run (e.g. one task or conversation turn of the agent): calls until disposed count against the agent's
+    /// per-run limits (calls, cost, minutes). Without one, the gateway counts per token (<c>task_id</c>).
+    /// </summary>
+    public static IDisposable BeginRun(string? runId = null)
+    {
+        runId ??= "run-" + Guid.CreateVersion7().ToString("N");
+        if (!IsValidKey(runId)) throw new ArgumentException("Run ids are 1-128 characters: letters, digits, '-', '_', '.', ':'.", nameof(runId));
+        var previous = CurrentRun.Value;
+        CurrentRun.Value = runId;
+        return new RestoreRun(previous);
+    }
+
+    private sealed class RestoreRun(string? previous) : IDisposable
+    {
+        public void Dispose() => CurrentRun.Value = previous;
+    }
 
     public static string? IdempotencyKey => Key.Value;
 
@@ -77,6 +102,8 @@ public sealed class GatewayHttpHandler(GatewayTokenProvider tokens) : Delegating
             request.Headers.TryAddWithoutValidation(GatewayCall.IdempotencyHeader, key);
         if (GatewayCall.ApprovalGrant is { } grant && !request.Headers.Contains(GatewayCall.ApprovalHeader))
             request.Headers.TryAddWithoutValidation(GatewayCall.ApprovalHeader, grant);
+        if (GatewayCall.RunId is { } run && !request.Headers.Contains(GatewayCall.RunHeader))
+            request.Headers.TryAddWithoutValidation(GatewayCall.RunHeader, run);
 
         var response = await base.SendAsync(request, ct);
         // Expired or revoked token (or a step-up, where a fresh token is harmless): get a new one next

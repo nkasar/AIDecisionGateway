@@ -25,6 +25,9 @@ public sealed class AgentRow : IRegistryItem
     public EnforcementMode Enforcement { get; set; }
     public int CurrentVersion { get; set; }
     public DateOnly? ReviewBy { get; set; }
+
+    /// <summary><see cref="AgentLimits"/> as JSON; null when the agent has no agent-wide limits.</summary>
+    public string? Limits { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }
