@@ -88,7 +88,8 @@ function Get-UserToken([string]$User, [switch]$Mfa) {
 # to it and signs a fresh proof for every request. A token without its key is useless.
 $script:DpopKeys = @{}
 function ConvertTo-Base64Url([byte[]]$Bytes) { [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
-function New-DpopKey { New-Object System.Security.Cryptography.ECDsaCng 256 }
+# ECDsa.Create, not ECDsaCng: CI runs this script with PowerShell 7 on Linux.
+function New-DpopKey { [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256) }
 function New-DpopProof($Key, [string]$Method, [string]$Url, [string]$Token) {
     $q = $Key.ExportParameters($false).Q
     $header = [ordered]@{ typ = "dpop+jwt"; alg = "ES256"; jwk = [ordered]@{ kty = "EC"; crv = "P-256"; x = (ConvertTo-Base64Url $q.X); y = (ConvertTo-Base64Url $q.Y) } }
@@ -334,6 +335,7 @@ function Send-McpInitialize([hashtable]$Headers) {
         $resp = $_.Exception.Response
         if (-not $resp) { throw }
         $challenge = try { "$($resp.Headers['WWW-Authenticate'])" } catch { "" }
+        if (-not $challenge) { $challenge = "$($resp.Headers.WwwAuthenticate)" }   # PowerShell 7
         $err = if ($challenge -match 'error="([^"]+)"') { " $($Matches[1])" } else { "" }
         return "$([int]$resp.StatusCode)$err"
     }
