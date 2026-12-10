@@ -24,7 +24,8 @@ public static class PrincipalFactory
             TaskId: user.FindFirstValue("task_id"),
             Groups: GroupsOf(user),
             Acr: user.FindFirstValue("acr") is AuthStrength.Mfa or AuthStrength.Password ? user.FindFirstValue("acr") : null,
-            AuthTime: long.TryParse(user.FindFirstValue("auth_time"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null);
+            AuthTime: long.TryParse(user.FindFirstValue("auth_time"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null,
+            IssuedAt: long.TryParse(user.FindFirstValue("iat"), out var iat) ? DateTimeOffset.FromUnixTimeSeconds(iat) : null);
     }
 
     /// <summary>

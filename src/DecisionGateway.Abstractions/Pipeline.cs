@@ -35,6 +35,9 @@ public sealed class DecisionContext
     /// <summary>What the Policy stage asked and answered; written to the audit for replay.</summary>
     public PolicyTrace? Policy { get; set; }
 
+    /// <summary>Set when the call needs the user's consent (RequireConsent).</summary>
+    public ConsentNeeded? Consent { get; set; }
+
     /// <summary>Set by the Budget stage when it refuses a call that could succeed later.</summary>
     public DateTimeOffset? RetryAt { get; set; }
 }

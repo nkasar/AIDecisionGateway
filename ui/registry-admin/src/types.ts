@@ -127,8 +127,31 @@ export interface Me {
 
 // Shapes returned by the decision service's admin APIs (DecisionGateway.Decision.Api, P2.5).
 
-export type Outcome = "Permit" | "PermitWithObligations" | "Deny" | "RequireApproval" | "RequireStepUp";
-export const OUTCOMES: Outcome[] = ["Permit", "PermitWithObligations", "Deny", "RequireApproval", "RequireStepUp"];
+export type Outcome = "Permit" | "PermitWithObligations" | "Deny" | "RequireApproval" | "RequireStepUp" | "RequireConsent";
+export const OUTCOMES: Outcome[] = ["Permit", "PermitWithObligations", "Deny", "RequireApproval", "RequireStepUp", "RequireConsent"];
+
+// The Consent Center (P2.6): which agents may use which tools for the signed-in user.
+
+export type ConsentKind = "Standing" | "TimeBound" | "Task";
+
+/** One user's consent for one agent to use one tool. */
+export interface Consent {
+  user: string;
+  agent: string;
+  tool: string;
+  kind: ConsentKind;
+  grantedAt: string;
+  /** Null for a standing consent. */
+  expiresAt?: string | null;
+  /** Set for a task-bound consent. */
+  task?: string | null;
+  active: boolean;
+}
+
+export interface ConsentableTool { id: string; description: string; riskTier: number; sideEffect: string }
+export interface ConsentableAgent { id: string; description: string; owner: string; tools: ConsentableTool[] }
+export interface MyConsents { user: string; consents: Consent[]; agents: ConsentableAgent[] }
+export interface ConsentGrant { agent: string; tools: string[]; kind: ConsentKind; expiresAt?: string; task?: string }
 
 /** What the signed-in person may do with the audit and kill switches. */
 export interface AdminMe {

@@ -1,4 +1,4 @@
-import type { AccessMatrix, AdminMe, Agent, AuditCheck, AuditPage, AuditQuery, AuditRecord, CallApproval, CallApprovalStatus, Grant, KillSwitch, KillSwitchScope, Me, RegistryEvent, Tool, ToolManifest, Version } from "./types";
+import type { AccessMatrix, AdminMe, Consent, ConsentGrant, MyConsents, Agent, AuditCheck, AuditPage, AuditQuery, AuditRecord, CallApproval, CallApprovalStatus, Grant, KillSwitch, KillSwitchScope, Me, RegistryEvent, Tool, ToolManifest, Version } from "./types";
 
 /** A refused request, from the registry's RFC 9457 problem details. */
 export class ApiError extends Error {
@@ -78,6 +78,16 @@ export class GatewayApi extends HttpApi {
     this.call<KillSwitch & { auditId?: string | null }>("POST", "/v1/killswitch", { scope, target: scope === "Global" ? undefined : target, reason });
   release = (scope: KillSwitchScope, target: string, reason?: string) =>
     this.call<void>("DELETE", `/v1/killswitch/${scope}/${encodeURIComponent(target)}?` + query({ reason }));
+
+  // Consent Center (P2.6): any signed-in person, for themselves.
+  myConsents = () => this.call<MyConsents>("GET", "/v1/me/consents");
+  grantConsent = (grant: ConsentGrant) => this.call<{ consents: Consent[]; auditId?: string | null }>("POST", "/v1/me/consents", grant);
+  revokeConsent = (agent: string, tool: string) =>
+    this.call<void>("DELETE", `/v1/me/consents/${encodeURIComponent(agent)}/${encodeURIComponent(tool)}`);
+  revokeAgent = (agent: string, reason?: string) =>
+    this.call<{ agent: string; tools: string[] }>("POST", `/v1/me/consents/${encodeURIComponent(agent)}:revoke`, { reason: reason || undefined });
+  /** For admins: consents to review, per agent. */
+  consents = (q: { agent?: string; user?: string } = {}) => this.call<Consent[]>("GET", "/v1/admin/consents?" + query(q));
 }
 
 /** The approval service (DecisionGateway.Approvals.Api): tool calls waiting for a person. */

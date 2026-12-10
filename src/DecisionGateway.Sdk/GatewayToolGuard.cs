@@ -35,7 +35,8 @@ public sealed record GatewayToolOutcome(
     string? ApprovalId = null,
     int? RetryAfter = null,
     [property: System.Text.Json.Serialization.JsonPropertyName("acr_values")] string? AcrValues = null,
-    [property: System.Text.Json.Serialization.JsonPropertyName("max_age")] int? MaxAge = null)
+    [property: System.Text.Json.Serialization.JsonPropertyName("max_age")] int? MaxAge = null,
+    string? ConsentUrl = null)
 {
     public const string PendingApproval = "pending_approval";
     public const string LimitExceeded = "limit_exceeded";
@@ -44,6 +45,7 @@ public sealed record GatewayToolOutcome(
     public const string StepUpRequired = "step_up_required";
     public const string StepUpDeclined = "step_up_declined";
     public const string NotExecuted = "not_executed";
+    public const string ConsentRequired = "consent_required";
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -66,6 +68,12 @@ public sealed record GatewayToolOutcome(
                     ? $"The call was NOT executed: the user must sign in again with {s.AcrValues} (within {s.MaxAge / 60} minutes) first. Ask the user to sign in again, then the call may be tried again."
                     : "The call was NOT executed: the user must sign in again (step-up) first. Ask the user to re-authenticate, then the call may be tried again.",
                 r.DecisionId, r.Reasons, AcrValues: r.StepUp?.AcrValues, MaxAge: r.StepUp?.MaxAge);
+        if (r.IsConsentRequired)
+            return new(ConsentRequired, tool, r.Error, r.Message,
+                r.Consent?.Url is { } url
+                    ? $"The call was NOT executed: the user has not allowed this assistant to use {tool} for them. Ask the user to allow it at {url}; once they have, the call may be tried again. Do not reach the same result another way."
+                    : $"The call was NOT executed: the user has not allowed this assistant to use {tool} for them. Ask the user to allow it in the Consent Center; once they have, the call may be tried again. Do not reach the same result another way.",
+                r.DecisionId, r.Reasons, ConsentUrl: r.Consent?.Url);
         if (r.IsLimit)
             return new(LimitExceeded, tool, GatewayRefusal.LimitExceeded, r.Message,
                 r.IsLoop

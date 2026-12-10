@@ -61,8 +61,8 @@ public sealed class OpenFgaBootstrapper(
     private async Task BootstrapAsync(OpenFgaOptions o, CancellationToken ct)
     {
         var stores = await client.ListStores(new ClientListStoresRequest { Name = o.StoreName }, null, ct);
-        var storeId = stores.Stores.FirstOrDefault(s => s.Name == o.StoreName)?.Id
-                      ?? (await client.CreateStore(new ClientCreateStoreRequest { Name = o.StoreName }, null, ct)).Id;
+        var existing = stores.Stores.FirstOrDefault(s => s.Name == o.StoreName)?.Id;
+        var storeId = existing ?? (await client.CreateStore(new ClientCreateStoreRequest { Name = o.StoreName }, null, ct)).Id;
 
         var modelJson = await File.ReadAllTextAsync(Resolve(o.ModelPath), ct);
         var model = JsonSerializer.Deserialize<ClientWriteAuthorizationModelRequest>(modelJson)
@@ -74,6 +74,10 @@ public sealed class OpenFgaBootstrapper(
         var modelId = written.AuthorizationModelId;
 
         var tuples = JsonSerializer.Deserialize<List<SeedTuple>>(await File.ReadAllTextAsync(Resolve(o.TuplesPath), ct), Json) ?? [];
+        // Seed consents belong to the users once written: a user may have revoked one since, so they are only seeded
+        // while the store has no consent at all (a new store, or one from before P2.6), never again on restart.
+        if (existing is not null && await HasConsentsAsync(storeId, ct))
+            tuples = tuples.Where(t => !t.Object.StartsWith(FgaConsentStore.ObjectType + ":", StringComparison.Ordinal)).ToList();
         if (tuples.Count > 0)
         {
             var writes = tuples.Select(t => new ClientTupleKey
@@ -142,6 +146,18 @@ public sealed class OpenFgaBootstrapper(
     private string Resolve(string path) => Path.IsPathRooted(path) ? path
             : File.Exists(Path.Combine(env.ContentRootPath, path)) ? Path.Combine(env.ContentRootPath, path)
             : Path.Combine(AppContext.BaseDirectory, path);
+
+    private async Task<bool> HasConsentsAsync(string storeId, CancellationToken ct)
+    {
+        string? token = null;
+        do
+        {
+            var page = await client.Read(null, new ClientReadOptions { StoreId = storeId, PageSize = 100, ContinuationToken = token }, ct);
+            if (page.Tuples.Any(t => t.Key.Object.StartsWith(FgaConsentStore.ObjectType + ":", StringComparison.Ordinal))) return true;
+            token = string.IsNullOrEmpty(page.ContinuationToken) ? null : page.ContinuationToken;
+        } while (token is not null);
+        return false;
+    }
 
     private sealed record SeedTuple(string User, string Relation, string Object, SeedCondition? Condition);
     private sealed record SeedCondition(string Name, Dictionary<string, object>? Context);

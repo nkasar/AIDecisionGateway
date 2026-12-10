@@ -12,8 +12,13 @@ type group
     define member: [user, group#member]
 
 type agent
+
+# One user's consent for one agent to use one tool for them (P2.6 Consent Center).
+# Object id: <agent id>/<tool id>, e.g. delegation:invoice-assistant/payments.pay. The decision service writes these
+# tuples when the user consents and deletes them when the user revokes; the condition carries when the consent ends,
+# the task it is bound to (empty for none), and when and how it was given (for the Consent Center to show).
+type delegation
   relations
-    # users who consented to this agent acting for them, until consent_expires
     define delegator: [user with consent_valid]
 
 type tool
@@ -36,8 +41,8 @@ type queue
     define writer: [user, group#member, agent]
     define can_create_ticket: writer
 
-condition consent_valid(current_time: timestamp, consent_expires: timestamp) {
-  current_time < consent_expires
+condition consent_valid(current_time: timestamp, current_task: string, consent_expires: timestamp, consent_task: string, consent_granted: timestamp, consent_kind: string) {
+  current_time < consent_expires && (consent_task == "" || consent_task == current_task)
 }
 
 condition amount_within_limit(amount: double, limit: double) {

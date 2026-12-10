@@ -54,6 +54,12 @@ public sealed class TestHarness
     public TimeProvider Clock { get; init; } = TimeProvider.System;
     public InMemoryBudgetStore LocalBudgets { get; } = new();
 
+    /// <summary>Tokens users revoked (P2.6).</summary>
+    public ITokenRevocations Revocations { get; init; } = new InMemoryTokenRevocations(TimeProvider.System);
+
+    /// <summary>The Consent Center link RequireConsent answers carry.</summary>
+    public string? ConsentPortal { get; init; } = "http://portal.test";
+
     /// <summary>Include the StepUp stage. Off by default so other tests don't have to sign their users in with MFA.</summary>
     public bool StepUp { get; init; }
 
@@ -67,7 +73,7 @@ public sealed class TestHarness
         [
             new KillSwitchStage(KillSwitch),
             new RequestValidationStage(Registry),
-            new PrincipalStage(Registry, Policy),
+            new PrincipalStage(Registry, Policy, Revocations),
             new ScopeStage(),
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
@@ -76,7 +82,8 @@ public sealed class TestHarness
             new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),
             new ApprovalStage(Approvals)
         ],
-        Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals);
+        Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals,
+        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })));
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
     public static IRegistry LoadRegistry(Func<AgentDescriptor, AgentDescriptor>? agent = null, Func<ToolDescriptor, ToolDescriptor>? tool = null)

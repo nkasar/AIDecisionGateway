@@ -29,6 +29,7 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<IOptions<OpenFgaOptions>>(),
             sp.GetRequiredService<FgaMetrics>()));
         services.AddSingleton<GrantSync>();
+        services.AddSingleton<IConsentStore, FgaConsentStore>();
         services.AddHostedService<OpenFgaBootstrapper>();
         services.AddHostedService<RegistryGrantSyncService>();
         return services;

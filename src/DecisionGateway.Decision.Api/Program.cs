@@ -71,6 +71,9 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     // People in the admin portal (P2.5): Keycloak tokens for the audit and kill-switch APIs.
     .AddAdminUsers(builder.Configuration);
 builder.Services.Configure<AdminOptions>(builder.Configuration.GetSection(AdminOptions.Section));
+// Consent Center (P2.6): where RequireConsent answers send the user, and how long revoked tokens are remembered.
+builder.Services.Configure<ConsentOptions>(builder.Configuration.GetSection(ConsentOptions.Section));
+builder.Services.AddSingleton<DecisionGateway.Decision.Engine.ConsentLinks>();
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
     .WithOrigins(builder.Configuration.GetSection("Gateway:CorsOrigins").Get<string[]>() ?? ["http://localhost:5600", "http://localhost:5173"])
     .AllowAnyHeader().AllowAnyMethod().WithExposedHeaders("WWW-Authenticate")));
@@ -160,6 +163,7 @@ app.MapGet("/v1/registry/revision", (IRegistryChangeFeed f) => Results.Ok(new { 
 // ---- Audit search, decision detail and kill switch (P2.5) ----
 app.MapAdminEndpoints();
 app.MapPolicyEndpoints();
+app.MapConsentEndpoints();
 app.AuditPolicyChanges();
 
 // ---- Admin ----

@@ -17,7 +17,8 @@ public sealed class DecisionEngine(
     TimeProvider clock,
     ILogger<DecisionEngine> logger,
     DecisionMetrics? metrics = null,
-    IApprovalGateway? approvals = null) : IDecisionEngine
+    IApprovalGateway? approvals = null,
+    ConsentLinks? consentLinks = null) : IDecisionEngine
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
@@ -112,6 +113,7 @@ public sealed class DecisionEngine(
             ShadowDecision = shadow,
             ApprovalId = approvalId,
             StepUp = outcome == DecisionOutcome.RequireStepUp ? ctx.StepUp : null,
+            Consent = outcome == DecisionOutcome.RequireConsent && ctx.Consent is { } needed ? needed with { Url = consentLinks?.UrlFor(needed) } : null,
             RetryAfterSeconds = RetryAfter(ctx, outcome, reasons)
         };
 
@@ -225,10 +227,12 @@ public sealed class DecisionEngine(
         return Math.Max(1, (int)Math.Ceiling((at - ctx.Now).TotalSeconds));
     }
 
-    /// <summary>Deny &gt; RequireStepUp &gt; RequireApproval &gt; Permit.</summary>
+    /// <summary>Deny &gt; RequireConsent &gt; RequireStepUp &gt; RequireApproval &gt; Permit.</summary>
     internal static (DecisionOutcome, IReadOnlyList<Reason>) Combine(Reason? denial, DecisionContext ctx)
     {
         if (denial is not null) return (DecisionOutcome.Deny, [denial]);
+        // Consent first: there is no point signing in again or asking an approver for a call the user hasn't allowed.
+        if (ctx.EscalationKinds.Contains(DecisionOutcome.RequireConsent)) return (DecisionOutcome.RequireConsent, ctx.Escalations);
         if (ctx.EscalationKinds.Contains(DecisionOutcome.RequireStepUp)) return (DecisionOutcome.RequireStepUp, ctx.Escalations);
         if (ctx.EscalationKinds.Contains(DecisionOutcome.RequireApproval)) return (DecisionOutcome.RequireApproval, ctx.Escalations);
         if (ctx.Tool is null) // nothing evaluated a tool: never permit by default
@@ -250,6 +254,8 @@ public sealed class DecisionEngine(
         if (ctx.Tool.Enforcement != EnforcementMode.Shadow && ctx.Agent.Enforcement != EnforcementMode.Shadow) return false;
         return !reasons.Any(r => r.Code.StartsWith("KILLSWITCH.", StringComparison.Ordinal) ||
                                  r.Code.StartsWith("ENGINE.", StringComparison.Ordinal) ||
+                                 // A user's "no" (or no "yes" yet) is theirs, not a rollout setting: shadow mode never overrides it.
+                                 r.Code.StartsWith("CONSENT.", StringComparison.Ordinal) ||
                                  r.Code is "REQUEST.TOOL_NOT_APPROVED" or "PRINCIPAL.AGENT_NOT_APPROVED");
     }
 

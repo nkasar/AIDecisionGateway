@@ -5,7 +5,7 @@ import { useAction, useLoad } from "../hooks";
 import { OUTCOMES, type AuditQuery, type AuditRecord, type Outcome } from "../types";
 
 const LABELS: Record<Outcome, string> = {
-  Permit: "Permit", PermitWithObligations: "Permit + obligations", Deny: "Deny", RequireApproval: "Approval", RequireStepUp: "Step-up"
+  Permit: "Permit", PermitWithObligations: "Permit + obligations", Deny: "Deny", RequireApproval: "Approval", RequireStepUp: "Step-up", RequireConsent: "Consent"
 };
 
 export function OutcomeBadge({ outcome }: { outcome: Outcome }) {

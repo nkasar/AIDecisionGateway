@@ -18,18 +18,26 @@ public sealed record GatewayRefusal(
     int? HttpStatus = null,
     string? ApprovalId = null,
     int? RetryAfter = null,
-    StepUpChallenge? StepUp = null)
+    StepUpChallenge? StepUp = null,
+    ConsentNeeded? Consent = null)
 {
     public const string ApprovalRequired = "approval_required";
     public const string StepUpRequired = "insufficient_user_authentication";
     public const string AccessDenied = "access_denied";
     public const string GatewayUnavailable = "gateway_unavailable";
     public const string LimitExceeded = "limit_exceeded";
+    public const string ConsentRequired = "consent_required";
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public bool IsPendingApproval => Error == ApprovalRequired || Decision == DecisionOutcome.RequireApproval;
     public bool IsStepUp => Error == StepUpRequired || Decision == DecisionOutcome.RequireStepUp;
+
+    /// <summary>
+    /// The user hasn't allowed this agent to use this tool (P2.6). Show them <see cref="ConsentNeeded.Url"/> in
+    /// <see cref="Consent"/>; once they allow it, the same call can be made again.
+    /// </summary>
+    public bool IsConsentRequired => Error == ConsentRequired || Decision == DecisionOutcome.RequireConsent;
 
     /// <summary>Refused by a rate, quota, cost, run or loop limit (BUDGET.* / LOOP.*).</summary>
     public bool IsLimit => Error == LimitExceeded || (Decision == DecisionOutcome.Deny && Reasons is [var first, ..] && IsLimitCode(first.Code));
@@ -76,8 +84,15 @@ public sealed record GatewayRefusal(
             RetryAfter: e.TryGetProperty("retryAfter", out var ra) && ra.ValueKind == JsonValueKind.Number && ra.TryGetInt32(out var secs) ? secs : null,
             StepUp: e.TryGetProperty("acr_values", out var acr) && acr.ValueKind == JsonValueKind.String
                     && e.TryGetProperty("max_age", out var age) && age.ValueKind == JsonValueKind.Number && age.TryGetInt32(out var maxAge)
-                ? new StepUpChallenge(acr.GetString()!, maxAge) : null);
+                ? new StepUpChallenge(acr.GetString()!, maxAge) : null,
+            Consent: e.TryGetProperty("consent", out var c) && c.ValueKind == JsonValueKind.Object ? ConsentOf(c) : null);
         return true;
+    }
+
+    private static ConsentNeeded? ConsentOf(JsonElement c)
+    {
+        string? Str(string name) => c.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        return Str("agent") is { } agent && Str("tool") is { } tool ? new ConsentNeeded(Str("user") ?? "", agent, tool, Str("task"), Str("url")) : null;
     }
 
     /// <summary>A refusal for a non-permit decision the agent got from the decision service itself.</summary>
@@ -87,6 +102,8 @@ public sealed record GatewayRefusal(
         DecisionOutcome.RequireApproval => new(ApprovalRequired, "This call needs human approval; it was not executed.", d.DecisionId, d.Decision, d.Reasons, ApprovalId: d.ApprovalId),
         DecisionOutcome.RequireStepUp => new(StepUpRequired, d.Reasons.FirstOrDefault(r => r.Code == "STEPUP.REQUIRED")?.Message ?? "The user must sign in again before this call.",
             d.DecisionId, d.Decision, d.Reasons, ApprovalId: d.ApprovalId, StepUp: d.StepUp),
+        DecisionOutcome.RequireConsent => new(ConsentRequired, d.Reasons.FirstOrDefault(r => r.Code == "CONSENT.REQUIRED")?.Message
+            ?? "The user has not allowed this agent to use this tool for them.", d.DecisionId, d.Decision, d.Reasons, Consent: d.Consent),
         _ when d.Reasons is [var first, ..] && IsLimitCode(first.Code) => new(LimitExceeded, first.Message, d.DecisionId, d.Decision, d.Reasons, RetryAfter: d.RetryAfterSeconds),
         _ => new(AccessDenied, d.Reasons.FirstOrDefault()?.Message ?? "Denied.", d.DecisionId, d.Decision, d.Reasons)
     };

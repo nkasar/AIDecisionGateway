@@ -37,6 +37,12 @@ export function signInAgain(users: UserManager): Promise<void> {
   return users.signinRedirect({ prompt: "login", max_age: 0 });
 }
 
+/** The first sign-in. The page comes back where it was, so a link into the portal (such as a consent request) still works. */
+export function signIn(users: UserManager): Promise<void> {
+  window.sessionStorage.setItem(RETURN_KEY, window.location.hash);
+  return users.signinRedirect();
+}
+
 /** Finishes a sign-in redirect if this page load is one, then returns the signed-in user (or null). */
 export async function currentUser(users: UserManager): Promise<User | null> {
   const params = new URLSearchParams(window.location.search);

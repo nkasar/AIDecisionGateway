@@ -2,7 +2,7 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { User, UserManager } from "oidc-client-ts";
 import { App } from "./App";
-import { createUserManager, currentUser, loadConfig, type Config } from "./auth";
+import { createUserManager, currentUser, loadConfig, signIn, type Config } from "./auth";
 import "./styles.css";
 
 function Root() {
@@ -23,8 +23,8 @@ function Root() {
     return (
       <div className="signin">
         <h1>Gateway Admin</h1>
-        <p>Approve the tool calls that wait for a person, search what the gateway decided, stop an agent at once, and control which AI agents may call which tools.</p>
-        <button className="primary" onClick={() => void state.users.signinRedirect()}>Sign in</button>
+        <p>Choose which AI agents may act for you, approve the tool calls that wait for a person, search what the gateway decided, stop an agent at once, and control which AI agents may call which tools.</p>
+        <button className="primary" onClick={() => void signIn(state.users)}>Sign in</button>
       </div>
     );
   }

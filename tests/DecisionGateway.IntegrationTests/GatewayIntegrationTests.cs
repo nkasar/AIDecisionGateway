@@ -84,8 +84,10 @@ public sealed class GatewayIntegrationTests(GatewayStack stack)
 
         Assert.Equal(DecisionOutcome.Permit, (await stack.DecideAsync(bob, "kb.search", new { query = "vpn" })).Decision);
         Assert.Equal(DecisionOutcome.Deny, (await stack.DecideAsync(bob, "invoices.get", new { invoiceId = "INV-77" })).Decision);
+        // carol's consent expired: the call asks her again (P2.6) rather than refusing outright.
         var expired = await stack.DecideAsync(carol, "kb.search", new { query = "printer" });
-        Assert.Equal(DecisionOutcome.Deny, expired.Decision);
+        Assert.Equal(DecisionOutcome.RequireConsent, expired.Decision);
+        Assert.Equal("CONSENT.REQUIRED", expired.Reasons[0].Code);
     }
 
     [Fact]

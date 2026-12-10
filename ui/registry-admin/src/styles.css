@@ -112,3 +112,10 @@ header.top nav a.group-start::before { content: ""; position: absolute; left: -8
 .ok.inline, .warn.inline { padding: 2px 8px; display: inline-block; }
 .inline-form { display: flex; gap: 6px; align-items: center; }
 ul.reasons { margin: 0; padding-left: 18px; }
+
+/* Consent Center (P2.6) */
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.row h3 { margin: 0; }
+label.check { display: flex; flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 4px 0; font-weight: normal; color: var(--ink); font-size: 14px; }
+fieldset.choices { display: block; border: 1px solid var(--line); border-radius: 6px; margin: 12px 0; padding: 8px 12px; }
+legend { font-weight: 600; padding: 0 4px; }

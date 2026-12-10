@@ -151,15 +151,18 @@ await using (var bob = await Session.StartAsync("bob", "support-copilot"))
     await Run(bob, "pay an invoice (tool not granted)", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 10, ["currency"] = "USD" }, "not_offered");
 }
 
-// carol's consent for support-copilot has expired: kb.search is not offered, and if the model calls it
-// anyway (a stale tool list, a hallucinated call) the in-process check refuses before the function runs.
+// carol's consent for support-copilot has expired (P2.6): kb.search is still offered, so the call can ask her. The
+// in-process check gets RequireConsent before the function runs, and the model is told where carol can allow it.
 await using (var carol = await Session.StartAsync("carol", "support-copilot"))
 {
-    await Run(carol, "search the KB for 'printer'", "kb.search", new() { ["query"] = "printer" }, "not_offered");
+    Check("carol/support-copilot: kb.search offered (consent is asked for, not hidden)", carol.Tools.Any(t => t.Name == "kb.search") ? "offered" : "hidden", "offered");
     var runsBefore = Session.KbSearchRuns;
-    await Run(carol, "model calls the hidden kb.search anyway", "kb.search", new() { ["query"] = "printer" }, GatewayToolOutcome.Denied,
-        tools: carol.Tools.Concat(Session.LocalTools(carol.Gateway).Where(f => f.Name == "kb.search")));
-    Check("carol/support-copilot: refused kb.search never ran", Session.KbSearchRuns == runsBefore ? "did not run" : "RAN", "did not run");
+    var asked = await Run(carol, "search the KB for 'printer'", "kb.search", new() { ["query"] = "printer" }, GatewayToolOutcome.ConsentRequired);
+    Check("carol/support-copilot: kb.search never ran without consent", Session.KbSearchRuns == runsBefore ? "did not run" : "RAN", "did not run");
+    Check("carol/support-copilot: the model is told where carol can allow it",
+        asked.ValueKind == JsonValueKind.Object && asked.TryGetProperty("consentUrl", out var url) && url.GetString() is { } link
+            ? link[link.IndexOf('#')..].Split("&task=")[0] : "no link",
+        "#consent?agent=support-copilot&tool=kb.search");   // plus &task=, the agent's current task
 }
 
 // ---- report-bot: autonomous, no user (client credentials) --------------------------------------

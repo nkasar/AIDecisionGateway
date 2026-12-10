@@ -233,6 +233,8 @@ services:
       Gateway__Policy__BusinessHours__Days__4: Friday
       Gateway__Policy__BusinessHours__Days__5: Saturday
       Gateway__Policy__BusinessHours__Days__6: Sunday
+      # Consent Center (P2.6): RequireConsent answers link the user here.
+      Gateway__Consent__PortalUrl: http://localhost:5600
       Gateway__Registry__Provider: Http
       Gateway__Registry__Url: http://registry:8080
       Gateway__Registry__TokenUrl: http://sts:8080/connect/token

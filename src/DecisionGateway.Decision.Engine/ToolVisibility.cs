@@ -5,10 +5,15 @@ namespace DecisionGateway.Decision.Engine;
 /// <summary>
 /// Which tools a caller should be shown (e.g. in an MCP <c>tools/list</c>), so agents are never offered tools
 /// they can't use. Checks everything that doesn't depend on call arguments: kill switch, lifecycle, agent tier,
-/// scopes, agent and user grants and consent. Per-call checks (resource, argument rules) still run on each call.
+/// scopes, agent and user grants, and revoked tokens. Per-call checks (resource, argument rules) still run on each call.
 /// Shadow-mode tools stay visible because their calls go through.
+/// <para>
+/// The user's consent is not checked: a tool the user hasn't allowed yet is still offered, so the agent can call it and
+/// the call can ask the user (RequireConsent, P2.6) instead of the tool silently never appearing.
+/// </para>
 /// </summary>
-public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, IFgaAuthorizer fga, TimeProvider clock)
+public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, IFgaAuthorizer fga, TimeProvider clock,
+    ITokenRevocations? revocations = null)
 {
     public async Task<IReadOnlyList<string>> VisibleToolsAsync(GatewayPrincipal p, CancellationToken ct)
     {
@@ -18,6 +23,7 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
             if (await registry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct) is not { Status: LifecycleStatus.Approved }) return [];
         var agent = (await registry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated) return [];
+        if (await PrincipalStage.RevokedAsync(revocations, p, ct) is not null) return [];
 
         var candidates = new List<ToolDescriptor>();
         foreach (var tool in await registry.ListToolsAsync(ct))
@@ -38,7 +44,7 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
             Now = now,
             Tool = t,
             Agent = agent
-        }));
+        }, includeConsent: false));
         var all = perTool.Values.SelectMany(c => c).DistinctBy(c => c.ToString()).ToList();
         var results = (await fga.CheckAsync(all, FgaConsistency.MinimizeLatency, ct))
             .ToDictionary(r => r.Check.ToString(), r => r.Allowed && r.Error is null);

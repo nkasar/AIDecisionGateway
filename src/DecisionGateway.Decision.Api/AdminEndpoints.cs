@@ -20,7 +20,7 @@ public static class AdminAuth
     public const string UserScheme = "user";
     /// <summary>The authentication type of identities from <see cref="UserScheme"/>, to tell people from machines.</summary>
     public const string PersonType = "keycloak";
-    public const string AuditPolicy = "audit", OperatorPolicy = "operator", AdminReadPolicy = "admin.read";
+    public const string AuditPolicy = "audit", OperatorPolicy = "operator", AdminReadPolicy = "admin.read", PersonPolicy = "person";
     public const string AuditReaderRole = "audit.reader", OperatorRole = "gateway.operator";
 
     public static Microsoft.AspNetCore.Authentication.AuthenticationBuilder AddAdminUsers(this Microsoft.AspNetCore.Authentication.AuthenticationBuilder auth, IConfiguration configuration)
@@ -50,7 +50,10 @@ public static class AdminAuth
             .AddPolicy(OperatorPolicy, p => p.AddAuthenticationSchemes(schemes).RequireAuthenticatedUser()
                 .RequireAssertion(c => AdminCaller.From(c.User) is { CanOperate: true }))
             .AddPolicy(AdminReadPolicy, p => p.AddAuthenticationSchemes(schemes).RequireAuthenticatedUser()
-                .RequireAssertion(c => AdminCaller.From(c.User) is { CanReadAudit: true } or { CanOperate: true }));
+                .RequireAssertion(c => AdminCaller.From(c.User) is { CanReadAudit: true } or { CanOperate: true }))
+            // Any person signed in to Keycloak, whatever their roles: the Consent Center is for everyone (P2.6).
+            .AddPolicy(PersonPolicy, p => p.AddAuthenticationSchemes(UserScheme).RequireAuthenticatedUser()
+                .RequireAssertion(c => AdminCaller.From(c.User) is { IsPerson: true }));
     }
 }
 

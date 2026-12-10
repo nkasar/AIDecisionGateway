@@ -11,8 +11,9 @@
         }
       }
     },
+    { "type": "agent" },
     {
-      "type": "agent",
+      "type": "delegation",
       "relations": { "delegator": { "this": {} } },
       "metadata": {
         "relations": {
@@ -74,10 +75,14 @@
   "conditions": {
     "consent_valid": {
       "name": "consent_valid",
-      "expression": "current_time < consent_expires",
+      "expression": "current_time < consent_expires && (consent_task == \"\" || consent_task == current_task)",
       "parameters": {
         "current_time": { "type_name": "TYPE_NAME_TIMESTAMP" },
-        "consent_expires": { "type_name": "TYPE_NAME_TIMESTAMP" }
+        "current_task": { "type_name": "TYPE_NAME_STRING" },
+        "consent_expires": { "type_name": "TYPE_NAME_TIMESTAMP" },
+        "consent_task": { "type_name": "TYPE_NAME_STRING" },
+        "consent_granted": { "type_name": "TYPE_NAME_TIMESTAMP" },
+        "consent_kind": { "type_name": "TYPE_NAME_STRING" }
       }
     },
     "amount_within_limit": {

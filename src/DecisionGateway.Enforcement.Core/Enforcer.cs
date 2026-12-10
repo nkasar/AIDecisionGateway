@@ -21,12 +21,16 @@ public sealed record EnforcementResult(bool Forward, int StatusCode, object? Bod
         {
             error, message, decisionId = decision?.DecisionId, decision = decision?.Decision, reasons = decision?.Reasons,
             approvalId = decision?.ApprovalId, retryAfter = decision?.RetryAfterSeconds,
-            acr_values = decision?.StepUp?.AcrValues, max_age = decision?.StepUp?.MaxAge
+            acr_values = decision?.StepUp?.AcrValues, max_age = decision?.StepUp?.MaxAge,
+            consent = decision?.Consent is { } c ? new { c.Agent, c.Tool, c.Task, c.Url } : null
         }, null, decision)
         { Error = error };
 
     /// <summary>Refusal code for a call stopped by a rate, quota, cost, run or loop limit.</summary>
     public const string LimitExceeded = "limit_exceeded";
+
+    /// <summary>Refusal code when the user has not allowed this agent to use this tool for them (P2.6).</summary>
+    public const string ConsentRequired = "consent_required";
 
     /// <summary>Refusal code when the user must sign in again more strongly (RFC 9470).</summary>
     public const string StepUpRequired = "insufficient_user_authentication";
@@ -95,6 +99,9 @@ public static class Outcomes
         DecisionOutcome.RequireStepUp => EnforcementResult.Stop(StatusCodes.Status401Unauthorized, EnforcementResult.StepUpRequired,
             (d.Reasons.FirstOrDefault(r => r.Code is "STEPUP.CONFIRMATION_REQUESTED" or "STEPUP.CONFIRMATION_UNAVAILABLE")
              ?? d.Reasons.FirstOrDefault(r => r.Code == "STEPUP.REQUIRED"))?.Message ?? "The user must sign in again before this call.", d),
+        // The user hasn't allowed this agent to use this tool: 403, with where to allow it.
+        DecisionOutcome.RequireConsent => EnforcementResult.Stop(StatusCodes.Status403Forbidden, EnforcementResult.ConsentRequired,
+            d.Reasons.FirstOrDefault(r => r.Code == "CONSENT.REQUIRED")?.Message ?? "The user has not allowed this agent to use this tool for them.", d),
         // Over a limit: 429, and retryAfter (seconds) in the body when waiting helps.
         _ when d.Reasons.Count > 0 && BudgetCodes.IsBudget(d.Reasons[0].Code) && d.Reasons[0].Code != BudgetCodes.Unavailable =>
             EnforcementResult.Stop(StatusCodes.Status429TooManyRequests, EnforcementResult.LimitExceeded, d.Reasons[0].Message, d),

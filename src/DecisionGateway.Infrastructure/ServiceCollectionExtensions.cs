@@ -69,6 +69,8 @@ public static class ServiceCollectionExtensions
             if (string.IsNullOrWhiteSpace(redisConnection))
                 throw new InvalidOperationException("Gateway:KillSwitch:Provider is Redis but ConnectionStrings:redis is not set.");
             services.AddSingleton<IKillSwitch, RedisKillSwitch>();
+            // Revoked tokens (P2.6) live where kill switches do, so every node refuses them.
+            services.AddSingleton<ITokenRevocations, DecisionGateway.Infrastructure.Consent.RedisTokenRevocations>();
         }
         else
         {

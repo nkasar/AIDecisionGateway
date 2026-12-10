@@ -164,7 +164,10 @@ Invoke-Decision "bob/support-copilot: search KB"                 $bobSupport   "
 Invoke-Decision "bob/support-copilot: ticket in support queue"   $bobSupport   "tickets.create" @{ queue = "support"; title = "VPN down" } "PermitWithObligations" | Out-Null
 Invoke-Decision "bob/support-copilot: ticket in finance queue"   $bobSupport   "tickets.create" @{ queue = "finance"; title = "Refund" } "Deny" | Out-Null
 Invoke-Decision "bob/support-copilot: read INV-77 (no access)"   $bobSupport   "invoices.get"   @{ invoiceId = "INV-77" } "Deny" | Out-Null
-Invoke-Decision "carol/support-copilot: consent expired"         $carolSupport "kb.search"      @{ query = "printer" } "Deny" | Out-Null
+$asked = Invoke-Decision "carol/support-copilot: consent expired, asks" $carolSupport "kb.search" @{ query = "printer" } "RequireConsent"
+# The link opens carol's Consent Center with the agent, the tool and the task (the token's task id) filled in.
+$link = "$($asked.consent.url)" -replace "&task=$([regex]::Escape("$($asked.consent.task)"))$", ""
+Add-Check "consent: the answer links to the Consent Center" "$($asked.reasons[0].code) $link $([bool]$asked.consent.task)" "CONSENT.REQUIRED http://localhost:5600/#consent?agent=support-copilot&tool=kb.search True"
 # report-bot (autonomous, tier 1)
 Invoke-Decision "report-bot: read INV-42"                        $reportBot    "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
 Invoke-Decision "report-bot: read INV-42 again (cached)"         $reportBot    "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
@@ -611,6 +614,61 @@ if (-not $UseDevLogin) {
         Set-Bundle (Join-Path $work "bundle.json") (Join-Path $work "bundle.json.sig")
         Remove-Item -Recurse -Force $work
     }
+
+    # ---- Consent Center (P2.6): users decide which agents act for them, per tool, and revoke at once. ----
+    Write-Host "Giving and revoking consent as users ($Pdp/v1/me/consents)..." -ForegroundColor Cyan
+    function Invoke-InRun([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$RunId, [string]$Expect) {
+        $body = @{ tool = $Tool; arguments = $Arguments; runId = $RunId } | ConvertTo-Json -Depth 5
+        $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $body
+        Add-Result $Label $r $Expect ""
+        return $r
+    }
+    $mine = (Invoke-Admin Get "/v1/me/consents" "carol").Body
+    $carolKb = @($mine.consents | Where-Object { $_.agent -eq "support-copilot" -and $_.tool -eq "kb.search" -and $_.active })
+    Add-Check "consent: carol sees support-copilot may not search for her" "$($mine.user) $($carolKb.Count)" "user:carol 0"
+
+    # carol allows kb.search for one task only: that task passes, any other is asked again.
+    $task = "demo-task-$run"
+    $granted = Invoke-Admin Post "/v1/me/consents" "carol" @{ agent = "support-copilot"; tools = @("kb.search"); kind = "Task"; task = $task }
+    Add-Check "consent: carol allows kb.search for one task" "$($granted.Status) $($granted.Body.consents[0].kind) $($granted.Body.consents[0].task)" "200 Task $task"
+    Invoke-InRun "CONSENT (task) carol/support-copilot: search in that task" $carolSupport "kb.search" @{ query = "printer" } $task "Permit" | Out-Null
+    Invoke-InRun "CONSENT (task) carol/support-copilot: search in another task" $carolSupport "kb.search" @{ query = "printer" } "other-$run" "RequireConsent" | Out-Null
+    $withdrawn = Invoke-Admin Delete "/v1/me/consents/support-copilot/kb.search" "carol"
+    Add-Check "consent: carol withdraws it" $withdrawn.Status "204"
+    Invoke-InRun "consent withdrawn: carol's search in that task" $carolSupport "kb.search" @{ query = "printer" } $task "RequireConsent" | Out-Null
+
+    # alice revokes email.send for invoice-assistant: her next call is asked, not sent. Allowing a tier-3 tool again
+    # needs a recent MFA sign-in.
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $revoked = Invoke-Admin Delete "/v1/me/consents/invoice-assistant/email.send" "alice"
+    $afterRevoke = Invoke-Decision "CONSENT revoked: alice/invoice-assistant email" $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "After revoke $run" } "RequireConsent"
+    $sw.Stop()
+    Add-Check "consent: alice's revoke applies to the next call (under 30 s)" "$($revoked.Status) $($afterRevoke.decision) $($sw.Elapsed.TotalSeconds -lt 30)" "204 RequireConsent True"
+    $weakGrant = Invoke-Admin Post "/v1/me/consents" "alice" @{ agent = "invoice-assistant"; tools = @("email.send"); kind = "Standing" }
+    Add-Check "consent: allowing a tier-3 tool needs a recent MFA sign-in" "$($weakGrant.Status) $($weakGrant.Body.code)" "401 insufficient_user_authentication"
+    $regranted = Invoke-Admin Post "/v1/me/consents" "alice" @{ agent = "invoice-assistant"; tools = @("email.send"); kind = "Standing" } -Mfa
+    Add-Check "consent: alice allows email.send again (MFA)" $regranted.Status "200"
+    Invoke-Decision "consent given again: alice/invoice-assistant email" $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "After consent $run" } "PermitWithObligations" | Out-Null
+
+    # bob revokes support-copilot altogether: every tool, and the tokens it already holds for him.
+    $bobOld = Get-DelegatedToken "bob" "support-copilot"
+    $all = Invoke-Admin Post "/v1/me/consents/support-copilot:revoke" "bob" @{ reason = "demo: stop acting for me" }
+    Add-Check "consent: bob revokes support-copilot (3 tools)" "$($all.Status) $(@($all.Body.tools).Count)" "200 3"
+    Invoke-Decision "CONSENT agent revoked: bob's old token searches KB" $bobOld "kb.search" @{ query = "reset vpn" } "Deny" | Out-Null
+    $oldVisible = Invoke-RestMethod "$Pdp/v1/tools/visible" -Headers @{ Authorization = "Bearer $bobOld" }
+    Add-Check "consent: the revoked token sees no tools" "$(@($oldVisible.tools).Count)" "0"
+    $granted = Invoke-Admin Post "/v1/me/consents" "bob" @{ agent = "support-copilot"; tools = @("kb.search", "tickets.create", "invoices.get"); kind = "Standing" }
+    Add-Check "consent: bob allows support-copilot again" $granted.Status "200"
+    Invoke-Decision "consent given again: bob's old token still refused" $bobOld "kb.search" @{ query = "reset vpn" } "Deny" | Out-Null
+    Start-Sleep -Milliseconds 1100   # tokens issued in the second of the revocation are refused too
+    Invoke-Decision "consent given again: bob's new token searches KB" (Get-DelegatedToken "bob" "support-copilot") "kb.search" @{ query = "reset vpn" } "Permit" | Out-Null
+
+    # Admins review consents per agent; every change is in the decision audit.
+    $review = @((Invoke-Admin Get "/v1/admin/consents?agent=support-copilot" "carol").Body | Where-Object { $_.user -eq "user:bob" -and $_.active })
+    Add-Check "consent: carol (audit.reader) reviews support-copilot's consents" "$($review.Count)" "3"
+    Add-Check "consent: alice may not review others' consents" (Invoke-Admin Get "/v1/admin/consents" "alice").Status "403"
+    $consentLog = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.consent&user=bob&limit=2" "carol").Body.items)
+    Add-Check "consent: changes are in the audit" (($consentLog | ForEach-Object { $_.reasons[0].code }) -join "; ") "CONSENT.GRANTED; CONSENT.AGENT_REVOKED"
 }
 
 $Results | Format-Table -AutoSize -Wrap

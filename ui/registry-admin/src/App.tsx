@@ -10,12 +10,14 @@ import { Approvals } from "./views/Approvals";
 import { Audit } from "./views/Audit";
 import { CallApprovals } from "./views/CallApprovals";
 import { ChangeLog } from "./views/ChangeLog";
+import { Consents } from "./views/Consents";
 import { KillSwitch } from "./views/KillSwitch";
 import { Tools } from "./views/Tools";
 
-type Tab = "calls" | "audit" | "killswitch" | "matrix" | "agents" | "tools" | "approvals" | "log";
-/** One portal (P2.5): approvals, then operations (audit, kill switch), then the registry. */
-const TABS: { id: Tab; label: string; group: "Approvals" | "Operations" | "Registry" }[] = [
+type Tab = "consent" | "calls" | "audit" | "killswitch" | "matrix" | "agents" | "tools" | "approvals" | "log";
+/** One portal (P2.5): your consents (P2.6), approvals, then operations (audit, kill switch), then the registry. */
+const TABS: { id: Tab; label: string; group: "Me" | "Approvals" | "Operations" | "Registry" }[] = [
+  { id: "consent", label: "My consents", group: "Me" },
   { id: "calls", label: "Call approvals", group: "Approvals" },
   { id: "audit", label: "Audit", group: "Operations" }, { id: "killswitch", label: "Kill switch", group: "Operations" },
   { id: "matrix", label: "Access matrix", group: "Registry" }, { id: "agents", label: "Agents", group: "Registry" },
@@ -26,10 +28,18 @@ const TABS: { id: Tab; label: string; group: "Approvals" | "Operations" | "Regis
 /** How often the portal checks for new calls waiting for the signed-in approver. */
 const BADGE_POLL_MS = 15000;
 
-/** The screen and selected item live in the URL hash (#agents/support-copilot), so links and Back work. */
-function readHash(): { tab: Tab; id: string | null } {
-  const [tab, ...rest] = window.location.hash.replace(/^#\/?/, "").split("/");
-  return { tab: (TABS.some(t => t.id === tab) ? tab : "matrix") as Tab, id: rest.length ? decodeURIComponent(rest.join("/")) : null };
+/**
+ * The screen and selected item live in the URL hash (#agents/support-copilot), so links and Back work. A query after
+ * the screen carries a request into it: #consent?agent=support-copilot&tool=kb.search (the link in a RequireConsent answer).
+ */
+function readHash(): { tab: Tab; id: string | null; query: URLSearchParams } {
+  const [path, search = ""] = window.location.hash.replace(/^#\/?/, "").split("?");
+  const [tab, ...rest] = path.split("/");
+  return {
+    tab: (TABS.some(t => t.id === tab) ? tab : "matrix") as Tab,
+    id: rest.length ? decodeURIComponent(rest.join("/")) : null,
+    query: new URLSearchParams(search)
+  };
 }
 
 export function App({ users, user, apiUrl, approvalsUrl, pdpUrl, traceUrl }: {
@@ -89,7 +99,7 @@ export function App({ users, user, apiUrl, approvalsUrl, pdpUrl, traceUrl }: {
       <header className="top">
         <h1>Gateway Admin</h1>
         <nav>
-          {TABS.filter(t => (t.id !== "calls" || session.approvals) && (t.group !== "Operations" || admin) &&
+          {TABS.filter(t => (t.id !== "consent" || session.gateway) && (t.id !== "calls" || session.approvals) && (t.group !== "Operations" || admin) &&
               (t.id !== "audit" || admin?.canReadAudit)).map((t, i, shown) => (
             <a key={t.id} href={`#${t.id}`} className={[route.tab === t.id ? "active" : "", i > 0 && shown[i - 1].group !== t.group ? "group-start" : ""].join(" ").trim()}>
               {t.label}
@@ -109,6 +119,7 @@ export function App({ users, user, apiUrl, approvalsUrl, pdpUrl, traceUrl }: {
         </div>
       )}
       <main>
+        {route.tab === "consent" && <Consents request={route.query} />}
         {route.tab === "audit" && <Audit selected={route.id} onSelect={id => go("audit", id)} />}
         {route.tab === "killswitch" && <KillSwitch onOpenAudit={id => go("audit", id)} />}
         {route.tab === "calls" && <CallApprovals selected={route.id} onSelect={id => go("calls", id)} onChanged={refreshBadge} />}

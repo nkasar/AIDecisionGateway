@@ -19,6 +19,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IDecisionStage, StepUpStage>();
         services.AddSingleton<IDecisionStage, BudgetStage>();
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();
+        services.TryAddSingleton<ITokenRevocations, InMemoryTokenRevocations>();
         services.AddSingleton<IDecisionStage, ApprovalStage>();
         services.AddMetrics();
         services.AddSingleton<DecisionMetrics>();

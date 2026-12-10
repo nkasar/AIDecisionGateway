@@ -56,7 +56,7 @@ public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
 /// <summary>Stage 3: the calling agent is registered, approved, cleared for the tool's tier, and used in its declared mode.</summary>
 /// <remarks>Without a policy engine it also asks for approval when an agent acting on its own calls an irreversible tool;
 /// with one, the Cedar policy <c>autonomous-irreversible</c> does that (same reason code).</remarks>
-public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = null) : IDecisionStage
+public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = null, ITokenRevocations? revocations = null) : IDecisionStage
 {
     public string Name => "Principal";
     public int Order => 300;
@@ -79,6 +79,9 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
         ctx.Agent = agent;
         var tool = ctx.Tool!;
 
+        if (await RevokedAsync(revocations, p, ct) is { } revoked)
+            return StageResult.Deny("CONSENT.TOKEN_REVOKED", $"{p.Subject} revoked {revoked}'s access; tokens issued before the revocation are refused.");
+
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)
             return StageResult.Deny("PRINCIPAL.DELEGATION_REQUIRED", $"{agent.Id} is a delegated agent and must act on behalf of a user.");
 
@@ -90,6 +93,22 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
                 new Reason("POLICY.AUTONOMOUS_IRREVERSIBLE", $"Autonomous agents need approval for irreversible tool {tool.Id}."));
 
         return StageResult.Ok($"{agent.Id} ({agent.Autonomy}, tier {agent.RiskTier})");
+    }
+
+    /// <summary>
+    /// The agent in the token's chain whose access the user revoked after the token was issued, if any (P2.6). Times
+    /// are whole seconds (<c>iat</c>), so a token issued in the same second as the revocation is refused too.
+    /// </summary>
+    public static async ValueTask<string?> RevokedAsync(ITokenRevocations? revocations, GatewayPrincipal p, CancellationToken ct)
+    {
+        if (revocations is null || !p.IsDelegated) return null;
+        foreach (var actor in p.Actors)
+        {
+            if (await revocations.RevokedBeforeAsync(p.Subject, actor, ct) is { } cutoff
+                && (p.IssuedAt is not { } iat || iat.ToUnixTimeSeconds() <= cutoff.ToUnixTimeSeconds()))
+                return actor;
+        }
+        return null;
     }
 }
 
@@ -127,15 +146,35 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
         if (failed is not null)
             return StageResult.Deny("FGA.UNAVAILABLE", $"Authorization check failed ({failed.Error}); failing closed.");
 
-        var denied = results.FirstOrDefault(r => !r.Allowed);
+        var denied = results.FirstOrDefault(r => !r.Allowed && !IsConsent(r.Check));
         if (denied is not null)
             return StageResult.Deny("FGA.RELATIONSHIP_MISSING", $"Not allowed: {denied.Check}.");
+
+        // Everything else allows the call: only the user's consent is missing (never given, expired, revoked, or for
+        // another task). The user can give it, so ask rather than refuse (P2.6).
+        if (results.FirstOrDefault(r => !r.Allowed) is { } consent)
+        {
+            var p = ctx.Principal;
+            ctx.Consent = new ConsentNeeded(p.Subject, GatewayPrincipal.IdOf(p.PrimaryAgent!), ctx.Tool!.Id, TaskOf(ctx), null);
+            return new StageResult.EscalateResult(DecisionOutcome.RequireConsent, new Reason("CONSENT.REQUIRED",
+                $"{p.Subject} has not allowed {p.PrimaryAgent} to use {ctx.Tool.Id} for them{(TaskOf(ctx) is { } t ? $" in task {t}" : "")}, or that consent has ended."));
+        }
 
         var cached = results.Count(r => r.FromCache);
         return StageResult.Ok($"{results.Count} checks passed ({cached} from cache)");
     }
 
-    internal static List<FgaCheck> BuildChecks(DecisionContext ctx)
+    public const string ConsentRelation = "delegator";
+
+    /// <summary>The FGA object for one agent using one tool for a user: <c>delegation:invoice-assistant/payments.pay</c>.</summary>
+    public static string DelegationObject(string agentId, string toolId) => $"delegation:{agentId}/{toolId}";
+
+    private static bool IsConsent(FgaCheck c) => c.Relation == ConsentRelation && c.Object.StartsWith("delegation:", StringComparison.Ordinal);
+
+    /// <summary>The task a task-bound consent must match: the call's run id, else the token's task id.</summary>
+    public static string? TaskOf(DecisionContext ctx) => ctx.Request.RunId ?? ctx.Principal.TaskId;
+
+    internal static List<FgaCheck> BuildChecks(DecisionContext ctx, bool includeConsent = true)
     {
         var p = ctx.Principal;
         var tool = ctx.Tool!;
@@ -155,9 +194,14 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
             : null;
         if (p.IsDelegated)
         {
-            // Consent depends on the current time, so it is never cached.
-            checks.Add(new FgaCheck(p.Subject, "delegator", p.PrimaryAgent!,
-                new Dictionary<string, object> { ["current_time"] = ctx.Now.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) }));
+            // The user's consent for this agent and this tool. It depends on the time and the task, so it is never cached.
+            if (includeConsent)
+                checks.Add(new FgaCheck(p.Subject, ConsentRelation, DelegationObject(GatewayPrincipal.IdOf(p.PrimaryAgent!), tool.Id),
+                    new Dictionary<string, object>
+                    {
+                        ["current_time"] = ctx.Now.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+                        ["current_task"] = TaskOf(ctx) ?? ""
+                    }));
             checks.Add(new FgaCheck(p.Subject, "allowed_user", toolObj, Cacheable: cacheable, ContextualTuples: membership));
             principalForResource = p.Subject;
         }

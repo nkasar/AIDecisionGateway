@@ -23,7 +23,8 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.3 CIBA | A user who isn't at the screen confirms the exact call on their device (Keycloak CIBA, mock authenticator); the confirmation is a single-use grant for that call | Done |
 | 2 | P2.5 Admin portal v1 | One portal for approvals, operations and the registry: audit search with decision detail (stages, linked approval, trace, chain check), and a kill-switch screen for operators who have stepped up | Done |
 | 2 | P2.7 Contextual policy | Cedar policies in the decision service (in-process, WebAssembly): an agent acting alone on an irreversible tool, tier 3 out of hours, classification ceiling; shadow policies; signed bundles that hot-reload and roll back; policy CI with tests and a replay of recorded decisions | Done |
-| 2 | P2.6, P2.8 | Consent center, DPoP | Next: P2.6 |
+| 2 | P2.6 Consent Center | Users allow each agent per tool (standing, until a date, or for one task), see and revoke it in the portal; a call without consent asks for it; revoking an agent also stops its tokens | Done |
+| 2 | P2.8 | DPoP | Next |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -57,6 +58,7 @@ KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenF
 | `Permit` / `PermitWithObligations` | Run the call (obligations: idempotency key, token lifetime, audit level) |
 | `RequireApproval` | A person must approve this exact call first; the response carries `approvalId` |
 | `RequireStepUp` | The user must sign in again more strongly; the response carries `stepUp: {acr_values, max_age}` |
+| `RequireConsent` | The user hasn't allowed this agent to use this tool (or the consent ended); the response carries `consent: {agent, tool, task, url}`, a link to the Consent Center |
 | `Deny` | Refused, with reason codes such as `FGA.RELATIONSHIP_MISSING`, `BUDGET.RATE`, `LOOP.REPEATED` |
 
 Combining order: Deny > RequireStepUp > RequireApproval > Permit. Every outcome has reason codes and per-stage timings.
@@ -70,7 +72,7 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 140 scenarios:
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 161 scenarios:
 - decisions across 6 tools, including shadow mode and a batch;
 - real tool calls through the HTTP proxy and the MCP proxy;
 - the kill switch on and off;
@@ -81,9 +83,10 @@ The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and r
 - [confirmation on the user's device](#confirmation-on-the-users-device-ciba): alice confirms one payment on her phone and declines another;
 - the [admin portal's APIs](#audit-search-and-kill-switch-admin-portal) as people: carol searches the audit and checks a record against the chain, alice is refused, and bob steps up before engaging and releasing a kill switch, both recorded in the audit;
 - [contextual policy](#contextual-policy-cedar): a shadow policy reports what it would deny, an edited bundle is refused, a signed one that enforces the policy hot-loads, and bob rolls it back;
+- the [Consent Center](#consent-center): carol's expired consent asks rather than refuses, she allows one task only, alice revokes email and is asked at the next call, and bob revokes support-copilot, whose old token then stops working;
 - the audit, registry and approval hash chains.
 
-Expected last line: `All 140 scenarios returned the expected decision.` It can be re-run against the same stack.
+Expected last line: `All 161 scenarios returned the expected decision.` It can be re-run against the same stack.
 
 Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
 
@@ -167,7 +170,7 @@ Routes come from the `http` binding in each tool manifest (`policies/manifests/t
 Agents point any MCP client at `http://localhost:5400/mcp` with their gateway token (stateless Streamable HTTP).
 
 - **Discovery (RFC 9728).** Without a token the proxy answers 401 with `WWW-Authenticate: Bearer resource_metadata=...`; `/.well-known/oauth-protected-resource/mcp` names the resource and the authorization server.
-- **`tools/list` is filtered.** An agent sees a tool only if it is in the registry with an `mcp` binding, its upstream definition still matches the reviewed pin, and the decision service's `GET /v1/tools/visible` allows it (kill switch, lifecycle, agent tier, scopes, agent and user grants, consent). Tools are shown under their registry id (`payments.pay`), never the upstream name.
+- **`tools/list` is filtered.** An agent sees a tool only if it is in the registry with an `mcp` binding, its upstream definition still matches the reviewed pin, and the decision service's `GET /v1/tools/visible` allows it (kill switch, lifecycle, agent tier, scopes, agent and user grants, revoked tokens). A tool the user hasn't consented to yet is still offered, so the call can ask them. Tools are shown under their registry id (`payments.pay`), never the upstream name.
 - **Description pinning.** The manifest stores `pin`: sha256 of the upstream tool's name, description and input schema. If a server changes any of them (tool poisoning, "rug pull"), the tool disappears until someone reviews it and updates the pin. Upstream tools that aren't registered (`export_contacts` on the email server) are never offered. `GET http://localhost:5400/` shows each tool's status and current hash.
 - **`tools/call`** runs the same cycle as the HTTP proxy: decision, obligations (side-effecting tools need an `Idempotency-Key` HTTP header), a 60-second token for that server's audience, then the upstream call. Refusals come back as tool results with `isError: true` and the reason codes, so the agent's model can read them. The result's `_meta` carries `io.decisiongateway/decisionId`.
 - The proxy reads upstream catalogues with an STS **discovery token** (`client_credentials` + `audience`, scope `mcp.discover`, no user, no decision). Upstream servers accept it on the MCP endpoint, but refuse tool calls without a `decision_id` (`RequireGatewayToolTransport()` + `HttpContext.TryCaller()` in the SDK).
@@ -207,7 +210,7 @@ What `UseDecisionGateway()` does for each tool call the model makes:
 - **Limits:** wrap a task in `using (GatewayCall.BeginRun())` so per-run limits apply to it (the `Gateway-Run` header). With `GatewayAgentOptions.LimitWait` set, the SDK waits out a short `retryAfter` and tries once more; it never retries a loop. See [Limits and loop detection](#limits-and-loop-detection).
 - **Idempotency:** the model's tool call id becomes the `Idempotency-Key`, so a call the model retries is recognised by the tool (the sample shows the retried payment returning the same payment id).
 
-The **sample agent** (`samples/DecisionGateway.Samples.Agent`) runs the pilots this way: alice with invoice-assistant (MCP payments and email, HTTP invoices), bob with support-copilot (in-process KB search, HTTP tickets), carol with expired consent, and the autonomous report-bot, plus a check that the agent cannot reach a tool API directly. A scripted `IChatClient` plays the model so it runs offline and in CI; swap in any real `IChatClient` and the gateway part stays the same. Outside compose, run it with `dotnet run --project samples/DecisionGateway.Samples.Agent` (it uses the localhost ports).
+The **sample agent** (`samples/DecisionGateway.Samples.Agent`) runs the pilots this way: alice with invoice-assistant (MCP payments and email, HTTP invoices), bob with support-copilot (in-process KB search, HTTP tickets), carol with expired consent (kb.search asks for her consent and never runs), and the autonomous report-bot, plus a check that the agent cannot reach a tool API directly. A scripted `IChatClient` plays the model so it runs offline and in CI; swap in any real `IChatClient` and the gateway part stays the same. Outside compose, run it with `dotnet run --project samples/DecisionGateway.Samples.Agent` (it uses the localhost ports).
 
 ## Agent and tool registry
 
@@ -430,6 +433,30 @@ dotnet run --project tools/DecisionGateway.PolicyTool -- pack policies/cedar --o
 
 **Policy CI** (the `policy` job): validate, run the policy tests, replay recorded decisions against the changed policies and post the decisions that would change on the pull request, then pack and sign the bundle (with the `POLICY_SIGNING_KEY` secret, or the dev key) and check the signature with cosign. The recorded decisions are an export (`policy export`) in `policies/cedar/replay`; in a deployment, export the last 7 days from the audit on a schedule instead. The `cedar-wasm` job rebuilds the WebAssembly module and checks the committed copy is exactly what the source produces (`scripts/build-cedar.ps1` rebuilds it).
 
+## Consent Center
+
+Users decide which agents may act for them, **per tool**. A consent is an OpenFGA tuple, `user:alice delegator delegation:invoice-assistant/payments.pay`, whose `consent_valid` condition holds its end and, for a task-bound consent, the task. The Relationship stage checks it on every delegated call, never from cache, with the current time and the call's task (its `runId`, else the token's `task_id`).
+
+| Kind | Lasts |
+|---|---|
+| `Standing` | until the user revokes it |
+| `TimeBound` | until `expiresAt` |
+| `Task` | only for calls in that task (agent run), and at most 24 hours (`Gateway:Consent:MaxTaskConsentHours`) |
+
+**Asking on first use.** When only the consent is missing (never given, ended, revoked, or for another task) and every other check allows the call, the decision is `RequireConsent` (`CONSENT.REQUIRED`) with a link: `http://localhost:5600/#consent?agent=support-copilot&tool=kb.search`. Consent comes before step-up and approval. Shadow mode never overrides it. The proxies answer `403 consent_required` with the same `consent` object, and the SDK gives the model a `consent_required` result with the link (`GatewayRefusal.IsConsentRequired`, `Consent.Url`). Tools without consent stay in `tools/list`, so the call can ask.
+
+**My consents** in the portal (every signed-in user) lists the agents acting for you, each tool and until when; allows more (a link from a refused call opens the form filled in); and revokes one tool or a whole agent. Allowing a tier-3 tool needs a sign-in with the authenticator code from the last 10 minutes. Audit readers also get **Review consents by agent**.
+
+| Endpoint | Who |
+|---|---|
+| `GET /v1/me/consents` | any person signed in to Keycloak: their consents, and the agents and tools they could allow |
+| `POST /v1/me/consents` `{agent, tools, kind, expiresAt?, task?}` | the same; tier-3 tools need MFA from the last 10 minutes |
+| `DELETE /v1/me/consents/{agent}/{tool}` | the same: revoke one tool |
+| `POST /v1/me/consents/{agent}:revoke` `{reason?}` | the same: revoke every tool, and the agent's tokens for this user |
+| `GET /v1/admin/consents?agent=&user=` | `audit.reader` or `gateway.operator`, or the STS admin scope |
+
+**Revoking takes effect at the next call.** The tuples are deleted at once, so the next decision is `RequireConsent`. Revoking a whole agent also refuses every gateway token for that user and agent issued before the revocation (`CONSENT.TOKEN_REVOKED`, and an empty `tools/list`), kept for 15 minutes, longer than a token lives (`Gateway:Consent:RevokedTokenSeconds`; in Redis when the kill switch is). Every grant and revoke is in the decision audit chain (tool `gateway.consent`, the user as subject and the agent as actor).
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -472,7 +499,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-197 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer), and audit search (filters, paging, time bounds, a record checked against its neighbours, tampering caught, decisions linked to their approval), and contextual policy (the shipped policies validate and pass their tests, business hours and time zones, advice turned into approval and satisfied by a grant, the classification ceiling, shadow policies recorded and counted, fail closed, signed bundles only, hot reload, rollback that polling does not undo, concurrent decisions, and replay).
+211 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer), and audit search (filters, paging, time bounds, a record checked against its neighbours, tampering caught, decisions linked to their approval), and contextual policy (the shipped policies validate and pass their tests, business hours and time zones, advice turned into approval and satisfied by a grant, the classification ceiling, shadow policies recorded and counted, fail closed, signed bundles only, hot reload, rollback that polling does not undo, concurrent decisions, and replay), and consent (asked for only when it is all that's missing, with the task and a link, before step-up, never shadowed, revoked tokens refused and forgotten after they expire, tools still offered, the proxies' 403 and the SDK's guidance, and consents read back from their tuples).
 
 Integration tests need Docker:
 
@@ -480,7 +507,7 @@ Integration tests need Docker:
 dotnet test --project tests/DecisionGateway.IntegrationTests
 ```
 
-They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays), and the admin APIs with real Keycloak users (carol searches, alice and agents are refused, bob is asked to step up, then engages and releases a kill switch, both audited; script admin tokens still work), and the Cedar policies in the running service (the shadow policy recorded in the audit, bundle status, reload and rollback only for operators who stepped up). They run audit search, paging, record checks and the column backfill against a real **PostgreSQL**. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
+They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays), and the admin APIs with real Keycloak users (carol searches, alice and agents are refused, bob is asked to step up, then engages and releases a kill switch, both audited; script admin tokens still work), and the Cedar policies in the running service (the shadow policy recorded in the audit, bundle status, reload and rollback only for operators who stepped up), and the Consent Center against real OpenFGA (revoke, task-bound, time-bound and standing consents changing the next decision, an agent's tokens revoked, bad requests refused, MFA for tier-3 tools, admin review). They run audit search, paging, record checks and the column backfill against a real **PostgreSQL**. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
 
 ```powershell
 dotnet test --project tests/DecisionGateway.Registry.Tests
@@ -533,13 +560,16 @@ Limits: `payments.pay` 60 calls a minute and 500 a day; `email.send` 60 a minute
 
 Users (each with a seeded TOTP authenticator, `./scripts/totp.ps1`): **alice** (Keycloak group finance; payment limit 5,000 on INV-42), **bob** (group support), **carol** (no group; her consent to support-copilot has expired).
 
+Consents (`policies/fga/tuples.json`, seeded only into a store that has none): alice and bob allow both delegated agents every tool they are granted, without an end; carol's consents to support-copilot ended in 2020.
+
 ## Who owns which relationships
 
 | Relationship | Source of truth | How it reaches OpenFGA |
 |---|---|---|
 | Agent tool grants (`agent:x allowed_agent tool:y`) | `tools` list in `policies/manifests/agents.json` | The PDP syncs them at startup: missing grants are written, any other `allowed_agent` tuple is **deleted**. Only Approved agents get grants. |
 | User group membership (`user:alice member group:finance`) | the identity provider (Keycloak groups) | Never stored. The `groups` claim travels user token → gateway token, and each check sends it as **contextual tuples**. Membership is as fresh as the token. |
-| Everything else (consent, user grants, invoice and queue rights) | `policies/fga/tuples.json` (seed data for now) | Written at startup. |
+| Consent (`user:alice delegator delegation:invoice-assistant/payments.pay`) | the user, in the [Consent Center](#consent-center) | The decision service writes and deletes the tuples when the user allows or revokes. Seeds are written only into a store with no consent yet. |
+| Everything else (user grants, invoice and queue rights) | `policies/fga/tuples.json` (seed data for now) | Written at startup. |
 
 Policy files are checked in two layers, in CI (`Validate policy files` step: `dotnet test ... -- --filter-trait "Category=Policy"`) and again by the PDP at startup, which refuses to start on any error:
 - **JSON Schemas** in `policies/schemas/` catch misspelled fields, wrong types, out-of-range tiers and malformed pins.
@@ -617,6 +647,7 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 - **The users' phones are a mock.** The mock authenticator lets anyone who can open http://localhost:5800 answer for any test user, and keeps requests in memory. Keycloak's CIBA token is used only to see who confirmed, read from Keycloak's own token endpoint rather than verified again. CIBA runs in poll mode; ping and push are not used.
 - **Portal sign-ins don't renew.** The portal's Keycloak token lasts 5 minutes and is not refreshed silently, so it asks you to sign in again. A kill switch engaged in an emergency needs MFA from the last 10 minutes, like approving a tier-3 call; scripts with the admin scope don't. Kill-switch history is in the decision audit, so an in-memory audit (outside compose) loses it on restart.
 - **Policies see the call, not its arguments.** Argument rules in tool manifests are still declarative JSON, standing in for CEL. Cedar policies get the agent, the tool and the time, not argument values or prompt provenance. Bundles are signed with a key (cosign's format), not keyless Sigstore; the decision service polls a file rather than pulling from an OCI registry; and CI replays a committed sample of decisions, not the live audit.
+- **Consent is per tool, not per scope or resource.** A consent covers one agent using one tool for one user; it can't yet be narrowed to an amount, a recipient or an invoice (argument rules and FGA resource rights still apply). Revoking an agent refuses its tokens by issue time (`iat`) rather than a `jti` deny-list, so the STS doesn't have to record every token; a token issued in the same second as the revocation is refused too. Consents live only in OpenFGA; their history is the audit chain, so an OpenFGA store lost without a backup loses them.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.
 - **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.

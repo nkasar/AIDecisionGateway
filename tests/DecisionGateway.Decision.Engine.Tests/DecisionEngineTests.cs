@@ -22,7 +22,7 @@ public sealed class DecisionEngineTests
 
         // The intersection: agent grant, consent, user grant and the user's right on this invoice (with amount).
         Assert.Contains(h.Fga.Received, c => c.ToString() == "agent:invoice-assistant allowed_agent tool:payments.pay");
-        Assert.Contains(h.Fga.Received, c => c.ToString() == "user:alice delegator agent:invoice-assistant" && c.Context!.ContainsKey("current_time"));
+        Assert.Contains(h.Fga.Received, c => c.ToString() == "user:alice delegator delegation:invoice-assistant/payments.pay" && c.Context!.ContainsKey("current_time") && (string)c.Context["current_task"] == "");
         Assert.Contains(h.Fga.Received, c => c.ToString() == "user:alice allowed_user tool:payments.pay");
         var resourceCheck = Assert.Single(h.Fga.Received, c => c.ToString() == "user:alice can_pay invoice:INV-42");
         Assert.Equal(500d, resourceCheck.Context!["amount"]);

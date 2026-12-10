@@ -104,7 +104,7 @@ public static class AuditKinds
 {
     public const string Admin = "admin";
     /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
-    public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy";
+    public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent";
 
     /// <summary>The agent a record is about: the current actor, or the subject of an autonomous agent's call.</summary>
     public static string? AgentOf(AuditRecord r) =>
