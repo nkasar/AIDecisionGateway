@@ -510,6 +510,42 @@ if (-not $UseDevLogin) {
 
     $log = Invoke-Approvals Get "/v1/events:verify" "bob"
     Add-Check "approval: log hash chain" "$($log.Body.valid)" "True"
+    # ---- Admin portal APIs (P2.5): people sign in with Keycloak. carol reads the audit (audit.reader); bob also
+    # operates kill switches (gateway.operator), after stepping up; alice has neither role.
+    Write-Host "Searching the audit and using the kill switch as people ($Pdp)..." -ForegroundColor Cyan
+    function Invoke-Admin([string]$Method, [string]$Path, [string]$User, $Body = $null, [switch]$Mfa) {
+        $token = if ($Mfa) { Get-UserToken $User -Mfa } else { Get-UserToken $User }
+        $args_ = @{ UseBasicParsing = $true; Method = $Method; Uri = "$Pdp$Path"; Headers = @{ Authorization = "Bearer $token" } }
+        if ($null -ne $Body) { $args_.ContentType = "application/json"; $args_.Body = $Body | ConvertTo-Json }
+        try { $r = Invoke-WebRequest @args_; return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = $(if ($r.Content) { $r.Content | ConvertFrom-Json }) } }
+        catch {
+            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            return [pscustomobject]@{ Status = $code; Body = (Read-ErrorBody $_) }
+        }
+    }
+    $linked = @((Invoke-Admin Get "/v1/audit/decisions?approvalId=$id" "carol").Body.items)
+    $heldRecord = @($linked | Where-Object { $_.decision -eq "RequireApproval" })[0]
+    $paidRecord = @($linked | Where-Object { $_.decision -eq "PermitWithObligations" })[0]
+    Add-Check "audit: carol finds the decisions linked to the approval" "$([bool]$heldRecord) $([bool]$paidRecord)" "True True"
+    $filtered = (Invoke-Admin Get "/v1/audit/decisions?agent=invoice-assistant&user=alice&tool=payments.pay&outcome=RequireApproval&limit=200" "carol").Body.items
+    Add-Check "audit: search by agent, user, tool and outcome" "$(@($filtered | Where-Object { $_.decisionId -eq $heldRecord.decisionId }).Count) $(@($filtered | Where-Object { $_.decision -ne 'RequireApproval' }).Count)" "1 0"
+    $stages = ($heldRecord.stages | ForEach-Object { $_.stage }) -join ","
+    Add-Check "audit: the record shows each stage" $(if ($stages -match "KillSwitch.*ArgumentRules.*ApprovalCheck") { "stages" } else { $stages }) "stages"
+    $check = (Invoke-Admin Get "/v1/audit/decisions/$($heldRecord.decisionId)/check" "carol").Body
+    Add-Check "audit: the record checks against the hash chain" "$($check.hashValid) $($check.linkedToPrevious) $($check.linkedToNext)" "True True True"
+    Add-Check "audit: alice has no audit role" (Invoke-Admin Get "/v1/audit/decisions" "alice").Status "403"
+    Add-Check "audit: carol can't touch a kill switch" (Invoke-Admin Post "/v1/killswitch" "carol" @{ scope = "Agent"; target = "support-copilot"; reason = "x" }).Status "403"
+
+    $weakSwitch = Invoke-Admin Post "/v1/killswitch" "bob" @{ scope = "Agent"; target = "support-copilot"; reason = "demo incident (portal)" }
+    Add-Check "kill switch: bob (password only) is asked to step up" "$($weakSwitch.Status) $($weakSwitch.Body.code) $($weakSwitch.Body.acr_values)" "401 insufficient_user_authentication mfa"
+    $switched = Invoke-Admin Post "/v1/killswitch" "bob" @{ scope = "Agent"; target = "support-copilot"; reason = "demo incident (portal)" } -Mfa
+    Add-Check "kill switch: bob engages it with a reason" "$($switched.Status) $($switched.Body.activatedBy)" "200 user:bob"
+    Invoke-Decision "KILL SWITCH (bob) on support-copilot: search KB" $bobSupport "kb.search" @{ query = "reset vpn" } "Deny" | Out-Null
+    $released = Invoke-Admin Delete "/v1/killswitch/Agent/support-copilot?reason=demo%20over" "bob" -Mfa
+    Add-Check "kill switch: bob releases it" $released.Status "204"
+    Invoke-Decision "kill switch (bob) lifted: search KB" $bobSupport "kb.search" @{ query = "reset vpn" } "Permit" | Out-Null
+    $history = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.killswitch&user=bob&limit=2" "carol").Body.items)
+    Add-Check "kill switch: both actions are in the audit" (($history | ForEach-Object { "$($_.reasons[0].code) $($_.reasons[0].message)" }) -join "; ") "KILLSWITCH.RELEASED demo over; KILLSWITCH.ENGAGED demo incident (portal)"
 }
 
 $Results | Format-Table -AutoSize -Wrap

@@ -78,11 +78,83 @@ public sealed record AuditRecord
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? EnforcementPoint { get; init; }
 
+    /// <summary>The approval or confirmation this decision opened, or whose grant it used (P2.5: links the two).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ApprovalId { get; init; }
+
+    /// <summary>
+    /// Null for a decision. <see cref="AuditKinds.Admin"/> for an operator action, such as engaging a kill switch: the same
+    /// hash chain records it, with <see cref="Subject"/> the operator, <see cref="Tool"/> the action's area and
+    /// <see cref="Resource"/> its target.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Kind { get; init; }
+
     public string PrevHash { get; init; } = "";
     public string Hash { get; init; } = "";
 }
 
 public sealed record AuditVerification(bool Valid, long RecordsChecked, long? FirstBrokenSequence, string? Message);
+
+public static class AuditKinds
+{
+    public const string Admin = "admin";
+    /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
+    public const string KillSwitchTool = "gateway.killswitch";
+
+    /// <summary>The agent a record is about: the current actor, or the subject of an autonomous agent's call.</summary>
+    public static string? AgentOf(AuditRecord r) =>
+        r.Actors.Count > 0 ? r.Actors[0] : r.Subject.StartsWith("agent:", StringComparison.Ordinal) ? r.Subject : null;
+}
+
+/// <summary>
+/// Audit search (P2.5). Every filter is optional and exact; <see cref="Before"/> pages backwards by sequence, newest first.
+/// <see cref="Agent"/> and <see cref="Subject"/> take a bare id (<c>alice</c>) or a prefixed one (<c>user:alice</c>).
+/// </summary>
+public sealed record AuditQuery
+{
+    public const int MaxLimit = 200;
+    public string? Agent { get; init; }
+    public string? Subject { get; init; }
+    public string? Tool { get; init; }
+    public DecisionOutcome? Outcome { get; init; }
+    public string? ApprovalId { get; init; }
+    public DateTimeOffset? From { get; init; }
+    public DateTimeOffset? To { get; init; }
+    public long? Before { get; init; }
+    public int Limit { get; init; } = 50;
+
+    /// <summary>Prefixes bare ids and bounds the page size.</summary>
+    public AuditQuery Normalized() => this with
+    {
+        Agent = Prefixed(Agent, "agent:"),
+        Subject = Prefixed(Subject, "user:"),
+        Tool = Blank(Tool), ApprovalId = Blank(ApprovalId),
+        Limit = Math.Clamp(Limit, 1, MaxLimit)
+    };
+
+    public bool Matches(AuditRecord r) =>
+        (Agent is null || AuditKinds.AgentOf(r) == Agent) && (Subject is null || r.Subject == Subject) &&
+        (Tool is null || r.Tool == Tool) && (Outcome is null || r.Decision == Outcome) &&
+        (ApprovalId is null || r.ApprovalId == ApprovalId) &&
+        (From is null || r.Timestamp >= From) && (To is null || r.Timestamp < To) && (Before is null || r.Sequence < Before);
+
+    private static string? Blank(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+    private static string? Prefixed(string? v, string prefix) =>
+        Blank(v) is not { } t ? null : t.Contains(':') ? t : prefix + t;
+}
+
+/// <summary>A page of records, newest first; <see cref="Next"/> is the <see cref="AuditQuery.Before"/> for the next page.</summary>
+public sealed record AuditPage(IReadOnlyList<AuditRecord> Items, long? Next);
+
+/// <summary>
+/// One record checked against the chain: its hash matches its content, it points at the record before it, and the
+/// record after it (if any) points back at it. Verifying the whole chain is <see cref="IAuditSink.VerifyAsync"/>.
+/// </summary>
+public sealed record AuditRecordCheck(long Sequence, bool HashValid, bool LinkedToPrevious, bool? LinkedToNext)
+{
+    public bool Valid => HashValid && LinkedToPrevious && LinkedToNext != false;
+}
 
 public interface IAuditSink
 {
@@ -91,4 +163,7 @@ public interface IAuditSink
     ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default);
     ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default);
     ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default);
+    ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default);
+    /// <summary>Checks one record and its links to its neighbours; null when the decision is not in the audit.</summary>
+    ValueTask<AuditRecordCheck?> CheckAsync(string decisionId, CancellationToken ct = default);
 }

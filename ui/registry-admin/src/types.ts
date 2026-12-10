@@ -125,6 +125,61 @@ export interface Me {
   roles: string[];
 }
 
+// Shapes returned by the decision service's admin APIs (DecisionGateway.Decision.Api, P2.5).
+
+export type Outcome = "Permit" | "PermitWithObligations" | "Deny" | "RequireApproval" | "RequireStepUp";
+export const OUTCOMES: Outcome[] = ["Permit", "PermitWithObligations", "Deny", "RequireApproval", "RequireStepUp"];
+
+/** What the signed-in person may do with the audit and kill switches. */
+export interface AdminMe {
+  actor: string;
+  roles: string[];
+  canReadAudit: boolean;
+  canOperate: boolean;
+  /** Engaging or releasing a switch would first ask for a fresh sign-in with the authenticator code. */
+  stepUpToOperate: boolean;
+}
+
+/** One record of the decision audit: a decision, or (kind "admin") an operator action such as a kill switch. */
+export interface AuditRecord {
+  sequence: number;
+  decisionId: string;
+  timestamp: string;
+  tenant: string;
+  subject: string;
+  actors: string[];
+  tool: string;
+  resource?: string | null;
+  argumentsHash: string;
+  decision: Outcome;
+  reasons: { code: string; message: string; source?: string | null }[];
+  obligations: { type: string; value: string }[];
+  stages: { stage: string; result: string; durationMs: number; detail?: string | null }[];
+  durationMs: number;
+  traceId?: string | null;
+  taskId?: string | null;
+  shadowDecision?: Outcome | null;
+  enforcementPoint?: string | null;
+  approvalId?: string | null;
+  kind?: string | null;
+  prevHash: string;
+  hash: string;
+}
+
+export interface AuditPage { items: AuditRecord[]; next?: number | null }
+
+export interface AuditQuery {
+  agent?: string; user?: string; tool?: string; outcome?: Outcome | ""; approvalId?: string;
+  from?: string; to?: string; before?: number; limit?: number;
+}
+
+/** One record checked against its neighbours in the hash chain. */
+export interface AuditCheck { sequence: number; hashValid: boolean; linkedToPrevious: boolean; linkedToNext?: boolean | null; valid: boolean }
+
+export type KillSwitchScope = "Global" | "Tenant" | "Agent" | "Tool";
+
+export interface KillSwitch { scope: KillSwitchScope; target: string; reason: string; activatedBy: string; activatedAt: string }
+
 // Shapes returned by the approval service (DecisionGateway.Approvals.Api).
 
 export type CallApprovalStatus = "Pending" | "Approved" | "Rejected" | "Expired" | "Cancelled" | "Used";

@@ -33,6 +33,8 @@ public sealed class FailingAudit : IAuditSink
     public ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default) => ValueTask.FromResult<AuditRecord?>(null);
     public ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<AuditRecord>>([]);
     public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => ValueTask.FromResult(new AuditVerification(false, 0, null, null));
+    public ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default) => ValueTask.FromResult(new AuditPage([], null));
+    public ValueTask<AuditRecordCheck?> CheckAsync(string decisionId, CancellationToken ct = default) => ValueTask.FromResult<AuditRecordCheck?>(null);
 }
 
 public sealed class TestHarness

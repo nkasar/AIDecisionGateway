@@ -1,4 +1,4 @@
-import type { AccessMatrix, Agent, CallApproval, CallApprovalStatus, Grant, Me, RegistryEvent, Tool, ToolManifest, Version } from "./types";
+import type { AccessMatrix, AdminMe, Agent, AuditCheck, AuditPage, AuditQuery, AuditRecord, CallApproval, CallApprovalStatus, Grant, KillSwitch, KillSwitchScope, Me, RegistryEvent, Tool, ToolManifest, Version } from "./types";
 
 /** A refused request, from the registry's RFC 9457 problem details. */
 export class ApiError extends Error {
@@ -61,6 +61,23 @@ export class RegistryApi extends HttpApi {
     this.call<Grant>("POST", "/v1/grants", { agentId, toolId, reason, expiresAt: expiresAt || undefined });
   decideGrant = (id: string, action: "approve" | "reject" | "revoke", reason?: string) =>
     this.call<Grant>("POST", `/v1/grants/${id}:${action}`, { reason });
+}
+
+const query = (q: object) =>
+  new URLSearchParams(Object.entries(q).filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => [k, String(v)])).toString();
+
+/** The decision service's admin APIs (DecisionGateway.Decision.Api, P2.5): audit search and the kill switch. */
+export class GatewayApi extends HttpApi {
+  me = () => this.call<AdminMe>("GET", "/v1/admin/me");
+  search = (q: AuditQuery) => this.call<AuditPage>("GET", "/v1/audit/decisions?" + query(q));
+  decision = (id: string) => this.call<AuditRecord>("GET", `/v1/audit/decisions/${encodeURIComponent(id)}`);
+  check = (id: string) => this.call<AuditCheck>("GET", `/v1/audit/decisions/${encodeURIComponent(id)}/check`);
+  verify = () => this.call<{ valid: boolean; recordsChecked: number; firstBrokenSequence?: number | null; message?: string | null }>("GET", "/v1/audit/verify");
+  switches = () => this.call<KillSwitch[]>("GET", "/v1/killswitch");
+  engage = (scope: KillSwitchScope, target: string, reason: string) =>
+    this.call<KillSwitch & { auditId?: string | null }>("POST", "/v1/killswitch", { scope, target: scope === "Global" ? undefined : target, reason });
+  release = (scope: KillSwitchScope, target: string, reason?: string) =>
+    this.call<void>("DELETE", `/v1/killswitch/${scope}/${encodeURIComponent(target)}?` + query({ reason }));
 }
 
 /** The approval service (DecisionGateway.Approvals.Api): tool calls waiting for a person. */

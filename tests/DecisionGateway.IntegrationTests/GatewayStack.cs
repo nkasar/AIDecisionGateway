@@ -86,10 +86,17 @@ public sealed class GatewayStack : IAsyncLifetime
                 ["Gateway:OpenFga:ApiUrl"] = OpenFgaUrl,
                 ["Gateway:Auth:MetadataAddress"] = "http://sts.test/.well-known/openid-configuration",
                 ["Gateway:Audit:Provider"] = "InMemory",
-                ["Gateway:KillSwitch:Provider"] = "InMemory"
+                ["Gateway:KillSwitch:Provider"] = "InMemory",
+                // People in the admin portal: Keycloak tokens (P2.5).
+                ["Gateway:Auth:Users:Issuer"] = RealmUrl,
+                ["Gateway:Auth:Users:MetadataAddress"] = RealmUrl + "/.well-known/openid-configuration",
+                ["Gateway:Auth:Users:RequireHttpsMetadata"] = "false"
             }));
-            // The PDP reaches the in-process STS for its discovery document and signing keys.
-            b.ConfigureTestServices(s => s.ConfigureAll<JwtBearerOptions>(o => o.BackchannelHttpHandler = stsHandler));
+            // The PDP reaches the in-process STS for its discovery document and signing keys (Keycloak is a real container).
+            b.ConfigureTestServices(s => s.ConfigureAll<JwtBearerOptions>(o =>
+            {
+                if (!o.MetadataAddress.StartsWith(RealmUrl, StringComparison.Ordinal)) o.BackchannelHttpHandler = stsHandler;
+            }));
         });
         _ = Pdp.Server;   // start the host: the OpenFGA bootstrapper writes the model, seed tuples and grants
 

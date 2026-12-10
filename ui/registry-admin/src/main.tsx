@@ -23,12 +23,13 @@ function Root() {
     return (
       <div className="signin">
         <h1>Gateway Admin</h1>
-        <p>Approve the tool calls that wait for a person, and control which AI agents may call which tools.</p>
+        <p>Approve the tool calls that wait for a person, search what the gateway decided, stop an agent at once, and control which AI agents may call which tools.</p>
         <button className="primary" onClick={() => void state.users.signinRedirect()}>Sign in</button>
       </div>
     );
   }
-  return <App users={state.users} user={state.user} apiUrl={state.config.apiUrl} approvalsUrl={state.config.approvalsUrl} />;
+  return <App users={state.users} user={state.user} apiUrl={state.config.apiUrl} approvalsUrl={state.config.approvalsUrl}
+    pdpUrl={state.config.pdpUrl} traceUrl={state.config.traceUrl} />;
 }
 
 createRoot(document.getElementById("root")!).render(<StrictMode><Root /></StrictMode>);

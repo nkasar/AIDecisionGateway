@@ -49,12 +49,19 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
                 return Task.CompletedTask;
             }
         };
-    });
+    })
+    // People in the admin portal (P2.5): Keycloak tokens for the audit and kill-switch APIs.
+    .AddAdminUsers(builder.Configuration);
+builder.Services.Configure<AdminOptions>(builder.Configuration.GetSection(AdminOptions.Section));
+builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
+    .WithOrigins(builder.Configuration.GetSection("Gateway:CorsOrigins").Get<string[]>() ?? ["http://localhost:5600", "http://localhost:5173"])
+    .AllowAnyHeader().AllowAnyMethod().WithExposedHeaders("WWW-Authenticate")));
 builder.Services.AddAuthorizationBuilder()
     .AddPolicy("agent", p => p.RequireAuthenticatedUser().RequireAssertion(c =>
         PrincipalFactory.FromClaims(c.User) is { PrimaryAgent: not null }))
     .AddPolicy("admin", p => p.RequireAuthenticatedUser().RequireAssertion(c =>
-        c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("gateway.admin"))));
+        c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("gateway.admin"))))
+    .AddAdminPolicies();
 
 var app = builder.Build();
 
@@ -76,6 +83,7 @@ if (app.Services.GetRequiredService<IRegistryChangeFeed>().Revision == "file")
 }
 
 app.UseExceptionHandler();
+app.UseCors();
 app.UseAuthentication();
 app.UseAuthorization();
 if (app.Environment.IsDevelopment()) app.MapOpenApi();
@@ -131,26 +139,8 @@ app.MapGet("/v1/registry/agents", async (IRegistry r, CancellationToken ct) => R
 app.MapGet("/v1/registry/tools", async (IRegistry r, CancellationToken ct) => Results.Ok(await r.ListToolsAsync(ct))).RequireAuthorization();
 app.MapGet("/v1/registry/revision", (IRegistryChangeFeed f) => Results.Ok(new { f.Revision, f.IsLoaded })).RequireAuthorization();
 
-// ---- Kill switch ----
-var ks = app.MapGroup("/v1/killswitch").RequireAuthorization("admin");
-ks.MapGet("/", async (IKillSwitch k, CancellationToken ct) => Results.Ok(await k.ListAsync(ct)));
-ks.MapPost("/", async (KillSwitchRequest body, ClaimsPrincipal user, IKillSwitch k, TimeProvider clock, CancellationToken ct) =>
-{
-    var target = body.Scope == KillSwitchScope.Global ? "*" : body.Target;
-    if (string.IsNullOrWhiteSpace(target)) return Results.BadRequest(new { error = "target is required unless scope is Global" });
-    var entry = new KillSwitchEntry(body.Scope, target, body.Reason ?? "not given", user.FindFirstValue("sub") ?? "unknown", clock.GetUtcNow());
-    await k.ActivateAsync(entry, ct);
-    return Results.Ok(entry);
-});
-ks.MapDelete("/{scope}/{target}", async (KillSwitchScope scope, string target, IKillSwitch k, CancellationToken ct) =>
-    await k.DeactivateAsync(scope, target, ct) ? Results.NoContent() : Results.NotFound());
-
-// ---- Audit ----
-var audit = app.MapGroup("/v1/audit").RequireAuthorization("admin");
-audit.MapGet("/decisions", async (IAuditSink a, int? limit, CancellationToken ct) => Results.Ok(await a.RecentAsync(Math.Clamp(limit ?? 50, 1, 500), ct)));
-audit.MapGet("/decisions/{id}", async (string id, IAuditSink a, CancellationToken ct) =>
-    await a.GetAsync(id, ct) is { } r ? Results.Ok(r) : Results.NotFound());
-audit.MapGet("/verify", async (IAuditSink a, CancellationToken ct) => Results.Ok(await a.VerifyAsync(ct)));
+// ---- Audit search, decision detail and kill switch (P2.5) ----
+app.MapAdminEndpoints();
 
 // ---- Admin ----
 app.MapPost("/v1/admin/cache/flush", async (HybridCache cache, CancellationToken ct) =>
@@ -161,8 +151,6 @@ app.MapPost("/v1/admin/cache/flush", async (HybridCache cache, CancellationToken
 app.MapGet("/v1/admin/fga", (FgaState s) => Results.Ok(new { s.Ready, s.StoreId, s.ModelId })).RequireAuthorization("admin");
 
 app.Run();
-
-public sealed record KillSwitchRequest(KillSwitchScope Scope, string? Target, string? Reason);
 
 public sealed record BatchDecisionRequest(List<DecisionRequest>? Requests)
 {

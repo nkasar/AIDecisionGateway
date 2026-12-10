@@ -21,7 +21,8 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.4 Limits | Rate, daily and monthly quota, cost per day and per run, calls and minutes per run, loop detection; Redis-backed | Done |
 | 2 | P2.3 Step-up | Tier-3 calls and their approvals need an MFA sign-in from the last 10 minutes (RFC 9470); Keycloak TOTP; the SDK can sign the user in again and retry | Done |
 | 2 | P2.3 CIBA | A user who isn't at the screen confirms the exact call on their device (Keycloak CIBA, mock authenticator); the confirmation is a single-use grant for that call | Done |
-| 2 | P2.5–P2.8 | Admin portal v1 (audit search, kill switch), consent center, Cedar policy engine, DPoP | Next: P2.5 |
+| 2 | P2.5 Admin portal v1 | One portal for approvals, operations and the registry: audit search with decision detail (stages, linked approval, trace, chain check), and a kill-switch screen for operators who have stepped up | Done |
+| 2 | P2.6–P2.8 | Consent center, Cedar policy engine, DPoP | Next: P2.7 |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -40,7 +41,7 @@ Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approva
                                                 │                          ├──▶ Mailpit (approver email)
                                                 │                          └──▶ Keycloak CIBA ──▶ mock authenticator :5800 (the users' phones)
          Registry service :5500 ◀── polled ─────┘  (agents, tools, grants; every service keeps a live snapshot)
-         Admin portal :5600 (access matrix, reviews, call approvals)
+         Admin portal :5600 (call approvals, audit, kill switch, access matrix, reviews)
    on Permit: the proxy gets a 60-second token for that one tool from the STS ──▶ tool (HTTP API or MCP server)
 ```
 
@@ -59,7 +60,7 @@ KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenF
 
 Combining order: Deny > RequireStepUp > RequireApproval > Permit. Every outcome has reason codes and per-stage timings.
 
-## Quick start (containers, everything in memory)
+## Quick start (containers)
 
 Needs Docker Desktop.
 
@@ -68,7 +69,7 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 117 scenarios:
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 129 scenarios:
 - decisions across 6 tools, including shadow mode and a batch;
 - real tool calls through the HTTP proxy and the MCP proxy;
 - the kill switch on and off;
@@ -77,9 +78,10 @@ The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and r
 - a [held payment](#human-approval-mcp-tools) approved by another person, then resumed with the grant, which is refused for another amount and on reuse;
 - [step-up](#step-up-authentication): a password-only sign-in can read but not pay, and bob can't approve a payment without a fresh MFA sign-in;
 - [confirmation on the user's device](#confirmation-on-the-users-device-ciba): alice confirms one payment on her phone and declines another;
+- the [admin portal's APIs](#audit-search-and-kill-switch-admin-portal) as people: carol searches the audit and checks a record against the chain, alice is refused, and bob steps up before engaging and releasing a kill switch, both recorded in the audit;
 - the audit, registry and approval hash chains.
 
-Expected last line: `All 117 scenarios returned the expected decision.` It can be re-run against the same stack.
+Expected last line: `All 129 scenarios returned the expected decision.` It can be re-run against the same stack.
 
 Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
 
@@ -94,7 +96,7 @@ Expected last line: `All 50 agent scenarios behaved as expected.`
 | Gateway proxy (agents call HTTP tools here) | http://localhost:5300/tools/... |
 | Gateway MCP proxy (agents connect MCP clients here) | http://localhost:5400/mcp (catalogue status: `/`) |
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
-| Gateway admin portal: call approvals and the registry (sign in as alice, bob or carol; Keycloak then asks for the one-time code: `./scripts/totp.ps1 bob`) | http://localhost:5600 |
+| Gateway admin portal: call approvals, audit, kill switch and the registry (sign in as alice, bob or carol; Keycloak then asks for the one-time code: `./scripts/totp.ps1 bob`) | http://localhost:5600 |
 | Mailpit: emails the stack sends, such as approval requests (development only) | http://localhost:8025 |
 | Mock authenticator: the users' phones. Confirm or decline what agents ask, and read each user's sign-in code (development only) | http://localhost:5800 |
 | Agent and tool registry API | http://localhost:5500 (OpenAPI: `/openapi/v1.json`) |
@@ -359,6 +361,27 @@ In compose, Keycloak's authentication channel is the **mock authenticator** (htt
 
 **Dev sign-ins.** `demo-cli` is a password-only grant (`amr: [pwd]`); `demo-cli-mfa` also takes `totp` (`amr: [pwd, otp]`). `./scripts/totp.ps1 <user>` prints a test user's current code. Keycloak accepts each code once, so scripts that sign in twice within 30 seconds keep the token. The STS stand-in takes `{"username":"alice","mfa":true}`.
 
+## Audit search and kill switch (admin portal)
+
+The admin portal (http://localhost:5600) has three groups of screens: **Approvals** (call approvals), **Operations** (Audit, Kill switch) and **Registry**. The operations screens call the decision service directly, with the person's Keycloak token (audience `gateway-admin-api`).
+
+| Role (Keycloak realm role) | Can | Demo users |
+|---|---|---|
+| `audit.reader` | search the audit, open a decision, check it against the hash chain, see which kill switches are engaged | bob, carol |
+| `gateway.operator` | engage and release kill switches, after a sign-in with the authenticator code from the last 10 minutes | bob |
+
+**Audit.** `GET /v1/audit/decisions?agent=&user=&tool=&outcome=&approvalId=&from=&to=&before=&limit=` returns `{ items, next }`, newest first; pass `next` as `before` for the next page. `agent` and `user` take a bare id (`alice`) or a prefixed one. In PostgreSQL the agent and the linked approval are copied out of each record into indexed columns (older records are backfilled once at start). A decision's detail shows:
+- each stage with its result and time;
+- the approval or confirmation it opened or used, and the other decisions linked to it (each decision now records `approvalId`);
+- a link to its trace in the Aspire dashboard (`traceUrl` in the portal's `config.json`);
+- `GET /v1/audit/decisions/{id}/check`: whether its hash still matches its content and it links to the records before and after it. "Verify the whole chain" runs `GET /v1/audit/verify`.
+
+The audit keeps a hash of the arguments, not the values; an approval request shows the values to its approvers.
+
+**Kill switch.** The screen lists engaged switches and engages a new one on an agent, a tool, a tenant or everything, with a reason (required). Release takes an optional reason. A person without a recent MFA sign-in gets `401 insufficient_user_authentication` (RFC 9470), and the portal offers "Sign in again to change switches". Both actions are written to the decision audit's hash chain as operator records (`kind: admin`, tool `gateway.killswitch`, `Deny` when engaged and `Permit` when released, with the operator and the reason), and the screen lists the recent ones. Engaging still works when the audit store is down (the response has no `auditId`); releasing is refused, so turning traffic back on is always recorded.
+
+Scripts keep using an STS token with the `gateway.admin` scope (the `gateway-admin` client); a machine has no sign-in to step up.
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -367,13 +390,13 @@ docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build -d
 docker compose -f docker-compose.yml -f docker-compose.durable.yml down      # add -v to delete the data volume
 ```
 
-This also keeps audit records and OpenFGA data in PostgreSQL (the registry always does), stores the kill switch and the limit counters in Redis, and uses Redis as the second-level cache.
+This also keeps OpenFGA data in PostgreSQL (the registry and, since P2.5, the audit always do), stores the kill switch and the limit counters in Redis, and uses Redis as the second-level cache.
 
 ## Storage and caching options
 
 | Setting (env var form) | Values | Default |
 |---|---|---|
-| `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` |
+| `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` (`Postgres` in compose) |
 | `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`) | `InMemory` |
 | `Gateway__Budget__Provider` | `InMemory` (single node) · `Redis` (shared counters, needs `ConnectionStrings__redis`) | `InMemory` |
 | `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 | unset |
@@ -401,7 +424,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-165 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer).
+175 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer), and audit search (filters, paging, time bounds, a record checked against its neighbours, tampering caught, decisions linked to their approval).
 
 Integration tests need Docker:
 
@@ -409,7 +432,7 @@ Integration tests need Docker:
 dotnet test --project tests/DecisionGateway.IntegrationTests
 ```
 
-They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays). They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
+They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays), and the admin APIs with real Keycloak users (carol searches, alice and agents are refused, bob is asked to step up, then engages and releases a kill switch, both audited; script admin tokens still work). They run audit search, paging, record checks and the column backfill against a real **PostgreSQL**. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
 
 ```powershell
 dotnet test --project tests/DecisionGateway.Registry.Tests
@@ -433,7 +456,7 @@ Approval tests need Docker too. They run the approval service against **PostgreS
 - confirmations on the user's device, with a fake CIBA device: sent once, kept out of the inbox, confirmed only by that user, declined or timed out without a grant;
 - the decision service's real client verifying a signed grant against JWKS and spending it once.
 
-The admin UI has its own tests (access-matrix rules, four-eyes and role-based buttons, the call-approval card, including "Sign in again to approve"): `npm test` in `ui/registry-admin`, or without Node installed:
+The admin UI has its own tests (access-matrix rules, four-eyes and role-based buttons, the call-approval card, including "Sign in again to approve", audit search and decision detail, and the kill-switch screen with step-up): `npm test` in `ui/registry-admin`, or without Node installed:
 
 ```powershell
 docker run --rm -v ${PWD}/ui/registry-admin:/app -w /app node:22-alpine sh -c "npm ci && npm test && npm run build"
@@ -497,7 +520,7 @@ More decision API:
 
 An enforcement point (the `gateway-proxy` client) swaps a gateway token plus a Permit for a 60-second token only one tool accepts: the same token-exchange call with `audience=tool:invoices-api` and `decision_id=<id>`. Tools never see gateway or user tokens.
 
-Admin endpoints (`/v1/killswitch`, `/v1/audit/...`, `/v1/admin/...`) need a token with the `gateway.admin` scope. Get one with the `gateway-admin` client (client credentials).
+Admin endpoints (`/v1/killswitch`, `/v1/audit/...`, `/v1/admin/...`) take a token with the `gateway.admin` scope (the `gateway-admin` client, client credentials) or, for the audit and the kill switch, a person's Keycloak token with the `audit.reader` or `gateway.operator` role; see [Audit search and kill switch](#audit-search-and-kill-switch-admin-portal).
 
 ## Layout
 
@@ -540,6 +563,7 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 - **Limits are partly done.** Error-storm detection is not built, and an agent's owner is not emailed at 80% of a limit yet (a metric and a log warning only). Run ids come from the agent, so per-run limits stop runaway runs, not a determined caller. The Redis limit store assumes a single Redis node.
 - **Step-up is checked at the gateway, not at Keycloak.** Keycloak's own `acr_values` level-of-authentication flows don't work with the password grant, so MFA is read from `amr`, and dev clients sign in with the password grant and a seeded TOTP secret. The portal doesn't ask Keycloak for a specific `acr`; it forces a fresh sign-in (`prompt=login`, `max_age=0`), which asks for the code because every user has one.
 - **The users' phones are a mock.** The mock authenticator lets anyone who can open http://localhost:5800 answer for any test user, and keeps requests in memory. Keycloak's CIBA token is used only to see who confirmed, read from Keycloak's own token endpoint rather than verified again. CIBA runs in poll mode; ping and push are not used.
+- **Portal sign-ins don't renew.** The portal's Keycloak token lasts 5 minutes and is not refreshed silently, so it asks you to sign in again. A kill switch engaged in an emergency needs MFA from the last 10 minutes, like approving a tier-3 call; scripts with the admin scope don't. Kill-switch history is in the decision audit, so an in-memory audit (outside compose) loses it on restart.
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.

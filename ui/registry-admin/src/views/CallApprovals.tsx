@@ -63,7 +63,7 @@ export function ApprovalCard({ approval: a, api, onDone, onOpen }: {
   onOpen?: () => void;
 }) {
   const { busy, run } = useAction();
-  const { stepUp } = useSession();
+  const { stepUp, admin } = useSession();
   const [note, setNote] = useState("");
   const pending = a.status === "Pending";
   const forUser = a.subject !== a.actors[0];
@@ -88,7 +88,8 @@ export function ApprovalCard({ approval: a, api, onDone, onOpen }: {
         <dt>Why it was held</dt>
         <dd><ul className="reasons">{a.reasons.map((r, i) => <li key={i}><code>{r.code}</code> {r.message}</li>)}</ul></dd>
         <dt>Approvers</dt><dd>{a.approvers.join(", ")}</dd>
-        <dt>Requested</dt><dd>{when(a.createdAt)} <span className="muted small">decision {a.decisionId}</span></dd>
+        <dt>Requested</dt><dd>{when(a.createdAt)} <span className="muted small">decision {admin?.canReadAudit
+          ? <a href={`#audit/${encodeURIComponent(a.decisionId)}`}>{a.decisionId}</a> : a.decisionId}</span></dd>
         {a.note && <><dt>Note</dt><dd>{a.note}</dd></>}
         {a.usedAt && <><dt>Used</dt><dd>{when(a.usedAt)}</dd></>}
       </dl>

@@ -3,5 +3,7 @@
   "authority": "http://localhost:8081/realms/gateway",
   "clientId": "registry-ui",
   "apiUrl": "http://localhost:5500",
-  "approvalsUrl": "http://localhost:5700"
+  "approvalsUrl": "http://localhost:5700",
+  "pdpUrl": "http://localhost:5200",
+  "traceUrl": "http://localhost:18888/traces/detail/{traceId}"
 }

@@ -281,7 +281,8 @@ public sealed class DecisionEngine(
             TraceId = ctx.Request.TraceId ?? Activity.Current?.TraceId.ToString(),
             TaskId = ctx.Principal.TaskId,
             ShadowDecision = response.ShadowDecision,
-            EnforcementPoint = enforcementPoint
+            EnforcementPoint = enforcementPoint,
+            ApprovalId = response.ApprovalId ?? ctx.Approval?.ApprovalId
         };
 
         try

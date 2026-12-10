@@ -99,3 +99,16 @@ header.top nav a .count { margin-left: 6px; padding: 0 6px; border-radius: 9px; 
 .call-Pending { background: var(--warn-bg); color: var(--warn); }
 .call-Approved, .call-Used { background: var(--ok-bg); color: var(--ok); }
 .call-Rejected, .call-Expired, .call-Cancelled { background: var(--bad-bg); color: var(--bad); }
+
+/* Admin portal v1 (P2.5): audit and kill switch */
+header.top nav a.group-start { margin-left: 14px; position: relative; }
+header.top nav a.group-start::before { content: ""; position: absolute; left: -8px; top: 6px; bottom: 6px; border-left: 1px solid var(--line); }
+.out-Permit, .out-PermitWithObligations, .stage-pass { background: var(--ok-bg); color: var(--ok); }
+.out-Deny, .stage-deny { background: var(--bad-bg); color: var(--bad); }
+.out-RequireApproval, .out-RequireStepUp, .stage-RequireApproval, .stage-RequireStepUp { background: var(--warn-bg); color: var(--warn); }
+.audit-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0 12px; align-items: end; margin-bottom: 12px; }
+.audit-filters .actions { margin-bottom: 10px; display: flex; gap: 6px; }
+.nowrap { white-space: nowrap; }
+.ok.inline, .warn.inline { padding: 2px 8px; display: inline-block; }
+.inline-form { display: flex; gap: 6px; align-items: center; }
+ul.reasons { margin: 0; padding-left: 18px; }

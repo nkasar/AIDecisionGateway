@@ -69,7 +69,9 @@
       "realmRoles": [
         "registry.editor",
         "registry.approver",
-        "gateway.approver"
+        "gateway.approver",
+        "gateway.operator",
+        "audit.reader"
       ]
     },
     {
@@ -94,7 +96,8 @@
         }
       ],
       "realmRoles": [
-        "registry.viewer"
+        "registry.viewer",
+        "audit.reader"
       ]
     }
   ],
@@ -320,6 +323,15 @@
           }
         },
         {
+          "name": "gateway-admin-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "gateway-admin-api",
+            "access.token.claim": "true"
+          }
+        },
+        {
           "name": "amr",
           "protocol": "openid-connect",
           "protocolMapper": "oidc-amr-mapper",
@@ -430,6 +442,15 @@
           "protocolMapper": "oidc-audience-mapper",
           "config": {
             "included.custom.audience": "approvals-api",
+            "access.token.claim": "true"
+          }
+        },
+        {
+          "name": "gateway-admin-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "gateway-admin-api",
             "access.token.claim": "true"
           }
         },
@@ -546,6 +567,15 @@
           }
         },
         {
+          "name": "gateway-admin-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "gateway-admin-api",
+            "access.token.claim": "true"
+          }
+        },
+        {
           "name": "amr",
           "protocol": "openid-connect",
           "protocolMapper": "oidc-amr-mapper",
@@ -632,6 +662,14 @@
       {
         "name": "gateway.approver",
         "description": "Decide tool calls that need human approval (inbox in the admin portal)"
+      },
+      {
+        "name": "audit.reader",
+        "description": "Search the decision audit and see decision details (admin portal, P2.5)."
+      },
+      {
+        "name": "gateway.operator",
+        "description": "Engage and release kill switches, after a recent MFA sign-in (admin portal, P2.5)."
       }
     ]
   },

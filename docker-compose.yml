@@ -169,10 +169,11 @@ services:
       context: ui/registry-admin
     image: decision-gateway/registry-ui:dev
     ports:
-      - "5600:8080"   # gateway admin portal: call approvals and the registry (sign in with Keycloak)
+      - "5600:8080"   # gateway admin portal: approvals, registry, audit and kill switch (sign in with Keycloak)
     depends_on:
       - registry
       - approvals
+      - pdp
     restart: unless-stopped
 
   sts:
@@ -210,8 +211,12 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration
       Gateway__OpenFga__ApiUrl: http://openfga:8080
-      Gateway__Audit__Provider: InMemory
+      # The decision audit (hash chain) in PostgreSQL, searchable from the admin portal (P2.5).
+      Gateway__Audit__Provider: Postgres
+      ConnectionStrings__auditdb: Host=postgres;Port=5432;Database=auditdb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable
       Gateway__KillSwitch__Provider: InMemory
+      # People in the admin portal (audit search, kill switch) sign in with Keycloak.
+      Gateway__Auth__Users__MetadataAddress: http://keycloak:8080/realms/gateway/.well-known/openid-configuration
       Gateway__Registry__Provider: Http
       Gateway__Registry__Url: http://registry:8080
       Gateway__Registry__TokenUrl: http://sts:8080/connect/token
@@ -224,10 +229,16 @@ services:
     ports:
       - "5200:8080"
     depends_on:
-      - sts
-      - openfga
-      - registry
-      - approvals
+      postgres:
+        condition: service_healthy
+      sts:
+        condition: service_started
+      openfga:
+        condition: service_started
+      registry:
+        condition: service_started
+      approvals:
+        condition: service_started
     restart: unless-stopped
 
   proxy:

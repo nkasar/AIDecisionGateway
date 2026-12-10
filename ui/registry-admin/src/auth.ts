@@ -1,7 +1,10 @@
 import { UserManager, WebStorageStateStore, type User } from "oidc-client-ts";
 
-/** Runtime settings from /config.json. approvalsUrl is optional: without it the call-approvals inbox is hidden. */
-export interface Config { authority: string; clientId: string; apiUrl: string; approvalsUrl?: string }
+/**
+ * Runtime settings from /config.json. approvalsUrl and pdpUrl are optional: without them the call-approvals inbox, and
+ * the audit and kill-switch screens, are hidden. traceUrl links a decision to its trace ({traceId} is replaced).
+ */
+export interface Config { authority: string; clientId: string; apiUrl: string; approvalsUrl?: string; pdpUrl?: string; traceUrl?: string }
 
 export async function loadConfig(): Promise<Config> {
   const resp = await fetch("/config.json", { cache: "no-store" });
