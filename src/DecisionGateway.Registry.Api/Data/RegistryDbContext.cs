@@ -28,6 +28,8 @@ public sealed class AgentRow : IRegistryItem
 
     /// <summary><see cref="AgentLimits"/> as JSON; null when the agent has no agent-wide limits.</summary>
     public string? Limits { get; set; }
+    public DataClassification? MaxClassification { get; set; }
+    public bool? RequireDpop { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }
@@ -111,6 +113,7 @@ public sealed class RegistryDbContext(DbContextOptions<RegistryDbContext> option
             e.ToTable("agents");
             e.HasKey(x => x.Id);
             e.Property(x => x.Autonomy).HasConversion<string>();
+            e.Property(x => x.MaxClassification).HasConversion<string>();
             e.Property(x => x.Status).HasConversion<string>();
             e.Property(x => x.Enforcement).HasConversion<string>();
         });

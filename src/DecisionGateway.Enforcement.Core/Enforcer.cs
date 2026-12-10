@@ -39,9 +39,16 @@ public sealed record EnforcementResult(bool Forward, int StatusCode, object? Bod
     /// The RFC 9470 <c>WWW-Authenticate</c> challenge for a step-up refusal, e.g.
     /// <c>Bearer error="insufficient_user_authentication", acr_values="mfa", max_age=600</c>; null otherwise.
     /// </summary>
-    public string? WwwAuthenticate => Error == StepUpRequired && Decision?.StepUp is { } s
+    public string? WwwAuthenticate => Challenge ?? (Error == StepUpRequired && Decision?.StepUp is { } s
         ? $"Bearer error=\"{StepUpRequired}\", error_description=\"A stronger or more recent sign-in is required\", acr_values=\"{s.AcrValues}\", max_age={s.MaxAge}"
-        : null;
+        : null);
+
+    /// <summary>A challenge set by the enforcement point itself, e.g. for a missing or invalid DPoP proof (P2.8).</summary>
+    public string? Challenge { get; init; }
+
+    /// <summary>The agent's token or DPoP proof was refused before any decision (RFC 9449 / RFC 6750 error codes).</summary>
+    public static EnforcementResult Unauthorized(DpopCheck failed) =>
+        Stop(StatusCodes.Status401Unauthorized, failed.Error!, failed.Description!) with { Challenge = Dpop.Challenge(failed.Error!, failed.Description!) };
 }
 
 public static partial class Obligations
@@ -164,7 +171,7 @@ public static class Arguments
 /// Every failure to reach the gateway is a refusal (fail closed).
 /// </summary>
 public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, IOptions<EnforcementOptions> options, ILogger<Enforcer> logger,
-    EnforcementMetrics? metrics = null)
+    DpopGuard dpop, EnforcementMetrics? metrics = null)
 {
     public async Task<EnforcementResult> EnforceAsync(HttpContext http, ToolDescriptor tool, IEnumerable<string> routeParameters)
     {
@@ -183,10 +190,10 @@ public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, I
     private async Task<EnforcementResult> EnforceCoreAsync(HttpContext http, ToolDescriptor tool, IEnumerable<string> routeParameters)
     {
         var ct = http.RequestAborted;
-        var auth = http.Request.Headers.Authorization.ToString();
-        if (!auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) || auth.Length <= 7)
-            return EnforcementResult.Stop(StatusCodes.Status401Unauthorized, "invalid_token", "Send the agent's gateway token as a Bearer token.");
-        var agentToken = auth[7..].Trim();
+        // The agent's token, and for a DPoP-bound token a fresh proof from its key for this request (P2.8).
+        var check = dpop.Check(http);
+        if (!check.Ok) return EnforcementResult.Unauthorized(check);
+        var agentToken = check.Token!;
         var binding = tool.Http ?? throw new InvalidOperationException($"Tool {tool.Id} has no HTTP binding.");
 
         var (args, failure) = await Arguments.ExtractAsync(http.Request, routeParameters, options.Value.MaxBodyBytes, ct);

@@ -153,7 +153,8 @@ public sealed class DecisionEngineTests
     public async Task Every_agent_in_an_a2a_chain_needs_the_tool_grant()
     {
         var h = new TestHarness();
-        var chain = new GatewayPrincipal("user:alice", ["agent:invoice-assistant", "agent:support-copilot"], "contoso", new HashSet<string> { "invoices.read" });
+        var chain = new GatewayPrincipal("user:alice", ["agent:invoice-assistant", "agent:support-copilot"], "contoso", new HashSet<string> { "invoices.read" },
+            DpopThumbprint: TestKey);
         h.Fga.Deny.Add("agent:support-copilot allowed_agent tool:invoices.get");
         var r = await h.Engine.DecideAsync(Call("invoices.get", new { invoiceId = "INV-42" }), chain, Ct);
         Assert.Equal(DecisionOutcome.Deny, r.Decision);

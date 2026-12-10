@@ -17,6 +17,7 @@
       "status": { "enum": [ "Draft", "PendingReview", "Approved", "Suspended", "Retired" ] },
       "enforcement": { "enum": [ "Enforce", "Shadow" ] },
       "maxClassification": { "enum": [ "Public", "Internal", "Confidential", "Restricted" ], "description": "Highest data classification the agent may touch (classification-ceiling policy, P2.7)." },
+      "requireDpop": { "type": "boolean", "description": "Its gateway tokens must be DPoP-bound (P2.8). Unset: required from risk tier 2." },
       "tools": {
         "type": "array",
         "uniqueItems": true,

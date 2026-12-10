@@ -18,7 +18,13 @@ export interface Agent {
   updatedAt: string;
   tools: string[];
   limits?: AgentLimits | null;
+  /** Highest data classification the agent may touch (P2.7); unset: no ceiling. */
+  maxClassification?: Classification | null;
+  /** Its tokens must be DPoP-bound (P2.8); unset: required from risk tier 2. */
+  requireDpop?: boolean | null;
 }
+
+export type Classification = "Public" | "Internal" | "Confidential" | "Restricted";
 
 /** Agent-wide limits (P2.4); unset or 0 means no limit. */
 export interface AgentLimits {

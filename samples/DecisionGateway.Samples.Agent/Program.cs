@@ -165,6 +165,45 @@ await using (var carol = await Session.StartAsync("carol", "support-copilot"))
         "#consent?agent=support-copilot&tool=kb.search");   // plus &task=, the agent's current task
 }
 
+// ---- DPoP (P2.8): invoice-assistant's token is bound to the key this agent instance holds --------
+// Someone who captures the token on the way (a log, a proxy, a compromised tool) can't use it: every request needs a
+// fresh proof signed with the agent's key, and a captured proof works once at most.
+await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
+{
+    var token = await alice.Gateway.Tokens.GetTokenAsync();
+    var key = alice.Gateway.Tokens.Key!;
+    Check("alice/invoice-assistant: token bound to this instance's key",
+        DecisionGateway.Abstractions.Dpop.ThumbprintOf(token) == key.Thumbprint ? "bound" : "not bound", "bound");
+
+    using var thief = new HttpClient();
+    async Task<string> CallMcp(string scheme, string? proof)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, settings.McpUrl)
+        {
+            Content = JsonContent.Create(new
+            {
+                jsonrpc = "2.0", id = 1, method = "initialize",
+                @params = new { protocolVersion = "2025-06-18", capabilities = new { }, clientInfo = new { name = "thief", version = "1" } }
+            })
+        };
+        req.Headers.Accept.ParseAdd("application/json");
+        req.Headers.Accept.ParseAdd("text/event-stream");
+        req.Headers.Authorization = new(scheme, token);
+        if (proof is not null) req.Headers.Add("DPoP", proof);
+        using var resp = await thief.SendAsync(req);
+        var error = System.Text.RegularExpressions.Regex.Match(resp.Headers.WwwAuthenticate.ToString(), "error=\"([^\"]+)\"").Groups[1].Value;
+        return $"{(int)resp.StatusCode}{(error.Length > 0 ? " " + error : "")}";
+    }
+    Check("DPoP: stolen token sent as Bearer is refused", await CallMcp("Bearer", null), "401 invalid_token");
+    Check("DPoP: stolen token without a proof is refused", await CallMcp("DPoP", null), "401 invalid_dpop_proof");
+    using (var thiefKey = new DecisionGateway.Abstractions.DpopKey())
+        Check("DPoP: stolen token with the thief's own key is refused",
+            await CallMcp("DPoP", thiefKey.CreateProof("POST", settings.McpUrl, token)), "401 invalid_dpop_proof");
+    var captured = key.CreateProof("POST", settings.McpUrl, token);
+    Check("DPoP: the agent's own request with its proof", await CallMcp("DPoP", captured), "200");
+    Check("DPoP: the same proof replayed is refused", await CallMcp("DPoP", captured), "401 invalid_dpop_proof");
+}
+
 // ---- report-bot: autonomous, no user (client credentials) --------------------------------------
 await using (var bot = await Session.StartAsync(null, "report-bot"))
 {

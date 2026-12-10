@@ -23,8 +23,8 @@ public sealed class StsRegistryTests
     public async Task Approved_agents_get_tokens()
     {
         var sts = Sts(Agent("invoice-assistant", LifecycleStatus.Approved), Agent("report-bot", LifecycleStatus.Approved));
-        await sts.CheckAgentAsync(sts.AuthenticateClient("invoice-assistant", "s1"), TestContext.Current.CancellationToken);
-        await sts.CheckAgentAsync(sts.AuthenticateClient("report-bot", "s3"), TestContext.Current.CancellationToken);
+        await sts.CheckAgentAsync(sts.AuthenticateClient("invoice-assistant", "s1"), ct: TestContext.Current.CancellationToken);
+        await sts.CheckAgentAsync(sts.AuthenticateClient("report-bot", "s3"), ct: TestContext.Current.CancellationToken);
     }
 
     [Theory]
@@ -35,7 +35,7 @@ public sealed class StsRegistryTests
     public async Task Agents_that_are_not_approved_are_refused(LifecycleStatus status)
     {
         var sts = Sts(Agent("report-bot", status));
-        var e = await Assert.ThrowsAsync<TokenError>(() => sts.CheckAgentAsync(sts.AuthenticateClient("report-bot", "s3"), TestContext.Current.CancellationToken));
+        var e = await Assert.ThrowsAsync<TokenError>(() => sts.CheckAgentAsync(sts.AuthenticateClient("report-bot", "s3"), ct: TestContext.Current.CancellationToken));
         Assert.Equal("unauthorized_client", e.Error);
         Assert.Contains(status.ToString(), e.Message);
     }
@@ -44,10 +44,10 @@ public sealed class StsRegistryTests
     public async Task Unregistered_agents_are_refused_but_non_agent_clients_are_not_checked()
     {
         var sts = Sts();
-        var e = await Assert.ThrowsAsync<TokenError>(() => sts.CheckAgentAsync(sts.AuthenticateClient("support-copilot", "s2"), TestContext.Current.CancellationToken));
+        var e = await Assert.ThrowsAsync<TokenError>(() => sts.CheckAgentAsync(sts.AuthenticateClient("support-copilot", "s2"), ct: TestContext.Current.CancellationToken));
         Assert.Contains("not registered", e.Message);
-        await sts.CheckAgentAsync(sts.AuthenticateClient("gateway-proxy", "s4"), TestContext.Current.CancellationToken); // enforcement point
-        await sts.CheckAgentAsync(sts.AuthenticateClient("pdp", "s5"), TestContext.Current.CancellationToken);           // service
+        await sts.CheckAgentAsync(sts.AuthenticateClient("gateway-proxy", "s4"), ct: TestContext.Current.CancellationToken); // enforcement point
+        await sts.CheckAgentAsync(sts.AuthenticateClient("pdp", "s5"), ct: TestContext.Current.CancellationToken);           // service
     }
 
     [Fact]

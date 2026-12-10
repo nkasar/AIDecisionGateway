@@ -91,4 +91,10 @@ public sealed class StsClient
 
     /// <summary>For <c>tool-token</c> clients: tool audiences this enforcement point may mint tokens for.</summary>
     public List<string> AllowedAudiences { get; set; } = [];
+
+    /// <summary>
+    /// Whether this client's agent tokens must be DPoP-bound when no agent registry is configured. With a registry, the
+    /// agent's <c>requireDpop</c> (default: risk tier 2 and up) decides.
+    /// </summary>
+    public bool RequireDpop { get; set; }
 }

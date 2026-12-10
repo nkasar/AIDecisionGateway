@@ -180,40 +180,62 @@ public sealed class GatewayStack : IAsyncLifetime
         return (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("access_token").GetString()!;
     }
 
-    public async Task<string> ExchangeAsync(string userToken, string agent)
+    // ---- DPoP (P2.8): like the SDK, every agent token here is bound to a key the test holds ------------
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DpopKey> _keys = new(StringComparer.Ordinal);
+
+    /// <summary>The key a token from this stack is bound to (null for a token asked for without DPoP).</summary>
+    public DpopKey? KeyOf(string token) => _keys.GetValueOrDefault(token);
+
+    /// <summary>Asks the STS for a token, with a DPoP proof unless <paramref name="dpop"/> is false; remembers the key.</summary>
+    public async Task<string> TokenAsync(Dictionary<string, string> form, bool dpop = true)
     {
         using var sts = Sts.CreateClient();
-        using var resp = await sts.PostAsync("/connect/token", new FormUrlEncodedContent(new Dictionary<string, string>
+        var key = dpop ? new DpopKey() : null;
+        using var msg = new HttpRequestMessage(HttpMethod.Post, new Uri(sts.BaseAddress!, "/connect/token")) { Content = new FormUrlEncodedContent(form) };
+        if (key is not null) msg.Headers.Add(Dpop.Header, key.CreateProof("POST", msg.RequestUri!.ToString()));
+        using var resp = await sts.SendAsync(msg);
+        if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"Token request failed: {(int)resp.StatusCode} {await resp.Content.ReadAsStringAsync()}");
+        var body = await resp.Content.ReadFromJsonAsync<JsonElement>();
+        var token = body.GetProperty("access_token").GetString()!;
+        if (key is not null)
         {
-            ["grant_type"] = "urn:ietf:params:oauth:grant-type:token-exchange",
-            ["client_id"] = agent, ["client_secret"] = Secrets[agent],
-            ["subject_token"] = userToken, ["subject_token_type"] = "urn:ietf:params:oauth:token-type:access_token"
-        }));
-        if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"Exchange failed: {(int)resp.StatusCode} {await resp.Content.ReadAsStringAsync()}");
-        return (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("access_token").GetString()!;
+            Assert.Equal("DPoP", body.GetProperty("token_type").GetString());
+            _keys[token] = key;
+        }
+        return token;
     }
 
-    public async Task<string> DelegatedTokenAsync(string user, string agent, bool mfa = false) => await ExchangeAsync(await UserTokenAsync(user, mfa), agent);
-
-    public async Task<string> AgentTokenAsync(string agent)
+    /// <summary>Signs each request with the token's key, as the SDK does: <c>DPoP</c> scheme and a fresh proof.</summary>
+    private sealed class DpopHandler(string token, DpopKey? key) : DelegatingHandler
     {
-        using var sts = Sts.CreateClient();
-        using var resp = await sts.PostAsync("/connect/token", new FormUrlEncodedContent(new Dictionary<string, string>
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            ["grant_type"] = "client_credentials", ["client_id"] = agent, ["client_secret"] = Secrets[agent]
-        }));
-        resp.EnsureSuccessStatusCode();
-        return (await resp.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("access_token").GetString()!;
+            request.Headers.Authorization = new AuthenticationHeaderValue(key is null ? "Bearer" : Dpop.Scheme, token);
+            if (key is not null) request.Headers.Add(Dpop.Header, key.CreateProof(request.Method.Method, request.RequestUri!.ToString(), token));
+            return base.SendAsync(request, ct);
+        }
     }
+
+    public Task<string> ExchangeAsync(string userToken, string agent, bool dpop = true) => TokenAsync(new Dictionary<string, string>
+    {
+        ["grant_type"] = "urn:ietf:params:oauth:grant-type:token-exchange",
+        ["client_id"] = agent, ["client_secret"] = Secrets[agent],
+        ["subject_token"] = userToken, ["subject_token_type"] = "urn:ietf:params:oauth:token-type:access_token"
+    }, dpop);
+
+    public async Task<string> DelegatedTokenAsync(string user, string agent, bool mfa = false, bool dpop = true) =>
+        await ExchangeAsync(await UserTokenAsync(user, mfa), agent, dpop);
+
+    public Task<string> AgentTokenAsync(string agent, bool dpop = true) => TokenAsync(new Dictionary<string, string>
+    {
+        ["grant_type"] = "client_credentials", ["client_id"] = agent, ["client_secret"] = Secrets[agent]
+    }, dpop);
 
     // ---- PDP -------------------------------------------------------------------------------------
 
-    public HttpClient PdpClient(string token)
-    {
-        var c = Pdp.CreateClient();
-        c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        return c;
-    }
+    /// <summary>A client for the PDP that sends the token (with DPoP proofs when it is bound to a key from this stack).</summary>
+    public HttpClient PdpClient(string token) => Pdp.CreateDefaultClient(new DpopHandler(token, KeyOf(token)));
 
     public async Task<DecisionResponse> DecideAsync(string token, string tool, object args)
     {

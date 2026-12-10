@@ -25,7 +25,21 @@ public static class PrincipalFactory
             Groups: GroupsOf(user),
             Acr: user.FindFirstValue("acr") is AuthStrength.Mfa or AuthStrength.Password ? user.FindFirstValue("acr") : null,
             AuthTime: long.TryParse(user.FindFirstValue("auth_time"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null,
-            IssuedAt: long.TryParse(user.FindFirstValue("iat"), out var iat) ? DateTimeOffset.FromUnixTimeSeconds(iat) : null);
+            IssuedAt: long.TryParse(user.FindFirstValue("iat"), out var iat) ? DateTimeOffset.FromUnixTimeSeconds(iat) : null,
+            DpopThumbprint: ThumbprintOf(user.FindFirstValue("cnf")));
+    }
+
+    /// <summary>The <c>cnf.jkt</c> of a DPoP-bound token (RFC 9449), from the <c>cnf</c> claim's JSON.</summary>
+    public static string? ThumbprintOf(string? cnf)
+    {
+        if (string.IsNullOrWhiteSpace(cnf)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(cnf);
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("jkt", out var jkt)
+                   && jkt.ValueKind == JsonValueKind.String ? jkt.GetString() : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     /// <summary>

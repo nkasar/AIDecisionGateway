@@ -50,8 +50,10 @@ void ConfigureJwt(JwtBearerOptions o)
         o.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
         o.TokenValidationParameters.NameClaimType = "sub";
 }
+// Agents' tokens may be DPoP-bound (P2.8): checked against a fresh proof on every direct call; each proof works once.
+builder.Services.AddSingleton<IDpopReplayCache>(sp => new InMemoryDpopReplayCache(sp.GetService<TimeProvider>()));
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(ConfigureJwt)
+    .AddJwtBearer(o => { ConfigureJwt(o); o.Events = DpopAuth.Events(); })
     // An enforcement point (proxy) asking for an agent sends the agent's token as Authorization and its
     // own token (scope gateway.pep) as X-Pep-Authorization, so the audit records who enforced the call.
     .AddJwtBearer(PepAuth.Scheme, o =>

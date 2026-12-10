@@ -1,3 +1,4 @@
+using DecisionGateway.Abstractions;
 using DecisionGateway.Sts;
 using DecisionGateway.Registry.Client;
 using Microsoft.Extensions.Options;
@@ -10,6 +11,8 @@ builder.Services.AddHttpClient("jwks", c => c.Timeout = TimeSpan.FromSeconds(5))
 builder.Services.AddSingleton<SigningKeyStore>();
 builder.Services.AddSingleton<ExternalIssuers>();
 builder.Services.AddSingleton<TokenService>();
+// Each DPoP proof is accepted once (P2.8).
+builder.Services.AddSingleton<IDpopReplayCache>(sp => new InMemoryDpopReplayCache(sp.GetRequiredService<TimeProvider>()));
 
 // Agent registry check (optional): with Gateway:Registry configured, agent clients get tokens only while Approved.
 // The STS reads the registry service with a token it signs itself.
@@ -37,13 +40,14 @@ app.MapGet("/.well-known/openid-configuration", (HttpRequest req) =>
         token_endpoint = $"{baseUrl}/connect/token",
         grant_types_supported = new[] { "client_credentials", TokenService.TokenExchangeGrant },
         token_endpoint_auth_methods_supported = new[] { "client_secret_post", "client_secret_basic" },
+        dpop_signing_alg_values_supported = Dpop.Algorithms,
         id_token_signing_alg_values_supported = new[] { "RS256" }
     });
 });
 
 app.MapGet("/.well-known/jwks.json", (TokenService tokens) => Results.Ok(tokens.Jwks()));
 
-app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens) =>
+app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens, IDpopReplayCache replay, TimeProvider clock) =>
 {
     var form = await req.ReadFormAsync();
     var (clientId, clientSecret) = ClientAuth(req, form);
@@ -51,22 +55,24 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens) =>
     {
         var client = tokens.AuthenticateClient(clientId, clientSecret);
         var grant = form["grant_type"].ToString();
-        if (grant == "client_credentials" && string.IsNullOrEmpty(form["audience"]) || grant == TokenService.TokenExchangeGrant && string.IsNullOrEmpty(form["audience"]))
-            await tokens.CheckAgentAsync(client, req.HttpContext.RequestAborted);
+        var agentToken = (grant == "client_credentials" || grant == TokenService.TokenExchangeGrant) && string.IsNullOrEmpty(form["audience"]);
+        // DPoP (RFC 9449): a valid proof binds the agent's gateway token to the proof's key.
+        var jkt = agentToken ? DpopThumbprint(req, replay, clock.GetUtcNow()) : null;
+        if (agentToken) await tokens.CheckAgentAsync(client, jkt, req.HttpContext.RequestAborted);
         var result = form["grant_type"].ToString() switch
         {
-            "client_credentials" => tokens.ClientCredentials(client, form["scope"], form["audience"]),
+            "client_credentials" => tokens.ClientCredentials(client, form["scope"], form["audience"], jkt),
             TokenService.TokenExchangeGrant when !string.IsNullOrEmpty(form["audience"]) =>
                 await tokens.ToolTokenAsync(client, form["subject_token"], form["subject_token_type"], form["audience"], form["scope"],
                     form["decision_id"], int.TryParse(form["ttl"], out var ttl) ? ttl : null),
-            TokenService.TokenExchangeGrant => await tokens.ExchangeAsync(client, form["subject_token"], form["subject_token_type"], form["scope"], form["task_id"]),
+            TokenService.TokenExchangeGrant => await tokens.ExchangeAsync(client, form["subject_token"], form["subject_token_type"], form["scope"], form["task_id"], jkt),
             _ => throw new TokenError("unsupported_grant_type", "Use client_credentials or token-exchange.")
         };
         return Results.Ok(new
         {
             access_token = result.AccessToken,
             issued_token_type = TokenService.AccessTokenType,
-            token_type = "Bearer",
+            token_type = result.Bound ? Dpop.Scheme : "Bearer",
             expires_in = result.ExpiresIn,
             scope = result.Scope
         });
@@ -96,6 +102,20 @@ if (opts.EnableDevLogin)
 }
 
 app.Run();
+
+// The thumbprint of a valid DPoP proof sent to the token endpoint, null when none was sent; an invalid one is refused.
+static string? DpopThumbprint(HttpRequest req, IDpopReplayCache replay, DateTimeOffset now)
+{
+    var proofs = req.Headers[Dpop.Header];
+    if (proofs.Count == 0) return null;
+    if (proofs.Count > 1) throw new TokenError(Dpop.InvalidProof, "Send one DPoP proof.");
+    var url = $"{req.Scheme}://{req.Host}{req.PathBase}{req.Path}";
+    var proof = DpopProof.Validate(proofs[0]!, req.Method, url, now);
+    if (!proof.Valid) throw new TokenError(Dpop.InvalidProof, proof.Error!);
+    if (!replay.TryUse($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + Dpop.MaxAge + Dpop.ClockSkew))
+        throw new TokenError(Dpop.InvalidProof, "This DPoP proof was already used.");
+    return proof.Thumbprint;
+}
 
 static (string? Id, string? Secret) ClientAuth(HttpRequest req, IFormCollection form)
 {

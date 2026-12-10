@@ -10,7 +10,8 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace DecisionGateway.Sts;
 
-public sealed record TokenResult(string AccessToken, int ExpiresIn, string Scope);
+/// <param name="Bound">The token is DPoP-bound (<c>cnf.jkt</c>): token_type DPoP.</param>
+public sealed record TokenResult(string AccessToken, int ExpiresIn, string Scope, bool Bound = false);
 
 public sealed class TokenError(string error, string description) : Exception(description)
 {
@@ -69,20 +70,37 @@ public sealed partial class TokenService
     /// <summary>
     /// "No token for unregistered or unapproved agents": with a registry configured, an agent client gets a token
     /// only while the registry lists it as Approved. Suspending or retiring it stops new tokens within one poll.
+    /// An agent whose tokens must be DPoP-bound (P2.8) gets one only with a DPoP proof (<paramref name="dpopThumbprint"/>).
     /// </summary>
-    public async Task CheckAgentAsync(StsClient client, CancellationToken ct = default)
+    public async Task CheckAgentAsync(StsClient client, string? dpopThumbprint = null, CancellationToken ct = default)
     {
-        if (_registry is null || AgentIdOf(client) is not { } agentId) return;
+        if (AgentIdOf(client) is not { } agentId) return;
+        if (_registry is null)
+        {
+            if (client.RequireDpop && dpopThumbprint is null) throw DpopRequired(agentId);
+            return;
+        }
         if (_feed is { IsLoaded: false })
             throw new TokenError("temporarily_unavailable", "The agent registry is not available yet; try again shortly.");
         var agent = await _registry.GetAgentAsync(agentId, ct);
-        if (agent is { Status: LifecycleStatus.Approved }) return;
+        if (agent is { Status: LifecycleStatus.Approved })
+        {
+            if (dpopThumbprint is null && Dpop.RequiredFor(agent))
+            {
+                _refusals?.Add(1, new KeyValuePair<string, object?>("agent", agentId), new KeyValuePair<string, object?>("reason", "dpop_required"));
+                throw DpopRequired(agentId);
+            }
+            return;
+        }
         var reason = agent is null ? "not_registered" : agent.Status.ToString();
         _refusals?.Add(1, new KeyValuePair<string, object?>("agent", agentId), new KeyValuePair<string, object?>("reason", reason));
         throw new TokenError("unauthorized_client", agent is null
             ? $"Agent '{agentId}' is not registered in the agent registry."
             : $"Agent '{agentId}' is {agent.Status} in the agent registry.");
     }
+
+    private static TokenError DpopRequired(string agentId) => new(Dpop.InvalidProof,
+        $"Agent '{agentId}' must prove possession of a key: send a DPoP proof (RFC 9449) with the token request.");
 
     /// <summary>A token this STS issues to itself for a service audience (e.g. reading the registry).</summary>
     public TokenResult SelfToken(string audience, string scope) => Issue(new Dictionary<string, object>
@@ -120,7 +138,7 @@ public sealed partial class TokenService
 
     public const string DiscoveryScope = "mcp.discover";
 
-    public TokenResult ClientCredentials(StsClient client, string? requestedScope, string? audience = null)
+    public TokenResult ClientCredentials(StsClient client, string? requestedScope, string? audience = null, string? dpopThumbprint = null)
     {
         if (!client.GrantTypes.Contains("client_credentials"))
             throw new TokenError("unauthorized_client", "Client may not use client_credentials.");
@@ -154,13 +172,14 @@ public sealed partial class TokenService
             }, audience, DiscoveryScope, TimeSpan.FromSeconds(_options.ToolTokenLifetimeSeconds));
         }
         var scope = Narrow(requestedScope, client.Scopes);
-        return Issue(new Dictionary<string, object>
+        var claims = new Dictionary<string, object>
         {
             ["sub"] = client.Subject ?? $"agent:{client.ClientId}",
             ["client_id"] = client.ClientId,
             ["scope"] = scope,
             ["tid"] = _options.Tenant
-        }, _options.GatewayAudience, scope, Lifetime);
+        };
+        return Issue(Bind(claims, dpopThumbprint), _options.GatewayAudience, scope, Lifetime);
     }
 
     /// <summary>
@@ -168,7 +187,8 @@ public sealed partial class TokenService
     /// gateway token. Granted scope = requested ∩ agent's scopes ∩ subject token's scopes. If the subject
     /// token already has an actor (agent-to-agent), the chain is nested and can only narrow.
     /// </summary>
-    public async Task<TokenResult> ExchangeAsync(StsClient actor, string? subjectToken, string? subjectTokenType, string? requestedScope, string? taskId)
+    public async Task<TokenResult> ExchangeAsync(StsClient actor, string? subjectToken, string? subjectTokenType, string? requestedScope, string? taskId,
+                                                 string? dpopThumbprint = null)
     {
         if (!actor.GrantTypes.Contains("token-exchange"))
             throw new TokenError("unauthorized_client", "Client may not use token exchange.");
@@ -192,7 +212,7 @@ public sealed partial class TokenService
         // How and when the user signed in travels with every delegated token, so the PDP can ask for step-up (RFC 9470).
         if (subject.Acr is not null) claims["acr"] = subject.Acr;
         if (subject.AuthTime is { } at) claims["auth_time"] = at;
-        return Issue(claims, _options.GatewayAudience, scope, Lifetime);
+        return Issue(Bind(claims, dpopThumbprint), _options.GatewayAudience, scope, Lifetime);
     }
 
     /// <summary>
@@ -339,6 +359,13 @@ public sealed partial class TokenService
         return string.Join(' ', granted.Distinct());
     }
 
+    /// <summary>Binds a gateway token to the agent's DPoP key (RFC 9449 <c>cnf.jkt</c>) when it sent a proof.</summary>
+    private static Dictionary<string, object> Bind(Dictionary<string, object> claims, string? dpopThumbprint)
+    {
+        if (dpopThumbprint is not null) claims["cnf"] = new Dictionary<string, object> { ["jkt"] = dpopThumbprint };
+        return claims;
+    }
+
     private TokenResult Issue(Dictionary<string, object> claims, string audience, string scope, TimeSpan lifetime)
     {
         var now = _clock.GetUtcNow().UtcDateTime;
@@ -354,7 +381,7 @@ public sealed partial class TokenService
             SigningCredentials = new SigningCredentials(_keys.Current, SecurityAlgorithms.RsaSha256),
             TokenType = "at+jwt"
         });
-        return new TokenResult(token, (int)lifetime.TotalSeconds, scope);
+        return new TokenResult(token, (int)lifetime.TotalSeconds, scope, claims.ContainsKey("cnf"));
     }
 
     // Identifiers become FGA object ids (user:<name>, group:<name>): no spaces, '#', ':' or '/'.

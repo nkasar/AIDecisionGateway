@@ -120,7 +120,7 @@ public sealed class GatewayHttpHandler(GatewayTokenProvider tokens) : Delegating
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await tokens.GetTokenAsync(ct));
+        await tokens.AuthorizeAsync(request, ct);
         if (GatewayCall.IdempotencyKey is { } key && !request.Headers.Contains(GatewayCall.IdempotencyHeader))
             request.Headers.TryAddWithoutValidation(GatewayCall.IdempotencyHeader, key);
         if (GatewayCall.ApprovalGrant is { } grant && !request.Headers.Contains(GatewayCall.ApprovalHeader))

@@ -24,7 +24,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.5 Admin portal v1 | One portal for approvals, operations and the registry: audit search with decision detail (stages, linked approval, trace, chain check), and a kill-switch screen for operators who have stepped up | Done |
 | 2 | P2.7 Contextual policy | Cedar policies in the decision service (in-process, WebAssembly): an agent acting alone on an irreversible tool, tier 3 out of hours, classification ceiling; shadow policies; signed bundles that hot-reload and roll back; policy CI with tests and a replay of recorded decisions | Done |
 | 2 | P2.6 Consent Center | Users allow each agent per tool (standing, until a date, or for one task), see and revoke it in the portal; a call without consent asks for it; revoking an agent also stops its tokens | Done |
-| 2 | P2.8 | DPoP | Next |
+| 2 | P2.8 DPoP | Agent tokens bound to a key the agent holds (RFC 9449): the STS binds tokens to the proof key and requires it for agents of risk tier 2 and up; every enforcement point checks a fresh proof per request, so a captured token or proof can't be replayed; the SDK does it automatically | Done |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -72,7 +72,7 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 161 scenarios:
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 169 scenarios:
 - decisions across 6 tools, including shadow mode and a batch;
 - real tool calls through the HTTP proxy and the MCP proxy;
 - the kill switch on and off;
@@ -84,9 +84,10 @@ The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and r
 - the [admin portal's APIs](#audit-search-and-kill-switch-admin-portal) as people: carol searches the audit and checks a record against the chain, alice is refused, and bob steps up before engaging and releasing a kill switch, both recorded in the audit;
 - [contextual policy](#contextual-policy-cedar): a shadow policy reports what it would deny, an edited bundle is refused, a signed one that enforces the policy hot-loads, and bob rolls it back;
 - the [Consent Center](#consent-center): carol's expired consent asks rather than refuses, she allows one task only, alice revokes email and is asked at the next call, and bob revokes support-copilot, whose old token then stops working;
+- [DPoP](#dpop-sender-constrained-agent-tokens): a captured agent token is refused at the MCP proxy as a Bearer token, without a proof, with another key, and with a replayed proof; the STS won't issue invoice-assistant an unbound token;
 - the audit, registry and approval hash chains.
 
-Expected last line: `All 161 scenarios returned the expected decision.` It can be re-run against the same stack.
+Expected last line: `All 169 scenarios returned the expected decision.` It can be re-run against the same stack.
 
 Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
 
@@ -94,7 +95,7 @@ Then run the sample agent, which does the pilot scenarios the way a real agent w
 docker compose --profile agent run --rm --build sample-agent
 ```
 
-Expected last line: `All 50 agent scenarios behaved as expected.`
+Expected last line: `All 57 agent scenarios behaved as expected.`
 
 | Service | URL on your machine |
 |---|---|
@@ -181,7 +182,7 @@ Three packages for agent code; the agent never holds a tool credential:
 
 | Package | What it gives you |
 |---|---|
-| `DecisionGateway.Sdk` | `GatewayAgentClient`: the agent's gateway token (token exchange when it acts for a user via `ISubjectTokenSource`, client credentials otherwise; cached and refreshed 60 s before expiry), `Decisions` (typed PDP client: decide, batch, `tools/visible`), `Http` (an `HttpClient` for the gateway proxy that adds the token and the call's `Idempotency-Key`), `ConnectMcpAsync()` (an MCP client on the gateway MCP proxy), and `GatewayRefusal` / `ReadToolResultAsync()` to read refusals |
+| `DecisionGateway.Sdk` | `GatewayAgentClient`: the agent's gateway token, bound to a DPoP key the client holds in memory (`UseDpop`, on by default; see [DPoP](#dpop-sender-constrained-agent-tokens)) (token exchange when it acts for a user via `ISubjectTokenSource`, client credentials otherwise; cached and refreshed 60 s before expiry), `Decisions` (typed PDP client: decide, batch, `tools/visible`), `Http` (an `HttpClient` for the gateway proxy that adds the token and the call's `Idempotency-Key`), `ConnectMcpAsync()` (an MCP client on the gateway MCP proxy), and `GatewayRefusal` / `ReadToolResultAsync()` to read refusals |
 | `DecisionGateway.Sdk.ExtensionsAI` | `UseDecisionGateway()` for a `Microsoft.Extensions.AI` chat pipeline, in place of `UseFunctionInvocation()` |
 | `DecisionGateway.Sdk.SemanticKernel` | `DecisionGatewayFunctionFilter` (`IFunctionInvocationFilter` + `IAutoFunctionInvocationFilter`); `kernel.UseDecisionGateway(...)` or `builder.AddDecisionGateway(...)` |
 
@@ -457,6 +458,17 @@ Users decide which agents may act for them, **per tool**. A consent is an OpenFG
 
 **Revoking takes effect at the next call.** The tuples are deleted at once, so the next decision is `RequireConsent`. Revoking a whole agent also refuses every gateway token for that user and agent issued before the revocation (`CONSENT.TOKEN_REVOKED`, and an empty `tools/list`), kept for 15 minutes, longer than a token lives (`Gateway:Consent:RevokedTokenSeconds`; in Redis when the kill switch is). Every grant and revoke is in the decision audit chain (tool `gateway.consent`, the user as subject and the agent as actor).
 
+## DPoP (sender-constrained agent tokens)
+
+An agent's gateway token is bound to a key pair the agent holds ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)). A token that leaks through a log, a proxy or a compromised tool is useless without the key, and each request carries a fresh signed proof that works once.
+
+- **The STS binds tokens.** An agent token request (client credentials, or token exchange for a user) with a `DPoP` proof header gets a token with `cnf.jkt` (the key's RFC 7638 thumbprint) and `token_type: DPoP`. Discovery lists `dpop_signing_alg_values_supported: ["ES256"]`.
+- **Who must use it.** `requireDpop` on the agent manifest; by default agents of risk tier 2 and up (invoice-assistant, support-copilot). The STS refuses them an unbound token (`400 invalid_dpop_proof`), and the decision service denies one anyway (`DPOP.REQUIRED`). report-bot (tier 1) may still use Bearer. Set it in the portal (Agents, "DPoP-bound tokens"); turning it off for a tier-2+ agent sends the agent back for review.
+- **Every enforcement point checks the proof**: the HTTP proxy, the MCP proxy and the decision service (for direct calls). A bound token must come as `Authorization: DPoP <token>` with one `DPoP` proof for this method and URL (`htm`, `htu`), signed by the bound key, issued within the last 60 s (30 s clock skew), carrying `ath` (the token's hash), and not used before (`jti` replay cache). Anything else is `401` with `WWW-Authenticate: DPoP error="invalid_token"` or `"invalid_dpop_proof"`. A bound token sent as Bearer is refused.
+- **The decision service trusts the proxies' check.** When a proxy asks for an agent with its own `gateway.pep` token, it has already checked the proof, so the decision service doesn't ask for a second one. The proof is never forwarded to tools.
+- **The MCP proxy's metadata** (RFC 9728) lists `dpop_signing_alg_values_supported`.
+- **The SDK does it all.** `GatewayAgentClient` makes an ES256 key per instance, asks for bound tokens and signs a proof for each request (`Tokens.AuthorizeAsync`). `scripts/demo.ps1` shows the same in PowerShell (`New-DpopProof`).
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -499,7 +511,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-211 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer), and audit search (filters, paging, time bounds, a record checked against its neighbours, tampering caught, decisions linked to their approval), and contextual policy (the shipped policies validate and pass their tests, business hours and time zones, advice turned into approval and satisfied by a grant, the classification ceiling, shadow policies recorded and counted, fail closed, signed bundles only, hot reload, rollback that polling does not undo, concurrent decisions, and replay), and consent (asked for only when it is all that's missing, with the task and a link, before step-up, never shadowed, revoked tokens refused and forgotten after they expire, tools still offered, the proxies' 403 and the SDK's guidance, and consents read back from their tuples).
+225 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer), and audit search (filters, paging, time bounds, a record checked against its neighbours, tampering caught, decisions linked to their approval), and contextual policy (the shipped policies validate and pass their tests, business hours and time zones, advice turned into approval and satisfied by a grant, the classification ceiling, shadow policies recorded and counted, fail closed, signed bundles only, hot reload, rollback that polling does not undo, concurrent decisions, and replay), and consent (asked for only when it is all that's missing, with the task and a link, before step-up, never shadowed, revoked tokens refused and forgotten after they expire, tools still offered, the proxies' 403 and the SDK's guidance, and consents read back from their tuples), and DPoP (proofs for another method, URL, time or token refused, tampered and malformed proofs, a private key in the proof, bound tokens needing the DPoP scheme and an unused proof from their key, unbound Bearer tokens still working, the enforcement point's check and challenge, the STS binding tokens and requiring them by tier or manifest, and `DPOP.REQUIRED`).
 
 Integration tests need Docker:
 
@@ -507,7 +519,7 @@ Integration tests need Docker:
 dotnet test --project tests/DecisionGateway.IntegrationTests
 ```
 
-They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays), and the admin APIs with real Keycloak users (carol searches, alice and agents are refused, bob is asked to step up, then engages and releases a kill switch, both audited; script admin tokens still work), and the Cedar policies in the running service (the shadow policy recorded in the audit, bundle status, reload and rollback only for operators who stepped up), and the Consent Center against real OpenFGA (revoke, task-bound, time-bound and standing consents changing the next decision, an agent's tokens revoked, bad requests refused, MFA for tier-3 tools, admin review). They run audit search, paging, record checks and the column backfill against a real **PostgreSQL**. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
+They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays), and the admin APIs with real Keycloak users (carol searches, alice and agents are refused, bob is asked to step up, then engages and releases a kill switch, both audited; script admin tokens still work), and the Cedar policies in the running service (the shadow policy recorded in the audit, bundle status, reload and rollback only for operators who stepped up), and the Consent Center against real OpenFGA (revoke, task-bound, time-bound and standing consents changing the next decision, an agent's tokens revoked, bad requests refused, MFA for tier-3 tools, admin review), and DPoP against the running STS and decision service (tokens bound to the proof key, proofs for another URL or reused refused at the token endpoint, a captured token or proof refused, a forged enforcement point header not skipping the check, and an unbound tier-3 token denied). They run audit search, paging, record checks and the column backfill against a real **PostgreSQL**. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
 
 ```powershell
 dotnet test --project tests/DecisionGateway.Registry.Tests
@@ -583,12 +595,11 @@ Keep `policies/fga/model.fga` and `model.json` in step.
 $user  = (irm -Method Post http://localhost:8081/realms/gateway/protocol/openid-connect/token -Body @{
   grant_type='password'; client_id='demo-cli'; username='alice'; password='dev-only-alice' }).access_token   # dev-only password grant
 # For payments.pay and email.send (tier 3) sign in with MFA instead: client_id='demo-cli-mfa' and totp=<./scripts/totp.ps1 alice>
+# invoice-assistant and support-copilot need DPoP proofs (see scripts/demo.ps1's New-DpopProof); report-bot (tier 1) can use Bearer:
 $agent = (irm -Method Post http://localhost:5100/connect/token -ContentType application/x-www-form-urlencoded -Body @{
-  grant_type='urn:ietf:params:oauth:grant-type:token-exchange'; client_id='invoice-assistant'
-  client_secret='dev-only-invoice-assistant-secret'; subject_token=$user
-  subject_token_type='urn:ietf:params:oauth:token-type:access_token' }).access_token
+  grant_type='client_credentials'; client_id='report-bot'; client_secret='dev-only-report-bot-secret' }).access_token
 irm -Method Post http://localhost:5200/v1/decisions -Headers @{Authorization="Bearer $agent"} -ContentType application/json `
-  -Body '{"tool":"payments.pay","arguments":{"invoiceId":"INV-42","amount":1200,"currency":"USD"}}'
+  -Body '{"tool":"invoices.get","arguments":{"invoiceId":"INV-42"}}'
 ```
 
 More decision API:
@@ -650,6 +661,6 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 - **Consent is per tool, not per scope or resource.** A consent covers one agent using one tool for one user; it can't yet be narrowed to an amount, a recipient or an invoice (argument rules and FGA resource rights still apply). Revoking an agent refuses its tokens by issue time (`iat`) rather than a `jti` deny-list, so the STS doesn't have to record every token; a token issued in the same second as the revocation is refused too. Consents live only in OpenFGA; their history is the audit chain, so an OpenFGA store lost without a backup loses them.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.
-- **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.
+- **DPoP covers agent tokens only.** ES256 only; no `DPoP-Nonce`, so proofs rely on a 60 s window and the replay cache, which is in memory per node (a proof could be replayed once on another replica). Tool tokens (60 s, one tool) and the tokens of enforcement points and admin scripts are not bound, and an A2A subject token's key isn't proven when it is exchanged. Who must use DPoP follows the agent's risk tier, not its grants. HTTP is plain inside the compose network (no mTLS).
 - **Telemetry is local and open.** The Aspire dashboard runs without sign-in and keeps data in memory; production would export OTLP to a collector or Azure Monitor. The p99 latency target (under 25 ms with a warm cache) has a histogram (`gateway.enforcement.overhead`) but no load test yet.
 - **The sample agent's model is scripted.** No real LLM is wired in yet; any `IChatClient` drops in. Its users sign in through Keycloak's dev-only password grant, not device code or PKCE. In-process checks (`EnforcedInProcess`) are only as strong as the agent process: use them for tools that live inside the agent, and put real tools behind a proxy.

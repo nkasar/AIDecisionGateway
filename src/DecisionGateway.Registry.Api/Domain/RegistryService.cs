@@ -43,7 +43,7 @@ public sealed class RegistryException(int status, string code, string message, I
 public sealed record AgentView(
     string Id, string Description, string Owner, AgentAutonomy Autonomy, int RiskTier, LifecycleStatus Status,
     EnforcementMode Enforcement, DateOnly? ReviewBy, int Version, string LastChangedBy, DateTimeOffset UpdatedAt, string[] Tools,
-    AgentLimits? Limits = null);
+    AgentLimits? Limits = null, DataClassification? MaxClassification = null, bool? RequireDpop = null);
 
 public sealed record ToolView(
     string Id, string Description, string Owner, int RiskTier, SideEffect SideEffect, LifecycleStatus Status,
@@ -165,7 +165,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         var agentDescriptors = agents.Select(a => new AgentDescriptor
         {
             Id = a.Id, Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier,
-            Status = a.Status, Enforcement = a.Enforcement, Limits = LimitsOf(a),
+            Status = a.Status, Enforcement = a.Enforcement, Limits = LimitsOf(a), MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop,
             Tools = live.Where(g => g.AgentId == a.Id).Select(g => g.ToolId).Order(StringComparer.Ordinal).ToArray()
         }).ToList();
         var toolDescriptors = tools.Select(ToDescriptor).ToList();
@@ -572,6 +572,8 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         row.Enforcement = spec.Enforcement;
         row.ReviewBy = spec.ReviewBy;
         row.Limits = spec.Limits is null ? null : Serialize(spec.Limits);
+        row.MaxClassification = spec.MaxClassification;
+        row.RequireDpop = spec.RequireDpop;
     }
 
     private static AgentLimits? LimitsOf(AgentRow r) => r.Limits is null ? null : JsonSerializer.Deserialize<AgentLimits>(r.Limits, Json);
@@ -589,12 +591,13 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     private static AgentSpec SpecOf(AgentRow r) => new()
     {
         Description = r.Description, Owner = r.Owner, Autonomy = r.Autonomy, RiskTier = r.RiskTier, Enforcement = r.Enforcement, ReviewBy = r.ReviewBy,
-        Limits = LimitsOf(r)
+        Limits = LimitsOf(r), MaxClassification = r.MaxClassification, RequireDpop = r.RequireDpop
     };
 
     private static AgentSpec SpecOf(AgentDescriptor a) => new()
     {
-        Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier, Enforcement = a.Enforcement, Limits = a.Limits
+        Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier, Enforcement = a.Enforcement, Limits = a.Limits,
+        MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop
     };
 
     public static ToolDescriptor ToDescriptor(ToolRow r) =>
@@ -620,7 +623,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
 
     private static AgentView View(AgentRow r, Dictionary<string, string> authors, Dictionary<string, string[]> tools) => new(
         r.Id, r.Description, r.Owner, r.Autonomy, r.RiskTier, r.Status, r.Enforcement, r.ReviewBy, r.CurrentVersion,
-        authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, tools.GetValueOrDefault(r.Id, []), LimitsOf(r));
+        authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, tools.GetValueOrDefault(r.Id, []), LimitsOf(r), r.MaxClassification, r.RequireDpop);
 
     private static ToolView View(ToolRow r, Dictionary<string, string> authors, Dictionary<string, string[]> agents) => new(
         r.Id, r.Description, r.Owner, r.RiskTier, r.SideEffect, r.Status, r.Enforcement, r.CurrentVersion,

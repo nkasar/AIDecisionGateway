@@ -179,9 +179,9 @@ public sealed class GatewayMcpHandlers(
 
     private string AgentToken()
     {
-        var auth = httpAccessor.HttpContext?.Request.Headers.Authorization.ToString() ?? "";
-        return auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? auth[7..].Trim()
-            : throw new McpException("Send the agent's gateway token as a Bearer token.");
+        // Authentication already checked the token and, for a DPoP-bound one, its proof.
+        var (_, token) = Dpop.ParseAuthorization(httpAccessor.HttpContext?.Request.Headers.Authorization);
+        return token ?? throw new McpException("Send the agent's gateway token as 'DPoP <token>' or 'Bearer <token>'.");
     }
 
     // MCP reports refusals as tool results with isError, so the agent's model can read the reason.

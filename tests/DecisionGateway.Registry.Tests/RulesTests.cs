@@ -20,6 +20,12 @@ public sealed class RulesTests
         Assert.NotEmpty(Rules.AgentExpansions(Agent, Agent with { RiskTier = 2 }));
         Assert.NotEmpty(Rules.AgentExpansions(Agent, Agent with { Autonomy = AgentAutonomy.Autonomous }));
         Assert.NotEmpty(Rules.AgentExpansions(Agent, Agent with { Enforcement = EnforcementMode.Shadow }));
+        // P2.8 and P2.7: turning DPoP off, or raising or removing the classification ceiling, is a loosening too.
+        Assert.Equal(["DPoP no longer required"], Rules.AgentExpansions(Agent with { RiskTier = 2 }, Agent with { RiskTier = 2, RequireDpop = false }));
+        Assert.Empty(Rules.AgentExpansions(Agent, Agent with { RequireDpop = true }));
+        Assert.NotEmpty(Rules.AgentExpansions(Agent with { MaxClassification = DataClassification.Internal }, Agent with { MaxClassification = DataClassification.Confidential }));
+        Assert.NotEmpty(Rules.AgentExpansions(Agent with { MaxClassification = DataClassification.Internal }, Agent));
+        Assert.Empty(Rules.AgentExpansions(Agent with { MaxClassification = DataClassification.Internal }, Agent with { MaxClassification = DataClassification.Public }));
     }
 
     [Fact]

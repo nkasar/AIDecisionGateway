@@ -82,6 +82,10 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
         if (await RevokedAsync(revocations, p, ct) is { } revoked)
             return StageResult.Deny("CONSENT.TOKEN_REVOKED", $"{p.Subject} revoked {revoked}'s access; tokens issued before the revocation are refused.");
 
+        // P2.8: an agent whose tokens must be DPoP-bound is refused with a bearer token, wherever it came from.
+        if (p.DpopThumbprint is null && Dpop.RequiredFor(agent))
+            return StageResult.Deny("DPOP.REQUIRED", $"{agent.Id} must use a DPoP-bound token (RFC 9449); this one is not bound to a key.");
+
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)
             return StageResult.Deny("PRINCIPAL.DELEGATION_REQUIRED", $"{agent.Id} is a delegated agent and must act on behalf of a user.");
 

@@ -1,5 +1,7 @@
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
+using DecisionGateway.Abstractions;
 
 namespace DecisionGateway.Sdk;
 
@@ -24,6 +26,13 @@ public sealed class GatewayAgentOptions
 
     /// <summary>Gateway MCP proxy endpoint, e.g. <c>http://localhost:5400/mcp</c>.</summary>
     public string? McpUrl { get; set; }
+
+    /// <summary>
+    /// DPoP (RFC 9449, P2.8; default on): the SDK holds a key pair in memory for this agent instance, asks for tokens
+    /// bound to it and signs a fresh proof for every request, so a token that leaks is useless without the key. Agents
+    /// of risk tier 2 and up must use it. Turn it off only for tooling that can't keep a key.
+    /// </summary>
+    public bool UseDpop { get; set; } = true;
 
     /// <summary>A cached token is replaced this long before it expires.</summary>
     public TimeSpan RefreshBefore { get; set; } = TimeSpan.FromSeconds(60);
@@ -98,30 +107,50 @@ public sealed class GatewayTokenProvider
     private readonly ISubjectTokenSource? _subject;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private (string Token, DateTimeOffset RefreshAt)? _cached;
+    private (string Token, string Scheme, DateTimeOffset RefreshAt)? _cached;
 
     public GatewayTokenProvider(HttpClient http, GatewayAgentOptions options, ISubjectTokenSource? subject = null, TimeProvider? clock = null)
     {
         if (string.IsNullOrWhiteSpace(options.StsTokenUrl) || string.IsNullOrWhiteSpace(options.ClientId))
             throw new ArgumentException("StsTokenUrl and ClientId are required.", nameof(options));
         _http = http; _options = options; _subject = subject; _clock = clock ?? TimeProvider.System;
+        Key = options.UseDpop ? new DpopKey() : null;
     }
+
+    /// <summary>This agent instance's DPoP key (null when <see cref="GatewayAgentOptions.UseDpop"/> is off). Never leaves memory.</summary>
+    public DpopKey? Key { get; }
 
     /// <summary>True when tokens are delegated (the agent acts for a user).</summary>
     public bool ActsForUser => _subject is not null;
 
-    public async ValueTask<string> GetTokenAsync(CancellationToken ct = default)
+    public async ValueTask<string> GetTokenAsync(CancellationToken ct = default) => (await GetAsync(ct)).Token;
+
+    /// <summary>
+    /// Puts the agent's token on a request to the gateway: <c>DPoP &lt;token&gt;</c> plus a proof for this method and URL
+    /// when the token is DPoP-bound, else <c>Bearer &lt;token&gt;</c>. Call it once per request (each proof works once).
+    /// </summary>
+    public async ValueTask AuthorizeAsync(HttpRequestMessage request, CancellationToken ct = default)
     {
-        if (_cached is { } c && c.RefreshAt > _clock.GetUtcNow()) return c.Token;
+        var (token, scheme) = await GetAsync(ct);
+        request.Headers.Authorization = new AuthenticationHeaderValue(scheme, token);
+        request.Headers.Remove(Dpop.Header);
+        if (scheme == Dpop.Scheme)
+            request.Headers.TryAddWithoutValidation(Dpop.Header,
+                Key!.CreateProof(request.Method.Method, request.RequestUri!.ToString(), token, _clock.GetUtcNow()));
+    }
+
+    private async ValueTask<(string Token, string Scheme)> GetAsync(CancellationToken ct)
+    {
+        if (_cached is { } c && c.RefreshAt > _clock.GetUtcNow()) return (c.Token, c.Scheme);
         await _gate.WaitAsync(ct);
         try
         {
-            if (_cached is { } again && again.RefreshAt > _clock.GetUtcNow()) return again.Token;
-            var (token, expiresIn) = await RequestAsync(ct);
+            if (_cached is { } again && again.RefreshAt > _clock.GetUtcNow()) return (again.Token, again.Scheme);
+            var (token, expiresIn, scheme) = await RequestAsync(ct);
             // Short-lived tokens are refreshed at half their life rather than never being cached.
             var margin = TimeSpan.FromSeconds(Math.Min(_options.RefreshBefore.TotalSeconds, expiresIn / 2.0));
-            _cached = (token, _clock.GetUtcNow().AddSeconds(expiresIn) - margin);
-            return token;
+            _cached = (token, scheme, _clock.GetUtcNow().AddSeconds(expiresIn) - margin);
+            return (token, scheme);
         }
         finally { _gate.Release(); }
     }
@@ -129,7 +158,7 @@ public sealed class GatewayTokenProvider
     /// <summary>Drops the cached token, e.g. after the gateway answered 401.</summary>
     public void Invalidate() => _cached = null;
 
-    private async Task<(string Token, int ExpiresIn)> RequestAsync(CancellationToken ct)
+    private async Task<(string Token, int ExpiresIn, string Scheme)> RequestAsync(CancellationToken ct)
     {
         var form = new Dictionary<string, string>
         {
@@ -150,7 +179,10 @@ public sealed class GatewayTokenProvider
 
         try
         {
-            using var resp = await _http.PostAsync(_options.StsTokenUrl, new FormUrlEncodedContent(form), ct);
+            using var msg = new HttpRequestMessage(HttpMethod.Post, _options.StsTokenUrl) { Content = new FormUrlEncodedContent(form) };
+            // A proof with the token request asks the STS to bind the token to this instance's key.
+            if (Key is not null) msg.Headers.TryAddWithoutValidation(Dpop.Header, Key.CreateProof("POST", _options.StsTokenUrl, now: _clock.GetUtcNow()));
+            using var resp = await _http.SendAsync(msg, ct);
             if (!resp.IsSuccessStatusCode)
             {
                 var body = await resp.Content.ReadAsStringAsync(ct);
@@ -158,7 +190,8 @@ public sealed class GatewayTokenProvider
             }
             var t = await resp.Content.ReadFromJsonAsync<TokenResponse>(ct)
                     ?? throw new DecisionGatewayException("The gateway STS returned an empty token response.");
-            return (t.AccessToken, t.ExpiresIn > 0 ? t.ExpiresIn : 300);
+            var scheme = string.Equals(t.TokenType, Dpop.Scheme, StringComparison.OrdinalIgnoreCase) && Key is not null ? Dpop.Scheme : "Bearer";
+            return (t.AccessToken, t.ExpiresIn > 0 ? t.ExpiresIn : 300, scheme);
         }
         catch (HttpRequestException ex) { throw new DecisionGatewayException("The gateway STS is unreachable.", null, ex); }
     }
@@ -167,5 +200,6 @@ public sealed class GatewayTokenProvider
 
     private sealed record TokenResponse(
         [property: JsonPropertyName("access_token")] string AccessToken,
-        [property: JsonPropertyName("expires_in")] int ExpiresIn);
+        [property: JsonPropertyName("expires_in")] int ExpiresIn,
+        [property: JsonPropertyName("token_type")] string? TokenType = null);
 }

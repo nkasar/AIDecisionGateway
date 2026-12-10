@@ -43,9 +43,11 @@ public sealed class AdminApiTests(GatewayStack stack)
 
         using var alice = As(await stack.UserTokenAsync("alice"));
         Assert.Equal(HttpStatusCode.Forbidden, (await alice.GetAsync("/v1/audit/decisions", Ct)).StatusCode);
-        // An agent's token is not a person's: the admin APIs refuse it too.
-        using var agent = As(bot);
+        // An agent's token is not a person's: the admin APIs refuse it too (with its DPoP proof; without one it is refused anyway).
+        using var agent = stack.PdpClient(bot);
         Assert.Equal(HttpStatusCode.Forbidden, (await agent.GetAsync("/v1/audit/decisions", Ct)).StatusCode);
+        using var stolen = As(bot);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await stolen.GetAsync("/v1/audit/decisions", Ct)).StatusCode);
     }
 
     [Fact]
@@ -93,7 +95,7 @@ public sealed class AdminApiTests(GatewayStack stack)
     [Fact]
     public async Task Scripts_with_the_admin_scope_still_work_without_a_person_signing_in()
     {
-        using var admin = As(await stack.AgentTokenAsync("gateway-admin"));
+        using var admin = stack.PdpClient(await stack.AgentTokenAsync("gateway-admin"));
         var me = await admin.GetFromJsonAsync<JsonElement>("/v1/admin/me", Ct);
         Assert.Equal((true, true, false), (me.GetProperty("canReadAudit").GetBoolean(), me.GetProperty("canOperate").GetBoolean(), me.GetProperty("stepUpToOperate").GetBoolean()));
         Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync("/v1/killswitch", Ct)).StatusCode);

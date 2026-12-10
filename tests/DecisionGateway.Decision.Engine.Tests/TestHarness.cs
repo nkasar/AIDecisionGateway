@@ -94,11 +94,14 @@ public sealed class TestHarness
         return new JsonFileRegistry(agents.Select(agent ?? (a => a)), tools.Select(tool ?? (t => t)));
     }
 
+    /// <summary>The key thumbprint test tokens are bound to (agents of tier 2 and up need DPoP-bound tokens, P2.8).</summary>
+    public const string TestKey = "test-dpop-key";
+
     public static GatewayPrincipal Delegated(string user, string agent, params string[] scopes) =>
-        new($"user:{user}", [$"agent:{agent}"], "contoso", scopes.ToHashSet());
+        new($"user:{user}", [$"agent:{agent}"], "contoso", scopes.ToHashSet(), DpopThumbprint: TestKey);
 
     public static GatewayPrincipal Autonomous(string agent, params string[] scopes) =>
-        new($"agent:{agent}", [], "contoso", scopes.ToHashSet());
+        new($"agent:{agent}", [], "contoso", scopes.ToHashSet(), DpopThumbprint: TestKey);
 
     public static DecisionRequest Call(string tool, object args) => new()
     {

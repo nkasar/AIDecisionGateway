@@ -16,6 +16,9 @@ public static class ServiceCollectionExtensions
         services.AddHttpClient<ToolTokenClient>();
         services.AddMetrics();
         services.AddSingleton<EnforcementMetrics>();
+        services.TryAddSingleton<DecisionGateway.Abstractions.IDpopReplayCache>(sp =>
+            new DecisionGateway.Abstractions.InMemoryDpopReplayCache(sp.GetRequiredService<TimeProvider>()));
+        services.AddSingleton<DpopGuard>();
         services.AddTransient<Enforcer>();
         return services;
     }

@@ -1,3 +1,4 @@
+using DecisionGateway.Abstractions;
 using DecisionGateway.Enforcement.Core;
 using DecisionGateway.McpProxy;
 using DecisionGateway.Registry.Client;
@@ -31,13 +32,33 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
     o.TokenValidationParameters.ValidAlgorithms = ["RS256"];
     o.Events = new JwtBearerEvents
     {
-        OnChallenge = c =>
+        // DPoP-bound tokens (P2.8) come as "DPoP <token>"; the handler itself only reads Bearer.
+        OnMessageReceived = m =>
+        {
+            var (scheme, token) = Dpop.ParseAuthorization(m.Request.Headers.Authorization);
+            if (scheme == Dpop.Scheme) m.Token = token;
+            return Task.CompletedTask;
+        },
+        // Every POST to /mcp carries a fresh proof from the token's key: a captured token alone is refused.
+        OnTokenValidated = v =>
+        {
+            var check = v.HttpContext.RequestServices.GetRequiredService<DpopGuard>().Check(v.HttpContext);
+            if (!check.Ok) v.Fail(check.Description!);
+            return Task.CompletedTask;
+        },
+        OnChallenge = async c =>
         {
             c.HandleResponse();
             c.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            var metadata = $"resource_metadata=\"{ResourceMetadata.Url(c.Request)}\"";
+            if (c.HttpContext.Items.Values.OfType<DpopCheck>().FirstOrDefault() is { Ok: false } failed)
+            {
+                c.Response.Headers.WWWAuthenticate = $"{Dpop.Challenge(failed.Error!, failed.Description!)}, {metadata}";
+                await c.Response.WriteAsJsonAsync(new { error = failed.Error, error_description = failed.Description });
+                return;
+            }
             var error = c.AuthenticateFailure is null ? "" : ", error=\"invalid_token\"";
-            c.Response.Headers.WWWAuthenticate = $"Bearer resource_metadata=\"{ResourceMetadata.Url(c.Request)}\"{error}";
-            return Task.CompletedTask;
+            c.Response.Headers.WWWAuthenticate = $"Bearer {metadata}{error}, {Dpop.Scheme} {metadata}, algs=\"{Dpop.Algorithm}\"";
         }
     };
 });
@@ -81,6 +102,9 @@ static class ResourceMetadata
         ["resource"] = o.Value.PublicResource ?? $"{r.Scheme}://{r.Host}/mcp",
         ["authorization_servers"] = new[] { o.Value.AuthorizationServer },
         ["bearer_methods_supported"] = new[] { "header" },
+        // RFC 9728: agents of tier 2 and up get DPoP-bound tokens; the others may still use Bearer.
+        ["dpop_signing_alg_values_supported"] = Dpop.Algorithms,
+        ["dpop_bound_access_tokens_required"] = false,
         ["scopes_supported"] = new[] { "payments.pay", "email.send" },
         ["resource_name"] = "Decision Gateway MCP proxy"
     });

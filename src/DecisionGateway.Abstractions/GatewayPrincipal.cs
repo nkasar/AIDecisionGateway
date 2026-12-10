@@ -18,7 +18,8 @@ public sealed record GatewayPrincipal(
     IReadOnlyList<string>? Groups = null,
     string? Acr = null,
     DateTimeOffset? AuthTime = null,
-    DateTimeOffset? IssuedAt = null)
+    DateTimeOffset? IssuedAt = null,
+    string? DpopThumbprint = null)
 {
     /// <summary>Most groups taken from one token; OpenFGA limits contextual tuples per check.</summary>
     public const int MaxGroups = 20;

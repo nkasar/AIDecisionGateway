@@ -43,6 +43,7 @@ app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
         return;
     }
     http.Request.Headers.Authorization = "Bearer " + result.ToolToken;
+    DpopGuard.StripProof(http.Request);
     await next();
 }));
 

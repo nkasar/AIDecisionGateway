@@ -50,7 +50,7 @@ public sealed class GatewayDecisionClient(HttpClient http, GatewayTokenProvider 
         {
             using var msg = new HttpRequestMessage(method, BaseUrl + path);
             if (body is not null) msg.Content = JsonContent.Create(body, options: Json);
-            msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await tokens.GetTokenAsync(ct));
+            await tokens.AuthorizeAsync(msg, ct);
             try
             {
                 using var resp = await http.SendAsync(msg, ct);

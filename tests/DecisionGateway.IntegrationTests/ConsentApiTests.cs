@@ -26,7 +26,7 @@ public sealed class ConsentApiTests(GatewayStack stack)
 
     private async Task<DecisionResponse> SearchAsync(string token, string? runId = null)
     {
-        using var pdp = As(token);
+        using var pdp = stack.PdpClient(token);
         using var resp = await pdp.PostAsJsonAsync("/v1/decisions", new { tool = "kb.search", arguments = new { query = "vpn" }, runId }, Ct);
         resp.EnsureSuccessStatusCode();
         return (await resp.Content.ReadFromJsonAsync<DecisionResponse>(new JsonSerializerOptions(JsonSerializerDefaults.Web), Ct))!;

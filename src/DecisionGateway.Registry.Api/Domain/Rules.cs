@@ -12,6 +12,12 @@ public sealed record AgentSpec
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
     public DateOnly? ReviewBy { get; init; }
     public AgentLimits? Limits { get; init; }
+
+    /// <summary>Highest data classification the agent may touch (P2.7); unset: no ceiling.</summary>
+    public DataClassification? MaxClassification { get; init; }
+
+    /// <summary>Whether its tokens must be DPoP-bound (P2.8); unset: from risk tier 2.</summary>
+    public bool? RequireDpop { get; init; }
 }
 
 /// <summary>Pure registry rules: lifecycle transitions and which edits need a fresh review.</summary>
@@ -27,6 +33,10 @@ public static class Rules
         if (Loosened(a.RatePerMinute, b.RatePerMinute) || Loosened(a.CostPerDayUsd, b.CostPerDayUsd) || Loosened(a.CostPerRunUsd, b.CostPerRunUsd)
             || Loosened(a.MaxCallsPerRun, b.MaxCallsPerRun) || Loosened(a.MaxRunMinutes, b.MaxRunMinutes))
             reasons.Add("limits raised or removed");
+        if (after.MaxClassification is not { } ceiling ? before.MaxClassification is not null : before.MaxClassification is { } old && ceiling > old)
+            reasons.Add("classification ceiling raised or removed");
+        if ((before.RequireDpop ?? before.RiskTier >= 2) && !(after.RequireDpop ?? after.RiskTier >= 2))
+            reasons.Add("DPoP no longer required");
         return [.. reasons];
     }
 

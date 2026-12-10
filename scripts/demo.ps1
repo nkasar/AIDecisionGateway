@@ -84,7 +84,36 @@ function Get-UserToken([string]$User, [switch]$Mfa) {
     }
 }
 
-function Get-DelegatedToken([string]$User, [string]$Agent, [switch]$Mfa) {
+# DPoP (P2.8, RFC 9449): like the SDK, the demo holds a P-256 key per agent token, asks the STS to bind the token
+# to it and signs a fresh proof for every request. A token without its key is useless.
+$script:DpopKeys = @{}
+function ConvertTo-Base64Url([byte[]]$Bytes) { [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+function New-DpopKey { New-Object System.Security.Cryptography.ECDsaCng 256 }
+function New-DpopProof($Key, [string]$Method, [string]$Url, [string]$Token) {
+    $q = $Key.ExportParameters($false).Q
+    $header = [ordered]@{ typ = "dpop+jwt"; alg = "ES256"; jwk = [ordered]@{ kty = "EC"; crv = "P-256"; x = (ConvertTo-Base64Url $q.X); y = (ConvertTo-Base64Url $q.Y) } }
+    $claims = [ordered]@{ jti = [guid]::NewGuid().ToString("N"); htm = $Method.ToUpperInvariant(); htu = $Url; iat = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+    if ($Token) { $claims.ath = ConvertTo-Base64Url ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($Token))) }
+    $utf8 = [Text.Encoding]::UTF8
+    $signed = "$(ConvertTo-Base64Url $utf8.GetBytes(($header | ConvertTo-Json -Compress -Depth 4))).$(ConvertTo-Base64Url $utf8.GetBytes(($claims | ConvertTo-Json -Compress)))"
+    "$signed.$(ConvertTo-Base64Url $Key.SignData($utf8.GetBytes($signed), [Security.Cryptography.HashAlgorithmName]::SHA256))"
+}
+# Authorization for one request: "DPoP <token>" plus a proof for this method and URL when the token is bound, else Bearer.
+function Add-Auth([hashtable]$Headers, [string]$Token, [string]$Method, [string]$Url) {
+    $key = $script:DpopKeys[$Token]
+    if ($key) { $Headers["Authorization"] = "DPoP $Token"; $Headers["DPoP"] = New-DpopProof $key $Method $Url $Token }
+    else { $Headers["Authorization"] = "Bearer $Token" }
+    return $Headers
+}
+function Request-Token([hashtable]$Body, [switch]$NoDpop) {
+    $headers = @{}; $key = $null
+    if (-not $NoDpop) { $key = New-DpopKey; $headers["DPoP"] = New-DpopProof $key "POST" "$Sts/connect/token" "" }
+    $r = Invoke-RestMethod -Method Post "$Sts/connect/token" -Headers $headers -ContentType "application/x-www-form-urlencoded" -Body $Body
+    if ($key -and $r.token_type -eq "DPoP") { $script:DpopKeys[$r.access_token] = $key }
+    $r.access_token
+}
+
+function Get-DelegatedToken([string]$User, [string]$Agent, [switch]$Mfa, [switch]$NoDpop) {
     $body = @{
         grant_type         = "urn:ietf:params:oauth:grant-type:token-exchange"
         client_id          = $Agent
@@ -92,12 +121,12 @@ function Get-DelegatedToken([string]$User, [string]$Agent, [switch]$Mfa) {
         subject_token      = (Get-UserToken $User -Mfa:$Mfa)
         subject_token_type = "urn:ietf:params:oauth:token-type:access_token"
     }
-    (Invoke-RestMethod -Method Post "$Sts/connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
+    Request-Token $body -NoDpop:$NoDpop
 }
 
-function Get-AgentToken([string]$Agent) {
-    $body = @{ grant_type = "client_credentials"; client_id = $Agent; client_secret = $Secrets[$Agent] }
-    (Invoke-RestMethod -Method Post "$Sts/connect/token" -ContentType "application/x-www-form-urlencoded" -Body $body).access_token
+# Enforcement points and the admin script ask with -NoDpop: their tokens are not agent tokens.
+function Get-AgentToken([string]$Agent, [switch]$NoDpop) {
+    Request-Token @{ grant_type = "client_credentials"; client_id = $Agent; client_secret = $Secrets[$Agent] } -NoDpop:$NoDpop
 }
 
 # Idempotency keys are unique per run, so the demo can be re-run against the same stack.
@@ -119,13 +148,22 @@ function Add-Result([string]$Label, $r, [string]$Expect, [string]$ExpectShadow) 
     })
 }
 
+# JSON body of a failed request (Windows PowerShell 5.1 does not always fill ErrorDetails).
+function Read-ErrorBody($err) {
+    $text = $err.ErrorDetails.Message
+    if (-not $text -and $err.Exception.Response) {
+        try { $text = (New-Object IO.StreamReader ($err.Exception.Response.GetResponseStream())).ReadToEnd() } catch { }
+    }
+    try { return ($text | ConvertFrom-Json) } catch { return $null }
+}
+
 function Add-Check([string]$Label, [string]$Got, [string]$Want) {
     $Results.Add([pscustomobject]@{ Scenario = $Label; Decision = $Got; Expected = $Want; OK = $(if ($Got -eq $Want) { "yes" } else { "NO" }) })
 }
 
 function Invoke-Decision([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$Expect, [string]$ExpectShadow = "", [hashtable]$Headers = @{}) {
     $body = @{ tool = $Tool; arguments = $Arguments } | ConvertTo-Json -Depth 5
-    $Headers["Authorization"] = "Bearer $Token"
+    $Headers = Add-Auth $Headers $Token "POST" "$Pdp/v1/decisions"
     $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers $Headers -ContentType "application/json" -Body $body
     Add-Result $Label $r $Expect $ExpectShadow
     return $r
@@ -141,8 +179,8 @@ $bobInvoice   = Get-DelegatedToken "bob"   "invoice-assistant"
 $bobSupport   = Get-DelegatedToken "bob"   "support-copilot"
 $carolSupport = Get-DelegatedToken "carol" "support-copilot"
 $reportBot    = Get-AgentToken "report-bot"
-$admin        = Get-AgentToken "gateway-admin"
-$pepToken     = Get-AgentToken "gateway-proxy"
+$admin        = Get-AgentToken "gateway-admin" -NoDpop
+$pepToken     = Get-AgentToken "gateway-proxy" -NoDpop
 
 Write-Host "Asking the decision service ($Pdp)..." -ForegroundColor Cyan
 # invoice-assistant (delegated, tier 3) for alice (finance)
@@ -183,7 +221,7 @@ $batchBody = @{ requests = @(
     @{ tool = "payments.pay"; arguments = @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } },
     @{ tool = "kb.search";    arguments = @{ query = "vpn" } }
 ) } | ConvertTo-Json -Depth 6
-$batch = Invoke-RestMethod -Method Post "$Pdp/v1/decisions:batch" -Headers @{ Authorization = "Bearer $aliceInvoice" } -ContentType "application/json" -Body $batchBody
+$batch = Invoke-RestMethod -Method Post "$Pdp/v1/decisions:batch" -Headers (Add-Auth @{} $aliceInvoice "POST" "$Pdp/v1/decisions:batch") -ContentType "application/json" -Body $batchBody
 $expectBatch = "Permit", "RequireApproval", "Deny"
 for ($i = 0; $i -lt 3; $i++) { Add-Result ("batch[{0}] alice/invoice-assistant: {1}" -f $i, $batch.results[$i].reasons[0].code) $batch.results[$i] $expectBatch[$i] "" }
 
@@ -193,14 +231,14 @@ $pepRecord = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($viaPep.decisionId)" -
 $pepOk = $pepRecord.enforcementPoint -eq "pep:gateway-proxy"
 $Results.Add([pscustomobject]@{ Scenario = "audit names the PEP"; Decision = "$($pepRecord.enforcementPoint)"; Expected = "pep:gateway-proxy"; OK = $(if ($pepOk) { "yes" } else { "NO" }) })
 $status = 0
-try { Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $reportBot"; "X-Pep-Authorization" = "Bearer $reportBot" } -ContentType "application/json" -Body '{"tool":"kb.search","arguments":{"query":"x"}}' | Out-Null; $status = 200 }
+try { Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers (Add-Auth @{ "X-Pep-Authorization" = "Bearer $reportBot" } $reportBot "POST" "$Pdp/v1/decisions") -ContentType "application/json" -Body '{"tool":"kb.search","arguments":{"query":"x"}}' | Out-Null; $status = 200 }
 catch { $status = [int]$_.Exception.Response.StatusCode }
 $Results.Add([pscustomobject]@{ Scenario = "agent token as PEP token is refused"; Decision = "HTTP $status"; Expected = "HTTP 401"; OK = $(if ($status -eq 401) { "yes" } else { "NO" }) })
 
 # Through the gateway proxy: the agent calls /tools/..., the proxy decides, swaps the agent token for a
 # 60-second token only that tool accepts, and forwards. The tool APIs have no published ports.
 function Invoke-Tool([string]$Label, [string]$Method, [string]$Path, [string]$Token, $Body, [int]$Expect, [hashtable]$Headers = @{}) {
-    if ($Token) { $Headers["Authorization"] = "Bearer $Token" }
+    if ($Token) { $Headers = Add-Auth $Headers $Token $Method "$Proxy$Path" }
     $params = @{ Method = $Method; Uri = "$Proxy$Path"; Headers = $Headers; UseBasicParsing = $true }
     if ($null -ne $Body) { $params.ContentType = "application/json"; $params.Body = ($Body | ConvertTo-Json -Depth 5) }
     $status = 0; $content = $null
@@ -228,7 +266,7 @@ Invoke-Tool "proxy: tool with no HTTP route"             POST "/tools/payments" 
 $script:rpcId = 100
 function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key, [string]$Run = "") {
     $script:rpcId++
-    $headers = @{ Authorization = "Bearer $Token"; Accept = "application/json, text/event-stream" }
+    $headers = Add-Auth @{ Accept = "application/json, text/event-stream" } $Token "POST" "$McpProxy/mcp"
     if ($Key) { $headers["Idempotency-Key"] = $Key }
     # The agent run a call belongs to, for per-run limits (P2.4); without it the token's task_id is the run.
     if ($Run) { $headers["Gateway-Run"] = $Run }
@@ -284,6 +322,36 @@ $stepUp = Invoke-McpTool "mcp: alice pays after a password-only sign-in" $aliceP
 Add-Check "mcp: step-up challenge (RFC 9470)" "acr_values=$($stepUp.acr_values) max_age=$($stepUp.max_age)" "acr_values=mfa max_age=600"
 Invoke-McpTool "mcp: unregistered upstream tool export_contacts"   $aliceInvoice "export_contacts" @{} "demo-x-$run" "tool_unavailable" | Out-Null
 
+# ---- DPoP (P2.8): agent tokens are bound to a key the agent holds. Someone who captures a token on the way (a log,
+# a proxy, a compromised tool) can't replay it: each request needs a fresh proof signed with that key, used once.
+Write-Host "Replaying a captured agent token without its key ($McpProxy/mcp)..." -ForegroundColor Cyan
+Add-Check "dpop: MCP metadata advertises DPoP" "$($prm.dpop_signing_alg_values_supported)" "ES256"
+function Send-McpInitialize([hashtable]$Headers) {
+    $Headers["Accept"] = "application/json, text/event-stream"
+    $body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"replay","version":"1"}}}'
+    try { $r = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $Headers -ContentType "application/json" -Body $body; return "$([int]$r.StatusCode)" }
+    catch {
+        $resp = $_.Exception.Response
+        if (-not $resp) { throw }
+        $challenge = try { "$($resp.Headers['WWW-Authenticate'])" } catch { "" }
+        $err = if ($challenge -match 'error="([^"]+)"') { " $($Matches[1])" } else { "" }
+        return "$([int]$resp.StatusCode)$err"
+    }
+}
+$captured = $aliceInvoice
+Add-Check "dpop: captured token sent as Bearer"        (Send-McpInitialize @{ Authorization = "Bearer $captured" }) "401 invalid_token"
+Add-Check "dpop: captured token without a proof"       (Send-McpInitialize @{ Authorization = "DPoP $captured" }) "401 invalid_dpop_proof"
+$thiefKey = New-DpopKey
+Add-Check "dpop: captured token with the thief's key"  (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = (New-DpopProof $thiefKey "POST" "$McpProxy/mcp" $captured) }) "401 invalid_dpop_proof"
+$proof = New-DpopProof $script:DpopKeys[$captured] "POST" "$McpProxy/mcp" $captured
+Add-Check "dpop: the agent's own request and proof"    (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = $proof }) "200"
+Add-Check "dpop: the same proof captured and replayed" (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = $proof }) "401 invalid_dpop_proof"
+# The STS binds tokens: agents of risk tier 2 and up (invoice-assistant) must send a proof; report-bot (tier 1) may not.
+$stsStatus = try { Get-DelegatedToken "alice" "invoice-assistant" -NoDpop | Out-Null; "200" } catch { "$([int]$_.Exception.Response.StatusCode) $((Read-ErrorBody $_).error)" }
+Add-Check "dpop: STS refuses invoice-assistant a token without a proof" $stsStatus "400 invalid_dpop_proof"
+$botBearer = Get-AgentToken "report-bot" -NoDpop
+Invoke-Decision "dpop: report-bot (tier 1) with a Bearer token reads INV-42" $botBearer "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
+
 # Kill switch: stop support-copilot everywhere, then restore it.
 $adminHeaders = @{ Authorization = "Bearer $admin" }
 Invoke-RestMethod -Method Post "$Pdp/v1/killswitch" -Headers $adminHeaders -ContentType "application/json" `
@@ -298,15 +366,6 @@ if (-not $UseDevLogin) {
     $root = Split-Path -Parent $PSScriptRoot
     $aliceReg = @{ Authorization = "Bearer $(Get-UserToken 'alice')" }   # registry.editor + registry.approver
     $bobReg   = @{ Authorization = "Bearer $(Get-UserToken 'bob')" }     # registry.editor + registry.approver
-
-    # JSON body of a failed request (Windows PowerShell 5.1 does not always fill ErrorDetails).
-    function Read-ErrorBody($err) {
-        $text = $err.ErrorDetails.Message
-        if (-not $text -and $err.Exception.Response) {
-            try { $text = (New-Object IO.StreamReader ($err.Exception.Response.GetResponseStream())).ReadToEnd() } catch { }
-        }
-        try { return ($text | ConvertFrom-Json) } catch { return $null }
-    }
 
     function Invoke-Registry([string]$Method, [string]$Path, [hashtable]$Headers, $Body = $null, [string]$IfMatch = "") {
         $h = @{} + $Headers
@@ -334,7 +393,7 @@ if (-not $UseDevLogin) {
             # A probe, not an agent: each poll asks about a slightly different call so loop detection (P2.4) doesn't count it as a repeat.
             $probe = $Arguments.Clone(); $probe["query"] = "$($Arguments.query) #$run-$((++$poll))"
             $body = @{ tool = $Tool; arguments = $probe } | ConvertTo-Json -Depth 5
-            $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $body
+            $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers (Add-Auth @{} $Token "POST" "$Pdp/v1/decisions") -ContentType "application/json" -Body $body
             if ($r.decision -eq $Expect -and "$($r.shadowDecision)" -eq $ExpectShadow) { break }
             Start-Sleep -Milliseconds 250
         } while ($sw.Elapsed.TotalSeconds -lt 15)
@@ -442,7 +501,7 @@ if (-not $UseDevLogin) {
         }
     }
     # The agent asks the decision service (never the approval service) how its request is doing.
-    function Get-ApprovalStatus([string]$Id) { Invoke-RestMethod "$Pdp/v1/approvals/$Id" -Headers @{ Authorization = "Bearer $aliceInvoice" } }
+    function Get-ApprovalStatus([string]$Id) { Invoke-RestMethod "$Pdp/v1/approvals/$Id" -Headers (Add-Auth @{} $aliceInvoice "GET" "$Pdp/v1/approvals/$Id") }
 
     $payment = @{ invoiceId = "INV-42"; amount = 2500; currency = "USD" }
     $held = Invoke-McpTool "approval: alice pays 2,500 via MCP"          $aliceInvoice "payments.pay" $payment "demo-apr-1-$run" "approval_required"
@@ -484,7 +543,7 @@ if (-not $UseDevLogin) {
     }
     function Wait-Confirmation([string]$Id) {
         for ($i = 0; $i -lt 60; $i++) {
-            $s = Invoke-RestMethod "$Pdp/v1/approvals/$Id" -Headers @{ Authorization = "Bearer $alicePassword" }
+            $s = Invoke-RestMethod "$Pdp/v1/approvals/$Id" -Headers (Add-Auth @{} $alicePassword "GET" "$Pdp/v1/approvals/$Id")
             if ($s.status -ne "Pending") { return $s }
             Start-Sleep -Milliseconds 500
         }
@@ -619,7 +678,7 @@ if (-not $UseDevLogin) {
     Write-Host "Giving and revoking consent as users ($Pdp/v1/me/consents)..." -ForegroundColor Cyan
     function Invoke-InRun([string]$Label, [string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$RunId, [string]$Expect) {
         $body = @{ tool = $Tool; arguments = $Arguments; runId = $RunId } | ConvertTo-Json -Depth 5
-        $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers @{ Authorization = "Bearer $Token" } -ContentType "application/json" -Body $body
+        $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers (Add-Auth @{} $Token "POST" "$Pdp/v1/decisions") -ContentType "application/json" -Body $body
         Add-Result $Label $r $Expect ""
         return $r
     }
@@ -655,7 +714,7 @@ if (-not $UseDevLogin) {
     $all = Invoke-Admin Post "/v1/me/consents/support-copilot:revoke" "bob" @{ reason = "demo: stop acting for me" }
     Add-Check "consent: bob revokes support-copilot (3 tools)" "$($all.Status) $(@($all.Body.tools).Count)" "200 3"
     Invoke-Decision "CONSENT agent revoked: bob's old token searches KB" $bobOld "kb.search" @{ query = "reset vpn" } "Deny" | Out-Null
-    $oldVisible = Invoke-RestMethod "$Pdp/v1/tools/visible" -Headers @{ Authorization = "Bearer $bobOld" }
+    $oldVisible = Invoke-RestMethod "$Pdp/v1/tools/visible" -Headers (Add-Auth @{} $bobOld "GET" "$Pdp/v1/tools/visible")
     Add-Check "consent: the revoked token sees no tools" "$(@($oldVisible.tools).Count)" "0"
     $granted = Invoke-Admin Post "/v1/me/consents" "bob" @{ agent = "support-copilot"; tools = @("kb.search", "tickets.create", "invoices.get"); kind = "Standing" }
     Add-Check "consent: bob allows support-copilot again" $granted.Status "200"

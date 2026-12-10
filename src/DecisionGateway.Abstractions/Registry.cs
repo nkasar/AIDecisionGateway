@@ -40,6 +40,12 @@ public sealed record AgentDescriptor
 
     /// <summary>Rate, cost and run limits across all the agent's tools. Unset: no agent-wide limits.</summary>
     public AgentLimits? Limits { get; init; }
+
+    /// <summary>
+    /// Whether the agent's tokens must be DPoP-bound (P2.8): the STS refuses unbound tokens and the decision service
+    /// denies calls made with one. Unset: required from risk tier 2 (<see cref="Dpop.RequiredFor"/>).
+    /// </summary>
+    public bool? RequireDpop { get; init; }
 }
 
 /// <summary>Maps tool arguments to the FGA object the call acts on.</summary>
