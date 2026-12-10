@@ -11,9 +11,30 @@ namespace DecisionGateway.Sdk;
 public static partial class GatewayCall
 {
     public const string IdempotencyHeader = "Idempotency-Key";
+
+    /// <summary>Carries a signed approval grant for the call (the MCP proxy also accepts it in <c>_meta</c>).</summary>
+    public const string ApprovalHeader = "Gateway-Approval";
     private static readonly AsyncLocal<string?> Key = new();
+    private static readonly AsyncLocal<string?> Grant = new();
 
     public static string? IdempotencyKey => Key.Value;
+
+    /// <summary>The approval grant sent with this call, if it is being resumed after approval.</summary>
+    public static string? ApprovalGrant => Grant.Value;
+
+    /// <summary>Sends <paramref name="grant"/> with gateway requests (and in-process decisions) until disposed.</summary>
+    public static IDisposable WithApprovalGrant(string grant)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(grant);
+        var previous = Grant.Value;
+        Grant.Value = grant;
+        return new RestoreGrant(previous);
+    }
+
+    private sealed class RestoreGrant(string? previous) : IDisposable
+    {
+        public void Dispose() => Grant.Value = previous;
+    }
 
     /// <summary>Sends <paramref name="key"/> as <c>Idempotency-Key</c> on gateway requests until disposed.</summary>
     public static IDisposable WithIdempotencyKey(string key)
@@ -54,6 +75,8 @@ public sealed class GatewayHttpHandler(GatewayTokenProvider tokens) : Delegating
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await tokens.GetTokenAsync(ct));
         if (GatewayCall.IdempotencyKey is { } key && !request.Headers.Contains(GatewayCall.IdempotencyHeader))
             request.Headers.TryAddWithoutValidation(GatewayCall.IdempotencyHeader, key);
+        if (GatewayCall.ApprovalGrant is { } grant && !request.Headers.Contains(GatewayCall.ApprovalHeader))
+            request.Headers.TryAddWithoutValidation(GatewayCall.ApprovalHeader, grant);
 
         var response = await base.SendAsync(request, ct);
         // Expired or revoked token (or a step-up, where a fresh token is harmless): get a new one next

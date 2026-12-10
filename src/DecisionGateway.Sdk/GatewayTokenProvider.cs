@@ -27,6 +27,17 @@ public sealed class GatewayAgentOptions
 
     /// <summary>A cached token is replaced this long before it expires.</summary>
     public TimeSpan RefreshBefore { get; set; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Opt-in: how long the agent-framework integrations wait for a person to approve a call that needs
+    /// approval, then resubmit the same call with the grant. Null (default): don't wait; the model gets
+    /// <c>pending_approval</c> with the approval id, and the app can resume later.
+    /// </summary>
+    public TimeSpan? ApprovalWait { get; set; }
+
+    /// <summary>First and longest pause between status checks while waiting for approval (it doubles in between).</summary>
+    public TimeSpan ApprovalPollMin { get; set; } = TimeSpan.FromSeconds(1);
+    public TimeSpan ApprovalPollMax { get; set; } = TimeSpan.FromSeconds(15);
 }
 
 /// <summary>

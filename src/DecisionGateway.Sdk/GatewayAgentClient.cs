@@ -1,3 +1,4 @@
+using DecisionGateway.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -15,10 +16,13 @@ public sealed class GatewayAgentClient : IDisposable
     private readonly HttpClient _plain;
     private readonly ILoggerFactory? _loggers;
 
+    private readonly TimeProvider _clock;
+
     public GatewayAgentClient(GatewayAgentOptions options, ISubjectTokenSource? user = null,
         HttpMessageHandler? innerHandler = null, ILoggerFactory? loggers = null, TimeProvider? clock = null)
     {
         Options = options;
+        _clock = clock ?? TimeProvider.System;
         _loggers = loggers;
         var inner = innerHandler ?? new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
         _plain = new HttpClient(inner, disposeHandler: innerHandler is null);
@@ -50,6 +54,27 @@ public sealed class GatewayAgentClient : IDisposable
             TransportMode = HttpTransportMode.StreamableHttp
         }, Http, _loggers, ownsHttpClient: false);
         return await McpClient.CreateAsync(transport, clientOptions, _loggers, ct);
+    }
+
+    /// <summary>
+    /// Waits until a person decides the approval request <paramref name="approvalId"/> (from
+    /// <see cref="GatewayRefusal.ApprovalId"/>), checking with backoff. Returns the final status: Approved (with the
+    /// signed grant to resend the same call with), Rejected, Expired... or Pending if <paramref name="timeout"/>
+    /// ran out first. Null when the request is not this caller's. Cancelling stops the wait, not the request.
+    /// </summary>
+    public async Task<ApprovalStatusView?> WaitForApprovalAsync(string approvalId, TimeSpan timeout, CancellationToken ct = default)
+    {
+        var deadline = _clock.GetUtcNow() + timeout;
+        var pause = Options.ApprovalPollMin;
+        while (true)
+        {
+            var status = await Decisions.GetApprovalAsync(approvalId, ct);
+            if (status is null || status.Status != ApprovalStatus.Pending) return status;
+            var left = deadline - _clock.GetUtcNow();
+            if (left <= TimeSpan.Zero) return status;
+            await Task.Delay(pause < left ? pause : left, _clock, ct);
+            pause = TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, Options.ApprovalPollMax.Ticks));
+        }
     }
 
     public void Dispose()

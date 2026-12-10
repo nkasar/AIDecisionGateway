@@ -19,6 +19,10 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GrantSigner>();
 builder.Services.AddScoped<ApprovalService>();
 builder.Services.AddHostedService<ExpiryService>();
+builder.Services.Configure<NotificationOptions>(builder.Configuration.GetSection(NotificationOptions.Section));
+builder.Services.AddSingleton<NotificationQueue>();
+builder.Services.AddSingleton<INotifier, EmailNotifier>();
+builder.Services.AddHostedService<NotificationService>();
 builder.Services.ConfigureHttpJsonOptions(o =>
 {
     o.SerializerOptions.Converters.Add(new JsonStringEnumConverter());

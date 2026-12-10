@@ -17,18 +17,18 @@ function Root() {
     })().catch(e => setError(e instanceof Error ? e.message : String(e)));
   }, []);
 
-  if (error) return <div className="signin"><h1>Agent Registry</h1><p className="warn">Sign-in failed: {error}</p><button onClick={() => (window.location.href = "/")}>Try again</button></div>;
+  if (error) return <div className="signin"><h1>Gateway Admin</h1><p className="warn">Sign-in failed: {error}</p><button onClick={() => (window.location.href = "/")}>Try again</button></div>;
   if (!state) return <div className="signin"><p className="muted">Loading…</p></div>;
   if (!state.user) {
     return (
       <div className="signin">
-        <h1>Agent Registry</h1>
-        <p>Review and control which AI agents may call which tools.</p>
+        <h1>Gateway Admin</h1>
+        <p>Approve the tool calls that wait for a person, and control which AI agents may call which tools.</p>
         <button className="primary" onClick={() => void state.users.signinRedirect()}>Sign in</button>
       </div>
     );
   }
-  return <App users={state.users} user={state.user} apiUrl={state.config.apiUrl} />;
+  return <App users={state.users} user={state.user} apiUrl={state.config.apiUrl} approvalsUrl={state.config.approvalsUrl} />;
 }
 
 createRoot(document.getElementById("root")!).render(<StrictMode><Root /></StrictMode>);

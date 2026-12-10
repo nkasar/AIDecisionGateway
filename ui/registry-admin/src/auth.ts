@@ -1,6 +1,7 @@
 import { UserManager, WebStorageStateStore, type User } from "oidc-client-ts";
 
-export interface Config { authority: string; clientId: string; apiUrl: string }
+/** Runtime settings from /config.json. approvalsUrl is optional: without it the call-approvals inbox is hidden. */
+export interface Config { authority: string; clientId: string; apiUrl: string; approvalsUrl?: string }
 
 export async function loadConfig(): Promise<Config> {
   const resp = await fetch("/config.json", { cache: "no-store" });

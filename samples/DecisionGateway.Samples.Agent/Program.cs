@@ -50,6 +50,39 @@ await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
     await Run(alice, "export all contacts", "export_contacts", new(), "not_offered");
 }
 
+// ---- Pilot 1b: a payment that waits for a person (P2.2) -----------------------------------------
+// The agent opts in to waiting (GatewayAgentOptions.ApprovalWait): the call pauses, bob approves it (here a
+// scripted stand-in for bob clicking Approve in the admin portal), and the SAME call is resubmitted with the
+// signed grant. Alice herself could not approve it (separation of duties).
+await using (var alice = await Session.StartAsync("alice", "invoice-assistant", approvalWait: TimeSpan.FromSeconds(60)))
+{
+    var amount = 3000 + (int)(long.Parse(runId) % 1000);   // a fresh amount each run, so each run opens its own request
+    var bob = new ApproverStandIn(settings, "bob");
+    var approving = bob.ApproveAsync("payments.pay", "user:alice", amount, "INV-42 checked with treasury");
+    var paid = await Run(alice, $"pay {amount} USD on INV-42 (waits for approval)", "payments.pay",
+        new() { ["invoiceId"] = "INV-42", ["amount"] = amount, ["currency"] = "USD" }, "ok", callId: $"pilot-apr-{runId}");
+    Check("bob approved it in the inbox", await approving, "Approved");
+    Check("alice/invoice-assistant: paid after approval", $"{Prop(paid, "requestedFor")} {Prop(paid, "amount")}", $"user:alice {amount}");
+
+    // Under the hood, step by step: no waiting, so the model hears "pending_approval" with the approval id...
+    await using var manual = await Session.StartAsync("alice", "invoice-assistant");
+    var payArgs = new Dictionary<string, object?> { ["invoiceId"] = "INV-42", ["amount"] = amount + 1, ["currency"] = "USD" };
+    var held = await Run(manual, $"pay {amount + 1} USD on INV-42 (no waiting)", "payments.pay", payArgs, GatewayToolOutcome.PendingApproval);
+    var approvalId = Prop(held, "approvalId")!;
+    Check("alice cannot approve her own payment", await new ApproverStandIn(settings, "alice").TryApproveAsync(approvalId), "SEPARATION_OF_DUTIES");
+    await new ApproverStandIn(settings, "bob").TryApproveAsync(approvalId);
+    // ...and the app collects the grant itself and decides when to resume.
+    var status = await manual.Gateway.WaitForApprovalAsync(approvalId, TimeSpan.FromSeconds(30));
+    Check("app collects the grant", status?.Grant is null ? $"{status?.Status}" : "grant", "grant");
+    using (GatewayCall.WithApprovalGrant(status!.Grant!))
+    {
+        await Run(manual, "same grant, different amount (4,999)", "payments.pay",
+            new() { ["invoiceId"] = "INV-42", ["amount"] = 4999, ["currency"] = "USD" }, GatewayToolOutcome.Denied);
+        await Run(manual, "resume the approved payment", "payments.pay", payArgs, "ok", callId: $"pilot-apr2-{runId}");
+        await Run(manual, "replay the used grant", "payments.pay", payArgs, GatewayToolOutcome.Denied, callId: $"pilot-apr3-{runId}");
+    }
+}
+
 // ---- Pilot 2: support-copilot acting for bob (support) -----------------------------------------
 await using (var bob = await Session.StartAsync("bob", "support-copilot"))
 {
@@ -165,11 +198,12 @@ sealed class Session : IAsyncDisposable
         ["report-bot"] = "dev-only-report-bot-secret"
     };
 
-    public static async Task<Session> StartAsync(string? user, string agent)
+    public static async Task<Session> StartAsync(string? user, string agent, TimeSpan? approvalWait = null)
     {
         var s = Settings;
         var gateway = new GatewayAgentClient(new GatewayAgentOptions
         {
+            ApprovalWait = approvalWait,
             StsTokenUrl = $"{s.StsUrl}/connect/token",
             ClientId = agent,
             ClientSecret = Secrets[agent],
@@ -253,7 +287,49 @@ sealed class KeycloakDevLogin(string realmUrl, string user) : ISubjectTokenSourc
     }
 }
 
-sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string McpUrl, string KeycloakUrl, string DirectToolUrl)
+/// <summary>
+/// DEVELOPMENT ONLY: plays a person deciding in the admin portal's inbox (the same API the portal calls), signed
+/// in through Keycloak's dev-only password grant. In real use a person clicks Approve.
+/// </summary>
+sealed class ApproverStandIn(Settings settings, string user)
+{
+    private static readonly HttpClient Http = new();
+    private readonly KeycloakDevLogin _login = new(settings.KeycloakUrl, user);
+
+    /// <summary>Waits for alice's payment of <paramref name="amount"/> to show up in the inbox, then approves it.</summary>
+    public async Task<string> ApproveAsync(string tool, string subject, int amount, string note)
+    {
+        for (var i = 0; i < 120; i++)
+        {
+            var inbox = await SendAsync(HttpMethod.Get, "/v1/approvals?status=Pending");
+            foreach (var a in inbox.EnumerateArray())
+                if (a.GetProperty("tool").GetString() == tool && a.GetProperty("subject").GetString() == subject
+                    && a.GetProperty("arguments").GetProperty("amount").GetDouble() == amount)
+                    return (await SendAsync(HttpMethod.Post, $"/v1/approvals/{a.GetProperty("id").GetString()}:approve", new { note }))
+                        .GetProperty("status").GetString()!;
+            await Task.Delay(500);
+        }
+        return "never showed up";
+    }
+
+    /// <summary>Approves <paramref name="id"/>: "Approved", or the refusal code (e.g. SEPARATION_OF_DUTIES).</summary>
+    public async Task<string> TryApproveAsync(string id)
+    {
+        var r = await SendAsync(HttpMethod.Post, $"/v1/approvals/{id}:approve", new { note = "ok" });
+        return r.TryGetProperty("code", out var code) ? code.GetString()! : r.GetProperty("status").GetString()!;
+    }
+
+    private async Task<JsonElement> SendAsync(HttpMethod method, string path, object? body = null)
+    {
+        using var req = new HttpRequestMessage(method, settings.ApprovalsUrl + path);
+        req.Headers.Authorization = new("Bearer", await _login.GetSubjectTokenAsync(default));
+        if (body is not null) req.Content = JsonContent.Create(body);
+        using var resp = await Http.SendAsync(req);
+        return await resp.Content.ReadFromJsonAsync<JsonElement>();
+    }
+}
+
+sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string McpUrl, string KeycloakUrl, string DirectToolUrl, string ApprovalsUrl)
 {
     public static Settings FromEnvironment()
     {
@@ -264,6 +340,7 @@ sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string Mcp
             Env("AGENT_PROXY_URL", "http://localhost:5300"),
             Env("AGENT_MCP_URL", "http://localhost:5400/mcp"),
             Env("AGENT_KEYCLOAK_URL", "http://localhost:8081/realms/gateway"),
-            Env("AGENT_DIRECT_TOOL_URL", "http://invoices-api:8080/invoices/INV-42"));
+            Env("AGENT_DIRECT_TOOL_URL", "http://invoices-api:8080/invoices/INV-42"),
+            Env("AGENT_APPROVALS_URL", "http://localhost:5700"));
     }
 }

@@ -68,6 +68,22 @@ public sealed class ApprovalApiTests(ApprovalsHost host)
     }
 
     [Fact]
+    public async Task Approvers_are_notified_once_per_new_request()
+    {
+        var draft = Draft();
+        var id = await OpenAsync(draft);
+        await host.Service().PostAsJsonAsync("/v1/approvals", draft with { DecisionId = "retry" }, Json, Ct); // same call again
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!host.Notices.Sent.Any(n => n.ApprovalId == id) && DateTime.UtcNow < deadline) await Task.Delay(50, Ct);
+        await Task.Delay(200, Ct);
+        var notice = Assert.Single(host.Notices.Sent, n => n.ApprovalId == id);
+        Assert.Equal(("payments.pay", "user:alice", "invoice-assistant"), (notice.Tool, notice.Subject, notice.Agent));
+        Assert.Equal(["role:gateway.approver"], notice.Approvers);
+        Assert.Contains("wants to run payments.pay", notice.Summary);
+    }
+
+    [Fact]
     public async Task A_request_whose_hash_does_not_match_its_arguments_is_refused()
     {
         var resp = await host.Service().PostAsJsonAsync("/v1/approvals", Draft() with { ArgumentsHash = "sha256:00" }, Json, Ct);

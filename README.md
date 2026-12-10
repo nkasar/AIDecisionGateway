@@ -41,7 +41,8 @@ Expected last line: `All 23 agent scenarios behaved as expected.`
 | Gateway proxy (agents call HTTP tools here) | http://localhost:5300/tools/... |
 | Gateway MCP proxy (agents connect MCP clients here) | http://localhost:5400/mcp (catalogue status: `/`) |
 | Decision service (PDP) | http://localhost:5200 (OpenAPI: `/openapi/v1.json`) |
-| Registry admin UI (sign in as alice, bob or carol) | http://localhost:5600 |
+| Gateway admin portal: call approvals and the registry (sign in as alice, bob or carol) | http://localhost:5600 |
+| Mailpit: emails the stack sends, such as approval requests (development only) | http://localhost:8025 |
 | Agent and tool registry API | http://localhost:5500 (OpenAPI: `/openapi/v1.json`) |
 | Approval service API (approvers' inbox, grant keys) | http://localhost:5700 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
@@ -138,6 +139,10 @@ IChatClient chat = anyChatClient.AsBuilder().UseDecisionGateway(gateway).Build()
 What `UseDecisionGateway()` does for each tool call the model makes:
 - **Proxied tools** (MCP tools, HTTP functions marked `.ViaGatewayProxy(id)`) run normally; the proxy decides. Refusals become a structured result instead of an error: `pending_approval` (RequireApproval), `denied`, `step_up_required` or `not_executed`, with the decision id, reasons and guidance telling the model to explain rather than retry or work around it.
 - **In-process tools** (`.EnforcedInProcess(id)`, functions with no proxy in front) are decided first and run only on a permit. Unknown obligations, a missing idempotency key for a side-effecting tool, or an unreachable PDP mean "not executed".
+- **Calls that need approval.** By default the model gets `pending_approval` with an `approvalId`.
+  - **To wait instead,** set `GatewayAgentOptions.ApprovalWait`, e.g. `TimeSpan.FromMinutes(5)`. The SDK polls with backoff until a person decides, then resubmits the **same** call once, with the signed grant and the same idempotency key. If the person rejects it, the model gets `approval_rejected` with who decided and their note. If time runs out, it gets `pending_approval` again.
+  - **To resume yourself,** call `gateway.WaitForApprovalAsync(approvalId, timeout)`, then make the call inside `using (GatewayCall.WithApprovalGrant(status.Grant))`.
+  - **How the grant travels:** the SDK sends it in the `Gateway-Approval` header, and the MCP proxy accepts it there or in `_meta`.
 - **Idempotency:** the model's tool call id becomes the `Idempotency-Key`, so a call the model retries is recognised by the tool (the sample shows the retried payment returning the same payment id).
 
 The **sample agent** (`samples/DecisionGateway.Samples.Agent`) runs the pilots this way: alice with invoice-assistant (MCP payments and email, HTTP invoices), bob with support-copilot (in-process KB search, HTTP tickets), carol with expired consent, and the autonomous report-bot, plus a check that the agent cannot reach a tool API directly. A scripted `IChatClient` plays the model so it runs offline and in CI; swap in any real `IChatClient` and the gateway part stays the same. Outside compose, run it with `dotnet run --project samples/DecisionGateway.Samples.Agent` (it uses the localhost ports).
@@ -223,7 +228,18 @@ The demo runs the whole flow:
 3. The agent collects the grant and the payment goes through.
 4. The same grant is refused for 4,000, and refused again on a second use.
 
-The inbox in the admin portal comes next (P2.2).
+**The approver's side.** The admin portal's **Call approvals** inbox (http://localhost:5600/#calls) shows, for each request:
+- the summary and the exact arguments;
+- the agent and the user it acts for;
+- why the gateway held it, and who may approve it.
+
+Approve and Reject take an optional note. Both buttons are disabled, with the reason, when separation of duties forbids you to decide. A badge counts the requests you can decide, refreshed every 15 seconds.
+
+New requests are also emailed to the addresses configured for their approvers (`Approvals:Notifications`). In compose these emails land in Mailpit; a retried call does not email again. Email is best effort: the inbox is the source of truth.
+
+The **sample agent** (`docker compose --profile agent run --rm sample-agent`) runs this both ways:
+- **Waiting:** the agent waits, a scripted stand-in for bob approves in the inbox, and the agent pays.
+- **Step by step:** alice is refused as her own approver. The app then collects the grant, which is refused for a different amount, works once, and is refused when replayed.
 
 ## Durable mode (PostgreSQL + Redis)
 
@@ -266,7 +282,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-106 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed).
+112 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed).
 
 Integration tests need Docker:
 
@@ -293,9 +309,10 @@ Approval tests need Docker too. They run the approval service against **PostgreS
 - reject and decide-once;
 - requests and grants expiring;
 - the log's hash chain;
+- approvers being notified once per new request;
 - the decision service's real client verifying a signed grant against JWKS and spending it once.
 
-The admin UI has its own tests (access-matrix rules, four-eyes and role-based buttons): `npm test` in `ui/registry-admin`, or without Node installed:
+The admin UI has its own tests (access-matrix rules, four-eyes and role-based buttons, the call-approval card): `npm test` in `ui/registry-admin`, or without Node installed:
 
 ```powershell
 docker run --rm -v ${PWD}/ui/registry-admin:/app -w /app node:22-alpine sh -c "npm ci && npm test && npm run build"
@@ -393,7 +410,7 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 
 - **Users come from Keycloak; agents from the STS config.** The STS trusts user tokens from the issuers in `Sts:TrustedIssuers` (Keycloak in compose) and maps `preferred_username` to `user:<name>`. Agent client secrets are throwaway values in `appsettings.Development.json`; `/dev/login` remains as an offline stand-in (`demo.ps1 -UseDevLogin`), Development only. Signing keys are PEM files in a volume (`Sts:KeysPath`), rotated every 30 days, not yet in Key Vault / an HSM.
 - **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
-- **Approvals resume only over MCP.** The YARP proxy stops a call that needs approval but cannot carry a grant (ADR 0001). Approvers use the API until the portal inbox lands (P2.2). Approvers are roles or groups, not yet FGA relations. Request summaries are generic, not per-tool templates.
+- **Approvals resume only over MCP.** The YARP proxy stops a call that needs approval but cannot carry a grant (ADR 0001). Notifications are email only (Teams/Slack later, behind the same `INotifier`). Approvers are roles or groups, not yet FGA relations. Request summaries are generic, not per-tool templates.
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.

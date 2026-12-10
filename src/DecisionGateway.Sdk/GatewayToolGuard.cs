@@ -31,9 +31,11 @@ public sealed record GatewayToolOutcome(
     string Message,
     string Guidance,
     string? DecisionId = null,
-    IReadOnlyList<Reason>? Reasons = null)
+    IReadOnlyList<Reason>? Reasons = null,
+    string? ApprovalId = null)
 {
     public const string PendingApproval = "pending_approval";
+    public const string ApprovalRejected = "approval_rejected";
     public const string Denied = "denied";
     public const string StepUpRequired = "step_up_required";
     public const string NotExecuted = "not_executed";
@@ -47,8 +49,8 @@ public sealed record GatewayToolOutcome(
     {
         if (r.IsPendingApproval)
             return new(PendingApproval, tool, r.Error, r.Message,
-                "The call was NOT executed: it is waiting for a person to approve it. Tell the user it needs approval and give the decision id. Do not retry it, split it into smaller calls, or use another tool to get the same result.",
-                r.DecisionId, r.Reasons);
+                "The call was NOT executed: it is waiting for a person to approve it. Tell the user it needs approval and give the approval id. Do not retry it, split it into smaller calls, or use another tool to get the same result.",
+                r.DecisionId, r.Reasons, r.ApprovalId);
         if (r.IsStepUp)
             return new(StepUpRequired, tool, r.Error, r.Message,
                 "The call was NOT executed: the user must sign in again (step-up) first. Ask the user to re-authenticate, then the call may be tried again.",
@@ -61,6 +63,13 @@ public sealed record GatewayToolOutcome(
             "The call was NOT executed because of the reason given. Tell the user; retry only if the reason says what to change.",
             r.DecisionId, r.Reasons);
     }
+
+    /// <summary>A person decided against the call (or nobody decided in time): it was not executed.</summary>
+    public static GatewayToolOutcome NotApproved(ApprovalStatusView s, string tool, string? decisionId) => new(
+        ApprovalRejected, tool, "approval_" + s.Status.ToString().ToLowerInvariant(),
+        s.Status == ApprovalStatus.Rejected ? $"{s.DecidedBy} rejected the call{(s.Note is { Length: > 0 } n ? $": {n}" : ".")}" : $"The approval request is {s.Status}.",
+        "The call was NOT executed and will not be. Tell the user who decided and why. Do not retry it or reach the same result another way.",
+        decisionId, null, s.ApprovalId);
 
     public JsonElement ToJson() => JsonSerializer.SerializeToElement(this, Json);
 
@@ -107,7 +116,8 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
                 Tool = toolId,
                 Arguments = ToJsonArguments(arguments),
                 RequestId = GatewayCall.IdempotencyKey,
-                TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString()
+                TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString(),
+                Approval = GatewayCall.ApprovalGrant
             }, ct);
         }
         catch (DecisionGatewayException ex)
@@ -150,6 +160,9 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
         span?.SetTag("gateway.enforcement", (binding?.Enforcement ?? GatewayEnforcement.Proxy).ToString());
 
         var outcome = await RunAsync(tool, binding, arguments, invoke, ct);
+        if (gateway.Options.ApprovalWait is { } wait && GatewayToolOutcome.TryRead(outcome, out var held)
+            && held.Status == GatewayToolOutcome.PendingApproval && held.ApprovalId is { } approvalId)
+            outcome = await ResumeAfterApprovalAsync(tool, binding, arguments, invoke, held, approvalId, wait, span, ct);
         if (span is not null)
         {
             var refused = GatewayToolOutcome.TryRead(outcome, out var o);
@@ -157,6 +170,23 @@ public sealed class GatewayToolGuard(GatewayAgentClient gateway)
             if (refused && o.DecisionId is { } id) span.SetTag("gateway.decision_id", id);
         }
         return outcome;
+    }
+
+    /// <summary>Waits for the person's decision; once approved, runs the same call again, once, with the grant.</summary>
+    private async Task<object?> ResumeAfterApprovalAsync(string tool, GatewayToolBinding? binding, IEnumerable<KeyValuePair<string, object?>> arguments,
+        Func<CancellationToken, Task<object?>> invoke, GatewayToolOutcome held, string approvalId, TimeSpan wait,
+        System.Diagnostics.Activity? span, CancellationToken ct)
+    {
+        span?.AddEvent(new("gateway.approval.waiting", tags: new() { ["gateway.approval_id"] = approvalId }));
+        ApprovalStatusView? status;
+        try { status = await gateway.WaitForApprovalAsync(approvalId, wait, ct); }
+        catch (DecisionGatewayException) { return held.ToJson(); } // still pending as far as the agent knows
+        span?.AddEvent(new("gateway.approval." + (status?.Status.ToString().ToLowerInvariant() ?? "unknown")));
+        if (status is null || status.Status == ApprovalStatus.Pending) return held.ToJson();
+        if (status.Status != ApprovalStatus.Approved || status.Grant is null) return GatewayToolOutcome.NotApproved(status, tool, held.DecisionId).ToJson();
+
+        using var _ = GatewayCall.WithApprovalGrant(status.Grant);
+        return await RunAsync(tool, binding, arguments, invoke, ct);
     }
 
     private async Task<object?> RunAsync(string tool, GatewayToolBinding? binding, IEnumerable<KeyValuePair<string, object?>> arguments,

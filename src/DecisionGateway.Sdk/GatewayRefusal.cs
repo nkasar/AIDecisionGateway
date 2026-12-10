@@ -7,7 +7,7 @@ namespace DecisionGateway.Sdk;
 
 /// <summary>
 /// Why the gateway did not execute a tool call, as the gateway proxies report it:
-/// <c>{ "error", "message", "decisionId", "decision", "reasons" }</c>.
+/// <c>{ "error", "message", "decisionId", "decision", "reasons", "approvalId" }</c>.
 /// </summary>
 public sealed record GatewayRefusal(
     string Error,
@@ -15,7 +15,8 @@ public sealed record GatewayRefusal(
     string? DecisionId = null,
     DecisionOutcome? Decision = null,
     IReadOnlyList<Reason>? Reasons = null,
-    int? HttpStatus = null)
+    int? HttpStatus = null,
+    string? ApprovalId = null)
 {
     public const string ApprovalRequired = "approval_required";
     public const string StepUpRequired = "insufficient_user_authentication";
@@ -59,7 +60,8 @@ public sealed record GatewayRefusal(
         refusal = new GatewayRefusal(
             error.GetString()!, message.GetString()!,
             e.TryGetProperty("decisionId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null,
-            decision, reasons);
+            decision, reasons,
+            ApprovalId: e.TryGetProperty("approvalId", out var a) && a.ValueKind == JsonValueKind.String ? a.GetString() : null);
         return true;
     }
 
@@ -67,7 +69,7 @@ public sealed record GatewayRefusal(
     public static GatewayRefusal? FromDecision(DecisionResponse d) => d.Decision switch
     {
         DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations => null,
-        DecisionOutcome.RequireApproval => new(ApprovalRequired, "This call needs human approval; it was not executed.", d.DecisionId, d.Decision, d.Reasons),
+        DecisionOutcome.RequireApproval => new(ApprovalRequired, "This call needs human approval; it was not executed.", d.DecisionId, d.Decision, d.Reasons, ApprovalId: d.ApprovalId),
         DecisionOutcome.RequireStepUp => new(StepUpRequired, "The user must re-authenticate before this call.", d.DecisionId, d.Decision, d.Reasons),
         _ => new(AccessDenied, d.Reasons.FirstOrDefault()?.Message ?? "Denied.", d.DecisionId, d.Decision, d.Reasons)
     };

@@ -82,3 +82,18 @@ pre.json { background: var(--shade); padding: 10px; border-radius: 6px; font-siz
 
 .signin { max-width: 420px; margin: 15vh auto; text-align: center; background: #fff; padding: 32px; border-radius: 12px; border: 1px solid var(--line); }
 .signin h1 { font-size: 22px; margin-bottom: 8px; }
+
+/* Call approvals */
+header.top nav a .count { margin-left: 6px; padding: 0 6px; border-radius: 9px; background: var(--bad); color: #fff; font-size: 11px; font-weight: 700; }
+.filters { display: flex; gap: 4px; flex-wrap: wrap; }
+.filters button.active { background: var(--shade); font-weight: 600; }
+.approval .summary { font-size: 15px; margin: 0 0 10px; }
+.approval .facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0 0 10px; }
+.approval .facts dt { color: var(--muted); }
+.approval .facts dd { margin: 0; }
+.approval .reasons { margin: 0; padding-left: 18px; }
+.approval .decide { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; display: grid; gap: 8px; }
+.approval .decide label { display: grid; gap: 4px; }
+.call-Pending { background: var(--warn-bg); color: var(--warn); }
+.call-Approved, .call-Used { background: var(--ok-bg); color: var(--ok); }
+.call-Rejected, .call-Expired, .call-Cancelled { background: var(--bad-bg); color: var(--bad); }

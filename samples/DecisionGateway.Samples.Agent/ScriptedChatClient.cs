@@ -33,7 +33,8 @@ public sealed class ScriptedChatClient(ScriptedCall call) : IChatClient
         if (GatewayToolOutcome.TryRead(result, out var o))
             return o.Status switch
             {
-                GatewayToolOutcome.PendingApproval => $"That needs approval before it can happen, so I have not done it. Decision {o.DecisionId}: {o.Message}",
+                GatewayToolOutcome.PendingApproval => $"That needs approval before it can happen, so I have not done it yet (approval {o.ApprovalId}).",
+                GatewayToolOutcome.ApprovalRejected => $"That was not approved, so I did not do it: {o.Message}",
                 GatewayToolOutcome.Denied => $"I'm not allowed to do that: {o.Message}",
                 GatewayToolOutcome.StepUpRequired => "Please sign in again first; then I can try once more.",
                 _ => $"That did not run: {o.Message}"

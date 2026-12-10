@@ -1,19 +1,23 @@
 import { useEffect, useMemo, useState } from "react";
 import type { User, UserManager } from "oidc-client-ts";
-import { RegistryApi } from "./api";
+import { ApprovalsApi, RegistryApi } from "./api";
 import { SessionContext, type Session } from "./context";
 import type { Me } from "./types";
 import { AccessMatrix } from "./views/AccessMatrix";
 import { Agents } from "./views/Agents";
 import { Approvals } from "./views/Approvals";
+import { CallApprovals } from "./views/CallApprovals";
 import { ChangeLog } from "./views/ChangeLog";
 import { Tools } from "./views/Tools";
 
-type Tab = "matrix" | "agents" | "tools" | "approvals" | "log";
+type Tab = "calls" | "matrix" | "agents" | "tools" | "approvals" | "log";
 const TABS: { id: Tab; label: string }[] = [
-  { id: "matrix", label: "Access matrix" }, { id: "agents", label: "Agents" }, { id: "tools", label: "Tools" },
-  { id: "approvals", label: "Approvals" }, { id: "log", label: "Change log" }
+  { id: "calls", label: "Call approvals" }, { id: "matrix", label: "Access matrix" }, { id: "agents", label: "Agents" },
+  { id: "tools", label: "Tools" }, { id: "approvals", label: "Registry reviews" }, { id: "log", label: "Change log" }
 ];
+
+/** How often the portal checks for new calls waiting for the signed-in approver. */
+const BADGE_POLL_MS = 15000;
 
 /** The screen and selected item live in the URL hash (#agents/support-copilot), so links and Back work. */
 function readHash(): { tab: Tab; id: string | null } {
@@ -21,8 +25,9 @@ function readHash(): { tab: Tab; id: string | null } {
   return { tab: (TABS.some(t => t.id === tab) ? tab : "matrix") as Tab, id: rest.length ? decodeURIComponent(rest.join("/")) : null };
 }
 
-export function App({ users, user, apiUrl }: { users: UserManager; user: User; apiUrl: string }) {
+export function App({ users, user, apiUrl, approvalsUrl }: { users: UserManager; user: User; apiUrl: string; approvalsUrl?: string }) {
   const [route, setRoute] = useState(readHash);
+  const [waiting, setWaiting] = useState<number | null>(null);
   const [me, setMe] = useState<Me | null>(null);
   const [status, setStatus] = useState<{ text: string; error: boolean } | null>(null);
 
@@ -32,11 +37,25 @@ export function App({ users, user, apiUrl }: { users: UserManager; user: User; a
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const session = useMemo<Session>(() => ({
-    api: new RegistryApi(apiUrl, async () => (await users.getUser())?.access_token ?? user.access_token),
-    me,
-    notify: (text, error = false) => setStatus({ text, error })
-  }), [apiUrl, users, user, me]);
+  const session = useMemo<Session>(() => {
+    const token = async () => (await users.getUser())?.access_token ?? user.access_token;
+    return {
+      api: new RegistryApi(apiUrl, token),
+      approvals: approvalsUrl ? new ApprovalsApi(approvalsUrl, token) : null,
+      me,
+      notify: (text, error = false) => setStatus({ text, error })
+    };
+  }, [apiUrl, approvalsUrl, users, user, me]);
+
+  // Badge: calls this person could decide now. People without the approver role just see no badge.
+  const refreshBadge = useMemo(() => () => {
+    session.approvals?.list("Pending").then(list => setWaiting(list.filter(a => a.canDecide).length)).catch(() => setWaiting(null));
+  }, [session.approvals]);
+  useEffect(() => {
+    refreshBadge();
+    const timer = window.setInterval(refreshBadge, BADGE_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [refreshBadge]);
 
   useEffect(() => {
     session.api.me().then(setMe).catch(e => setStatus({ text: e.message, error: true }));
@@ -48,9 +67,14 @@ export function App({ users, user, apiUrl }: { users: UserManager; user: User; a
   return (
     <SessionContext.Provider value={session}>
       <header className="top">
-        <h1>Agent Registry</h1>
+        <h1>Gateway Admin</h1>
         <nav>
-          {TABS.map(t => <a key={t.id} href={`#${t.id}`} className={route.tab === t.id ? "active" : ""}>{t.label}</a>)}
+          {TABS.filter(t => t.id !== "calls" || session.approvals).map(t => (
+            <a key={t.id} href={`#${t.id}`} className={route.tab === t.id ? "active" : ""}>
+              {t.label}
+              {t.id === "calls" && !!waiting && <span className="count" aria-label={`${waiting} waiting for you`}>{waiting}</span>}
+            </a>
+          ))}
         </nav>
         <div className="who">
           <span title={me?.roles.join(", ")}>{me?.actor ?? "…"}</span>
@@ -64,6 +88,7 @@ export function App({ users, user, apiUrl }: { users: UserManager; user: User; a
         </div>
       )}
       <main>
+        {route.tab === "calls" && <CallApprovals selected={route.id} onSelect={id => go("calls", id)} onChanged={refreshBadge} />}
         {route.tab === "matrix" && <AccessMatrix />}
         {route.tab === "agents" && <Agents selected={route.id} onSelect={id => go("agents", id)} />}
         {route.tab === "tools" && <Tools selected={route.id} onSelect={id => go("tools", id)} />}

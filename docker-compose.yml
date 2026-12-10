@@ -121,6 +121,12 @@ services:
       Approvals__Grants__KeysPath: /keys
       Approvals__Auth__Users__MetadataAddress: http://keycloak:8080/realms/gateway/.well-known/openid-configuration
       Approvals__Auth__Services__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      # New requests are emailed to the approvers (read them in Mailpit, http://localhost:8025).
+      Approvals__Notifications__SmtpHost: mailpit
+      Approvals__Notifications__SmtpPort: "1025"
+      Approvals__Notifications__Recipients__0__Approver: role:gateway.approver
+      Approvals__Notifications__Recipients__0__Emails__0: alice@contoso.test
+      Approvals__Notifications__Recipients__0__Emails__1: bob@contoso.test
     volumes:
       - approval-keys:/keys   # grant signing key survives container re-creation
     ports:
@@ -128,6 +134,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      mailpit:
+        condition: service_started
+    restart: unless-stopped
+
+  # Catches every email the stack sends (development only): web UI on http://localhost:8025.
+  mailpit:
+    image: axllent/mailpit:v1.29
+    ports:
+      - "8025:8025"
     restart: unless-stopped
 
   registry-ui:
@@ -135,9 +150,10 @@ services:
       context: ui/registry-admin
     image: decision-gateway/registry-ui:dev
     ports:
-      - "5600:8080"   # registry admin UI (sign in with Keycloak)
+      - "5600:8080"   # gateway admin portal: call approvals and the registry (sign in with Keycloak)
     depends_on:
       - registry
+      - approvals
     restart: unless-stopped
 
   sts:
@@ -337,9 +353,11 @@ services:
       AGENT_MCP_URL: http://mcp-proxy:8080/mcp
       AGENT_KEYCLOAK_URL: http://keycloak:8080/realms/gateway   # tokens still carry iss=http://localhost:8081/...
       AGENT_DIRECT_TOOL_URL: http://invoices-api:8080/invoices/INV-42
+      AGENT_APPROVALS_URL: http://approvals:8080   # the scripted stand-in for bob deciding in the portal
     depends_on:
       - proxy
       - mcp-proxy
+      - approvals
 
 networks:
   tools:

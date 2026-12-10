@@ -1,4 +1,4 @@
-import type { AccessMatrix, Agent, Grant, Me, RegistryEvent, Tool, ToolManifest, Version } from "./types";
+import type { AccessMatrix, Agent, CallApproval, CallApprovalStatus, Grant, Me, RegistryEvent, Tool, ToolManifest, Version } from "./types";
 
 /** A refused request, from the registry's RFC 9457 problem details. */
 export class ApiError extends Error {
@@ -9,10 +9,11 @@ export class ApiError extends Error {
 
 export type TokenSource = () => Promise<string | null>;
 
-export class RegistryApi {
+/** JSON over HTTP with the signed-in user's token; refusals become {@link ApiError}s. */
+class HttpApi {
   constructor(private baseUrl: string, private token: TokenSource) {}
 
-  private async call<T>(method: string, path: string, body?: unknown, ifMatch?: number): Promise<T> {
+  protected async call<T>(method: string, path: string, body?: unknown, ifMatch?: number): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     const token = await this.token();
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -30,7 +31,10 @@ export class RegistryApi {
     }
     return data as T;
   }
+}
 
+/** The agent and tool registry (DecisionGateway.Registry.Api). */
+export class RegistryApi extends HttpApi {
   me = () => this.call<Me>("GET", "/v1/me");
   matrix = () => this.call<AccessMatrix>("GET", "/v1/access-matrix");
   agents = () => this.call<Agent[]>("GET", "/v1/agents");
@@ -57,4 +61,13 @@ export class RegistryApi {
     this.call<Grant>("POST", "/v1/grants", { agentId, toolId, reason, expiresAt: expiresAt || undefined });
   decideGrant = (id: string, action: "approve" | "reject" | "revoke", reason?: string) =>
     this.call<Grant>("POST", `/v1/grants/${id}:${action}`, { reason });
+}
+
+/** The approval service (DecisionGateway.Approvals.Api): tool calls waiting for a person. */
+export class ApprovalsApi extends HttpApi {
+  list = (status?: CallApprovalStatus) =>
+    this.call<CallApproval[]>("GET", "/v1/approvals" + (status ? `?status=${status}` : ""));
+  get = (id: string) => this.call<CallApproval>("GET", `/v1/approvals/${encodeURIComponent(id)}`);
+  decide = (id: string, action: "approve" | "reject", note?: string) =>
+    this.call<CallApproval>("POST", `/v1/approvals/${encodeURIComponent(id)}:${action}`, { note: note || undefined });
 }

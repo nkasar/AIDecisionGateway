@@ -51,7 +51,8 @@ public sealed record ChainVerification(bool Valid, long Events, long? BrokenAt, 
 /// Rejected | Expired     Expired</code>
 /// Every transition appends to a hash-chained log under one advisory lock, so the chain stays linear.
 /// </summary>
-public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, GrantSigner signer, IOptions<ApprovalServiceOptions> options)
+public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, GrantSigner signer, IOptions<ApprovalServiceOptions> options,
+    NotificationQueue? notices = null)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -76,7 +77,7 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         var approvers = d.Policy.Approvers.Where(a => a.StartsWith("role:") || a.StartsWith("group:")).Distinct().ToArray();
         if (approvers.Length == 0) approvers = [ApprovalPolicy.DefaultApprover];
 
-        return await WriteAsync(async () =>
+        var created = await WriteAsync(async () =>
         {
             var now = Now();
             var open = await db.Approvals.FirstOrDefaultAsync(a => a.Status == ApprovalStatus.Pending && a.Subject == d.Subject
@@ -99,6 +100,11 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
             AddEvent(actor, "approval.requested", row.Id, new { row.Tool, row.Agent, row.Subject, row.ArgumentsHash, row.DecisionId, row.ExpiresAt });
             return new CreatedApproval(row.Id, row.Status, row.ExpiresAt, false);
         }, ct);
+        // Only after the commit, and only for a new request (a retried call doesn't email everyone again).
+        if (!created.Existing)
+            notices?.Enqueue(new ApprovalNotice(created.Id, Summarize(d), d.Tool, d.Subject, d.Agent, d.RiskTier, approvers,
+                created.ExpiresAt, d.Reasons.Select(r => r.Message).ToList()));
+        return created;
     }
 
     /// <summary>The request's status for the agent and user that asked, with the grant once it is approved.</summary>

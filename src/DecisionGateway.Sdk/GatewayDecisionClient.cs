@@ -13,7 +13,7 @@ namespace DecisionGateway.Sdk;
 /// </summary>
 public sealed class GatewayDecisionClient(HttpClient http, GatewayTokenProvider tokens, GatewayAgentOptions options)
 {
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
 
     private string BaseUrl => options.PdpUrl?.TrimEnd('/')
         ?? throw new InvalidOperationException("Set GatewayAgentOptions.PdpUrl to call the decision service.");
@@ -27,6 +27,16 @@ public sealed class GatewayDecisionClient(HttpClient http, GatewayTokenProvider 
         var list = requests.ToList();
         if (list.Count is 0 or > 50) throw new ArgumentException("A batch holds 1 to 50 requests.", nameof(requests));
         return (await SendAsync<BatchResult>(HttpMethod.Post, "/v1/decisions:batch", new { requests = list }, ct)).Results;
+    }
+
+    /// <summary>
+    /// The approval request this agent's call opened (same user and agent only), with the signed grant once a
+    /// person approved it. Null when there is no such request for this caller.
+    /// </summary>
+    public async Task<ApprovalStatusView?> GetApprovalAsync(string approvalId, CancellationToken ct = default)
+    {
+        try { return await SendAsync<ApprovalStatusView>(HttpMethod.Get, $"/v1/approvals/{Uri.EscapeDataString(approvalId)}", null, ct); }
+        catch (DecisionGatewayException e) when (e.StatusCode == 404) { return null; }
     }
 
     /// <summary>Tool ids this agent (for its user, if any) may be offered.</summary>

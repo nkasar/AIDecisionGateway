@@ -95,3 +95,35 @@ export interface Me {
   actor: string;
   roles: string[];
 }
+
+// Shapes returned by the approval service (DecisionGateway.Approvals.Api).
+
+export type CallApprovalStatus = "Pending" | "Approved" | "Rejected" | "Expired" | "Cancelled" | "Used";
+
+/** A tool call that waits (or waited) for a person: what the agent wants to do, for whom, and why it was held. */
+export interface CallApproval {
+  id: string;
+  status: CallApprovalStatus;
+  summary: string;
+  subject: string;
+  actors: string[];
+  agent: string;
+  agentOwner?: string | null;
+  tool: string;
+  riskTier: number;
+  arguments: Record<string, unknown>;
+  argumentsHash: string;
+  resource?: string | null;
+  reasons: { code: string; message: string; source?: string | null }[];
+  approvers: string[];
+  decisionId: string;
+  createdAt: string;
+  expiresAt: string;
+  decidedBy?: string | null;
+  decidedAt?: string | null;
+  note?: string | null;
+  usedAt?: string | null;
+  /** The server's verdict for the signed-in person: separation of duties and the tool's approvers. */
+  canDecide: boolean;
+  whyNot?: string | null;
+}

@@ -16,6 +16,13 @@ using Testcontainers.PostgreSql;
 
 namespace DecisionGateway.Approvals.Tests;
 
+/// <summary>Records the notices the service sends (instead of email).</summary>
+public sealed class CapturingNotifier : DecisionGateway.Approvals.Api.Domain.INotifier
+{
+    public System.Collections.Concurrent.ConcurrentQueue<DecisionGateway.Approvals.Api.Domain.ApprovalNotice> Sent { get; } = new();
+    public Task NotifyAsync(DecisionGateway.Approvals.Api.Domain.ApprovalNotice notice, CancellationToken ct) { Sent.Enqueue(notice); return Task.CompletedTask; }
+}
+
 /// <summary>A clock tests move by hand.</summary>
 public sealed class ManualClock : TimeProvider
 {
@@ -35,6 +42,7 @@ public sealed class ApprovalsHost : IAsyncLifetime
     private PostgreSqlContainer _pg = null!;
 
     public WebApplicationFactory<Program> App { get; private set; } = null!;
+    public CapturingNotifier Notices { get; } = new();
     public string ConnectionString { get; private set; } = "";
 
     public async ValueTask InitializeAsync()
@@ -58,6 +66,7 @@ public sealed class ApprovalsHost : IAsyncLifetime
             b.ConfigureTestServices(s =>
             {
                 if (clock is not null) s.AddSingleton(clock);
+                s.AddSingleton<DecisionGateway.Approvals.Api.Domain.INotifier>(Notices);
                 foreach (var (scheme, issuer) in new[] { (ApprovalsAuth.UserScheme, UserIssuer), (ApprovalsAuth.ServiceScheme, StsIssuer) })
                     s.PostConfigure<JwtBearerOptions>(scheme, o =>
                     {

@@ -25,6 +25,8 @@ public sealed class AgentSdkTests
         public string Decision = """{"decisionId":"dec_1","decision":"Permit","obligations":[]}""";
         public bool PdpDown;
         public Func<HttpRequestMessage, HttpResponseMessage>? Tool;
+        public Func<string, string>? DecisionFor;
+        public Queue<string> ApprovalStatuses { get; } = new();
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -34,7 +36,10 @@ public sealed class AgentSdkTests
             if (path == "/connect/token")
                 return Json($$"""{"access_token":"tok-{{Interlocked.Increment(ref TokensIssued)}}","expires_in":{{ExpiresIn}}}""");
             if (path.StartsWith("/v1/decisions"))
-                return PdpDown ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : Json(Decision);
+                return PdpDown ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : Json(DecisionFor?.Invoke(body) ?? Decision);
+            if (path.StartsWith("/v1/approvals/"))
+                return ApprovalStatuses.Count > 1 ? Json(ApprovalStatuses.Dequeue())
+                    : ApprovalStatuses.Count == 1 ? Json(ApprovalStatuses.Peek()) : new HttpResponseMessage(HttpStatusCode.NotFound);
             return Tool?.Invoke(request) ?? new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 
@@ -330,6 +335,121 @@ public sealed class AgentSdkTests
         Assert.False(ran);
         Assert.True(GatewayToolOutcome.TryRead(result, out var o));
         Assert.Equal(GatewayToolOutcome.Denied, o.Status);
+    }
+
+    // ---- Waiting for approval and resuming (P2.2) -------------------------------------------------
+
+    private const string Held = """{"error":"approval_required","message":"Needs approval.","decisionId":"dec_9","decision":"RequireApproval","reasons":[],"approvalId":"apr_7"}""";
+    private static string Status(string status, string? grant = null, string? by = null, string? note = null) =>
+        JsonSerializer.Serialize(new { approvalId = "apr_7", status, expiresAt = "2026-12-09T12:00:00Z", decidedBy = by, note, grant });
+
+    private static GatewayAgentClient Waiting(FakeGateway fake, TimeSpan? wait) => new(new GatewayAgentOptions
+    {
+        StsTokenUrl = "http://sts/connect/token", ClientId = "invoice-assistant", ClientSecret = "test-secret",
+        PdpUrl = "http://pdp", ProxyUrl = "http://proxy", ApprovalWait = wait,
+        ApprovalPollMin = TimeSpan.FromMilliseconds(1), ApprovalPollMax = TimeSpan.FromMilliseconds(5)
+    }, null, fake);
+
+    /// <summary>The proxy holds the call until it carries a grant, then runs it.</summary>
+    private static FakeGateway ProxyHoldingUntilGrant() => new()
+    {
+        Tool = r => r.Headers.Contains(GatewayCall.ApprovalHeader)
+            ? FakeGateway.Json($$"""{"paymentId":"PAY-1","grant":"{{r.Headers.GetValues(GatewayCall.ApprovalHeader).Single()}}"}""")
+            : FakeGateway.Json(Held, HttpStatusCode.Accepted)
+    };
+
+    private static AIFunction PayVia(GatewayAgentClient gw) => AIFunctionFactory.Create(async (string invoiceId, CancellationToken ct) =>
+    {
+        using var resp = await gw.Http.PostAsync($"tools/payments/{invoiceId}", new StringContent("{}"), ct);
+        return await resp.ReadToolResultAsync(ct);
+    }, "payments.pay").ViaGatewayProxy("payments.pay");
+
+    [Fact]
+    public void Refusal_carries_the_approval_id()
+    {
+        Assert.True(GatewayRefusal.TryParse(Held, out var r));
+        Assert.Equal("apr_7", r.ApprovalId);
+        Assert.Equal("apr_7", GatewayToolOutcome.From(r, "payments.pay").ApprovalId);
+    }
+
+    [Fact]
+    public async Task Without_waiting_the_model_gets_pending_approval_with_the_approval_id()
+    {
+        var fake = ProxyHoldingUntilGrant();
+        using var gw = Waiting(fake, wait: null);
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_pay_7");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal((GatewayToolOutcome.PendingApproval, "apr_7"), (o.Status, o.ApprovalId));
+        Assert.DoesNotContain(fake.Requests, r => r.Request.RequestUri!.AbsolutePath.StartsWith("/v1/approvals"));
+    }
+
+    [Fact]
+    public async Task Opted_in_the_pipeline_waits_for_approval_and_resubmits_the_same_call_once_with_the_grant()
+    {
+        var fake = ProxyHoldingUntilGrant();
+        fake.ApprovalStatuses.Enqueue(Status("Pending"));
+        fake.ApprovalStatuses.Enqueue(Status("Pending"));
+        fake.ApprovalStatuses.Enqueue(Status("Approved", grant: "grant-jws", by: "user:bob"));
+        using var gw = Waiting(fake, TimeSpan.FromSeconds(5));
+
+        var result = (JsonElement)(await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_pay_8"))!;
+
+        Assert.Equal("PAY-1", result.GetProperty("paymentId").GetString());
+        var calls = fake.Requests.Where(r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/")).Select(r => r.Request).ToList();
+        Assert.Equal(2, calls.Count);
+        Assert.False(calls[0].Headers.Contains(GatewayCall.ApprovalHeader));
+        Assert.Equal("grant-jws", calls[1].Headers.GetValues(GatewayCall.ApprovalHeader).Single());
+        Assert.All(calls, c => Assert.Equal("call_pay_8", c.Headers.GetValues("Idempotency-Key").Single())); // same call
+        Assert.Equal(3, fake.Requests.Count(r => r.Request.RequestUri!.AbsolutePath == "/v1/approvals/apr_7"));
+        Assert.Null(GatewayCall.ApprovalGrant); // the grant does not leak into later calls
+    }
+
+    [Fact]
+    public async Task A_rejected_call_is_reported_with_who_decided_and_never_runs()
+    {
+        var fake = ProxyHoldingUntilGrant();
+        fake.ApprovalStatuses.Enqueue(Status("Rejected", by: "user:bob", note: "wrong invoice"));
+        using var gw = Waiting(fake, TimeSpan.FromSeconds(5));
+
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_pay_9");
+
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.ApprovalRejected, o.Status);
+        Assert.Contains("user:bob", o.Message);
+        Assert.Contains("wrong invoice", o.Message);
+        Assert.Single(fake.Requests, r => r.Request.RequestUri!.AbsolutePath.StartsWith("/tools/"));
+    }
+
+    [Fact]
+    public async Task Waiting_stops_at_the_time_limit_and_reports_still_pending()
+    {
+        var fake = ProxyHoldingUntilGrant();
+        fake.ApprovalStatuses.Enqueue(Status("Pending"));
+        using var gw = Waiting(fake, TimeSpan.FromMilliseconds(30));
+        var result = await CallThroughChat(gw, PayVia(gw), new() { ["invoiceId"] = "INV-42" }, "call_pay_10");
+        Assert.True(GatewayToolOutcome.TryRead(result, out var o));
+        Assert.Equal(GatewayToolOutcome.PendingApproval, o.Status);
+    }
+
+    [Fact]
+    public async Task In_process_tools_resume_with_the_grant_in_the_decision_request()
+    {
+        var fake = new FakeGateway
+        {
+            DecisionFor = body => body.Contains("\"approval\":\"grant-jws\"")
+                ? """{"decisionId":"dec_2","decision":"Permit","obligations":[]}"""
+                : """{"decisionId":"dec_1","decision":"RequireApproval","approvalId":"apr_7","reasons":[]}"""
+        };
+        fake.ApprovalStatuses.Enqueue(Status("Approved", grant: "grant-jws", by: "user:bob"));
+        using var gw = Waiting(fake, TimeSpan.FromSeconds(5));
+        var runs = 0;
+        var search = AIFunctionFactory.Create((string query) => { runs++; return "found"; }, "kb.search").EnforcedInProcess("kb.search");
+
+        var result = await CallThroughChat(gw, search, new() { ["query"] = "vpn" }, "call_kb_7");
+
+        Assert.Equal(1, runs);
+        Assert.Equal("found", result is JsonElement j ? j.GetString() : result);
+        Assert.Equal(2, fake.FormsTo("/v1/decisions").Count());
     }
 
     // ---- Semantic Kernel -------------------------------------------------------------------------

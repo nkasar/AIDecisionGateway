@@ -2,5 +2,6 @@
   "//": "Runtime settings (the container can replace this file). DEVELOPMENT values for the local compose stack.",
   "authority": "http://localhost:8081/realms/gateway",
   "clientId": "registry-ui",
-  "apiUrl": "http://localhost:5500"
+  "apiUrl": "http://localhost:5500",
+  "approvalsUrl": "http://localhost:5700"
 }
