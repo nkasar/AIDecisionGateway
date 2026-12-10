@@ -47,7 +47,7 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
 
         if (result.Exceeded is { } over)
         {
-            ctx.RetryAt = over.RetryAt;
+            ctx.RetryAt = result.RetryAt ?? over.RetryAt;
             metrics?.BudgetRefused(over.Code, ctx.Tool!, ctx.Agent);
             return StageResult.Deny(over.Code, over.Label ?? $"Limit reached ({over.Code}).");
         }
@@ -59,7 +59,7 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
         for (var i = 0; i < counters.Count; i++)
         {
             var c = counters[i];
-            if (c.Kind != CounterKind.Window || c.Limit <= 0) continue;
+            if (c.Kind == CounterKind.Deadline || c.Limit <= 0) continue;
             var threshold = c.Limit * SoftLimitShare;
             var used = result.Used[i];
             if (used - c.Amount < threshold && used >= threshold)
@@ -127,15 +127,15 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
         return list;
     }
 
-    /// <summary>A sliding window approximated from fixed windows: all of the current one plus the overlapping share of the previous one.</summary>
+    /// <summary>
+    /// An exact sliding window: the calls of the last <paramref name="windowSeconds"/>, kept as a log. (Estimating it
+    /// from two fixed windows lets a burst just before a window boundary and its repeat just after it through.)
+    /// </summary>
     private static BudgetCounter Sliding(string key, int windowSeconds, long limit, DateTimeOffset now, string code, string label)
     {
-        var seconds = now.ToUnixTimeMilliseconds() / 1000.0;
-        var index = (long)Math.Floor(seconds / windowSeconds);
-        var end = DateTimeOffset.FromUnixTimeSeconds((index + 1) * windowSeconds);
-        var weight = 1 - (seconds - index * windowSeconds) / windowSeconds;
-        return new BudgetCounter($"{key}:{index}", code, limit, 1, end.AddSeconds(windowSeconds), Refundable: false,
-            PreviousKey: $"{key}:{index - 1}", PreviousWeight: weight, Label: label) { RetryAt = end };
+        var window = TimeSpan.FromSeconds(windowSeconds);
+        return new BudgetCounter($"{key}:s", code, limit, 1, now + window, Refundable: false, CounterKind.Sliding,
+            WindowMs: (long)window.TotalMilliseconds, Label: label) { RetryAt = now + window };
     }
 
     private static string Usd(decimal v) => v.ToString("0.00##", CultureInfo.InvariantCulture) + " USD";
@@ -145,6 +145,7 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
 public sealed class InMemoryBudgetStore : IBudgetStore
 {
     private readonly Dictionary<string, (long Value, DateTimeOffset Expires)> _counters = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Queue<long>> _logs = new(StringComparer.Ordinal);
     private readonly Lock _gate = new();
     private DateTimeOffset _lastSweep;
 
@@ -165,7 +166,16 @@ public sealed class InMemoryBudgetStore : IBudgetStore
                     used[i] = elapsed;
                     continue;
                 }
-                var current = Get(c.Key, now) + (c.PreviousKey is null ? 0 : (long)Math.Floor(Get(c.PreviousKey, now) * c.PreviousWeight));
+                if (c.Kind == CounterKind.Sliding)
+                {
+                    var log = Trimmed(c, now);
+                    if (log.Count + 1 > c.Limit)
+                        return ValueTask.FromResult(new BudgetResult(c, used,
+                            log.Count > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(log.Peek() + c.WindowMs) : null));
+                    used[i] = log.Count + 1;
+                    continue;
+                }
+                var current = Get(c.Key, now);
                 if (current + c.Amount > c.Limit) return ValueTask.FromResult(new BudgetResult(c, used));
                 used[i] = current + c.Amount;
             }
@@ -173,6 +183,8 @@ public sealed class InMemoryBudgetStore : IBudgetStore
             {
                 if (c.Kind == CounterKind.Deadline)
                     _counters[c.Key] = (Get(c.Key, now) is var s and > 0 ? s : now.ToUnixTimeMilliseconds(), c.ExpiresAt);
+                else if (c.Kind == CounterKind.Sliding)
+                    Trimmed(c, now).Enqueue(now.ToUnixTimeMilliseconds());
                 else
                     _counters[c.Key] = (Get(c.Key, now) + c.Amount, c.ExpiresAt);
             }
@@ -193,6 +205,15 @@ public sealed class InMemoryBudgetStore : IBudgetStore
         return ValueTask.CompletedTask;
     }
 
+    /// <summary>The counter's log without the calls that have left its window.</summary>
+    private Queue<long> Trimmed(BudgetCounter c, DateTimeOffset now)
+    {
+        if (!_logs.TryGetValue(c.Key, out var log)) _logs[c.Key] = log = new Queue<long>();
+        var from = now.ToUnixTimeMilliseconds() - c.WindowMs;
+        while (log.Count > 0 && log.Peek() <= from) log.Dequeue();
+        return log;
+    }
+
     private long Get(string key, DateTimeOffset now) =>
         _counters.TryGetValue(key, out var e) && e.Expires > now ? e.Value : 0;
 
@@ -201,5 +222,8 @@ public sealed class InMemoryBudgetStore : IBudgetStore
         if (now - _lastSweep < TimeSpan.FromMinutes(1)) return;
         _lastSweep = now;
         foreach (var key in _counters.Where(kv => kv.Value.Expires <= now).Select(kv => kv.Key).ToList()) _counters.Remove(key);
+        // A log's newest entry is its last; once that is older than any window in use (a day), nothing in it counts.
+        var day = now.ToUnixTimeMilliseconds() - (long)TimeSpan.FromDays(1).TotalMilliseconds;
+        foreach (var key in _logs.Where(kv => kv.Value.Count == 0 || kv.Value.Last() <= day).Select(kv => kv.Key).ToList()) _logs.Remove(key);
     }
 }

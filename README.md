@@ -322,7 +322,7 @@ The `Budget` stage (P2.4) limits how much an agent can do. It runs after the aut
 | The same call again and again | tool `limits.loopMaxRepeats` in `loopWindowSeconds` (default 20 in 60 s) | agent, user, tool and arguments hash | `LOOP.REPEATED` |
 
 How calls are counted:
-- **Rate and loop counters** count every call that reaches the stage.
+- **Rate and loop counters** count every call that reaches the stage. Their window slides exactly: each keeps the times of its calls in the last window (a Redis sorted set of at most `limit` entries), so a burst just before a minute boundary still counts just after it. For these limits, `retryAfter` is when the oldest counted call leaves the window.
 - **Quota, cost and run counters** are given back when the call ends up not permitted, for example when it waits for approval or a later stage denies it. They count only calls that run.
 - **A run** is the `Gateway-Run` header, or `_meta["io.decisiongateway/run"]`, or else the token's `task_id`. The SDK sets the header inside `using (GatewayCall.BeginRun()) { ... }`. The agent chooses its run id, so per-run limits stop runaway runs, not a determined caller; the agent-wide and per-day limits do that.
 - A value of 0 means no limit. Raising or removing a limit, or making a call cheaper, sends the tool or agent back to review in the registry.

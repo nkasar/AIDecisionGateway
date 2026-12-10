@@ -1,0 +1,12 @@
+{
+  "profiles": {
+    "DecisionGateway.Proxy": {
+      "commandName": "Project",
+      "launchBrowser": true,
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      },
+      "applicationUrl": "https://localhost:62283;http://localhost:62284"
+    }
+  }
+}

@@ -90,13 +90,16 @@ public enum CounterKind
     Window,
 
     /// <summary>Remembers the first call's time; refused once <see cref="BudgetCounter.Limit"/> milliseconds have passed since.</summary>
-    Deadline
+    Deadline,
+
+    /// <summary>
+    /// Counts the calls in the last <see cref="BudgetCounter.WindowMs"/> exactly: each call charged is one entry in a log
+    /// (a Redis sorted set), so the log holds at most <see cref="BudgetCounter.Limit"/> entries. Never refunded.
+    /// </summary>
+    Sliding
 }
 
-/// <summary>
-/// One counter a call is checked against and, if every counter has room, charged to.
-/// A sliding window is approximated from the current fixed window plus <see cref="PreviousWeight"/> of the previous one.
-/// </summary>
+/// <summary>One counter a call is checked against and, if every counter has room, charged to.</summary>
 public sealed record BudgetCounter(
     string Key,
     string Code,
@@ -105,8 +108,7 @@ public sealed record BudgetCounter(
     DateTimeOffset ExpiresAt,
     bool Refundable,
     CounterKind Kind = CounterKind.Window,
-    string? PreviousKey = null,
-    double PreviousWeight = 0,
+    long WindowMs = 0,
     string? Label = null)
 {
     /// <summary>When a refused call could succeed again; null when waiting won't help (a run that is over).</summary>
@@ -115,7 +117,8 @@ public sealed record BudgetCounter(
 
 /// <param name="Exceeded">The first counter without room; nothing was charged.</param>
 /// <param name="Used">Each counter's value after charging (Deadline counters: elapsed milliseconds).</param>
-public sealed record BudgetResult(BudgetCounter? Exceeded, IReadOnlyList<long> Used)
+/// <param name="RetryAt">For a refused Sliding counter: when its oldest call leaves the window.</param>
+public sealed record BudgetResult(BudgetCounter? Exceeded, IReadOnlyList<long> Used, DateTimeOffset? RetryAt = null)
 {
     public bool Allowed => Exceeded is null;
 }

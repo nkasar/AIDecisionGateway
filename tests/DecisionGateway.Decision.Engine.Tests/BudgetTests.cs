@@ -62,7 +62,7 @@ public sealed class BudgetTests
         var refused = await h.Engine.DecideAsync(Get("INV-9"), Alice, Ct);
         Assert.Equal(DecisionOutcome.Deny, refused.Decision);
         Assert.Equal(BudgetCodes.Rate, refused.Reasons[0].Code);
-        Assert.Equal(50, refused.RetryAfterSeconds); // the minute window ends 50 s after 12:00:10
+        Assert.Equal(60, refused.RetryAfterSeconds); // the first call, at 12:00:10, leaves the window at 12:01:10
         Assert.Contains(refused.Stages, s => s.Stage == "Budget" && s.Result == "deny");
 
         var bob = Delegated("bob", "invoice-assistant", "invoices.read");
@@ -76,11 +76,11 @@ public sealed class BudgetTests
         var h = With(Limit("invoices.get", new ToolLimits { RatePerMinute = 4 }), clock: clock);
         for (var i = 0; i < 4; i++) await h.Engine.DecideAsync(Get($"INV-{i}"), Alice, Ct);
 
-        clock.Advance(TimeSpan.FromSeconds(15)); // 12:01:05: 3 of the 4 calls (weight 55/60) still count
-        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-5"), Alice, Ct)).Decision);
-        Assert.Equal(BudgetCodes.Rate, (await h.Engine.DecideAsync(Get("INV-6"), Alice, Ct)).Reasons[0].Code);
+        clock.Advance(TimeSpan.FromSeconds(15)); // 12:01:05: a new minute, but all 4 calls were in the last 60 seconds
+        Assert.Equal(BudgetCodes.Rate, (await h.Engine.DecideAsync(Get("INV-5"), Alice, Ct)).Reasons[0].Code);
 
-        clock.Advance(TimeSpan.FromSeconds(50)); // 12:01:55: none of the 4 old calls still counts, only the 1 new one
+        clock.Advance(TimeSpan.FromSeconds(46)); // 12:01:51: the 4 calls have left the window
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-6"), Alice, Ct)).Decision);
         Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-7"), Alice, Ct)).Decision);
     }
 
@@ -94,6 +94,24 @@ public sealed class BudgetTests
         Assert.Equal(BudgetCodes.Loop, loop.Reasons[0].Code);
         Assert.Contains("same invoices.get call", loop.Reasons[0].Message);
         Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-43"), Alice, Ct)).Decision);
+    }
+
+    [Fact]
+    public async Task A_loop_across_a_minute_boundary_is_still_caught()
+    {
+        // 3 identical calls at 12:00:58 and the 4th at 12:01:03: all 4 fall within 60 seconds.
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 9, 12, 0, 58, TimeSpan.Zero));
+        var h = With(Limit("invoices.get", new ToolLimits { LoopMaxRepeats = 3, LoopWindowSeconds = 60 }), clock: clock);
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-42"), Alice, Ct)).Decision);
+
+        clock.Advance(TimeSpan.FromSeconds(5));
+        var loop = await h.Engine.DecideAsync(Get("INV-42"), Alice, Ct);
+        Assert.Equal(BudgetCodes.Loop, loop.Reasons[0].Code);
+        Assert.Equal(55, loop.RetryAfterSeconds); // the first of the 3 calls leaves the window at 12:01:58
+
+        clock.Advance(TimeSpan.FromSeconds(55));
+        Assert.Equal(DecisionOutcome.Permit, (await h.Engine.DecideAsync(Get("INV-42"), Alice, Ct)).Decision);
     }
 
     [Fact]
@@ -214,14 +232,14 @@ public sealed class BudgetTests
         Assert.Equal((429, EnforcementResult.LimitExceeded), (stop.StatusCode, stop.Error));
         var body = JsonSerializer.Serialize(stop.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.True(GatewayRefusal.TryParse(body, out var parsed));
-        Assert.Equal((50, true, false), (parsed.RetryAfter!.Value, parsed.IsLimit, parsed.IsLoop));
+        Assert.Equal((60, true, false), (parsed.RetryAfter!.Value, parsed.IsLimit, parsed.IsLoop));
 
         var outcome = GatewayToolOutcome.From(parsed, "invoices.get");
-        Assert.Equal((GatewayToolOutcome.LimitExceeded, 50), (outcome.Status, outcome.RetryAfter!.Value));
-        Assert.Contains("after 50 seconds", outcome.Guidance);
+        Assert.Equal((GatewayToolOutcome.LimitExceeded, 60), (outcome.Status, outcome.RetryAfter!.Value));
+        Assert.Contains("after 60 seconds", outcome.Guidance);
 
         var fromDecision = GatewayRefusal.FromDecision(refused)!;
-        Assert.Equal((GatewayRefusal.LimitExceeded, 50), (fromDecision.Error, fromDecision.RetryAfter!.Value));
+        Assert.Equal((GatewayRefusal.LimitExceeded, 60), (fromDecision.Error, fromDecision.RetryAfter!.Value));
     }
 
     [Fact]

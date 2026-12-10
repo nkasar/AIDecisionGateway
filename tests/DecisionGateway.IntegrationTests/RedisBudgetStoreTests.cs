@@ -74,13 +74,17 @@ public sealed class RedisBudgetStoreTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Sliding_windows_weigh_the_previous_window_and_deadlines_remember_the_first_call()
+    public async Task Sliding_windows_count_exactly_and_deadlines_remember_the_first_call()
     {
-        var db = _mux.GetDatabase();
-        await db.StringSetAsync(RedisBudgetStore.Prefix + "t4:prev", 10, TimeSpan.FromMinutes(5));
-        var sliding = new BudgetCounter("t4:cur", BudgetCodes.Rate, 10, 1, Later, false, PreviousKey: "t4:prev", PreviousWeight: 0.5);
-        for (var i = 0; i < 5; i++) Assert.True((await _store.TryConsumeAsync([sliding], Now, Ct)).Allowed); // 5 from the previous window + 5
-        Assert.Equal(BudgetCodes.Rate, (await _store.TryConsumeAsync([sliding], Now, Ct)).Exceeded!.Code);
+        // 3 calls a minute: 3 just before a minute boundary, then one just after it is still refused.
+        var sliding = new BudgetCounter("t4:loop", BudgetCodes.Loop, 3, 1, Later, false, CounterKind.Sliding, WindowMs: 60_000);
+        var late = new DateTimeOffset(2026, 12, 9, 12, 0, 58, TimeSpan.Zero);
+        for (var i = 0; i < 3; i++) Assert.True((await _store.TryConsumeAsync([sliding], late.AddMilliseconds(i), Ct)).Allowed);
+        var refused = await _store.TryConsumeAsync([sliding], late.AddSeconds(5), Ct);
+        Assert.Equal(BudgetCodes.Loop, refused.Exceeded!.Code);
+        Assert.Equal(late.AddSeconds(60), refused.RetryAt); // when the oldest call leaves the window
+        Assert.Equal(3, await _mux.GetDatabase().SortedSetLengthAsync(RedisBudgetStore.Prefix + "t4:loop")); // the refused call isn't logged
+        Assert.Equal([1L], (await _store.TryConsumeAsync([sliding], late.AddSeconds(61), Ct)).Used); // the 3 have left the window
 
         var deadline = new BudgetCounter("t4:run", BudgetCodes.Run, 60_000, 0, Later, false, CounterKind.Deadline);
         Assert.True((await _store.TryConsumeAsync([deadline], Now, Ct)).Allowed);
