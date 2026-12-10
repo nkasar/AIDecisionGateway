@@ -1,21 +1,61 @@
-# Decision Gateway — Phase 0 walking skeleton (.NET 10)
+# Agentic AI Decision Gateway (.NET 10)
 
-The thinnest end-to-end slice of the plan in `..\Plan`:
+A gateway that decides, for every tool call an AI agent makes, whether the call may run. It sits between agents and their tools (HTTP APIs and MCP servers), so agents never hold tool credentials:
+
+- **Who is calling:** the agent, the user it acts for (OAuth token exchange, RFC 8693), and every agent in an agent-to-agent chain.
+- **May they:** the agent and tool are registered and approved, the agent's tier covers the tool, the scopes match, and OpenFGA relationships hold for the agent, the user (with consent) and the resource.
+- **Should they, right now:** argument rules, rate, quota, cost and run limits, loop detection, and a person's approval for risky calls.
+- **What happened:** every decision is audited in a hash-chained log and traced end to end with OpenTelemetry.
+
+The plan and design documents are in `..\Plan`; architecture decisions are in `docs/adr`.
+
+## What is built
+
+| Phase | Package | What it adds | Status |
+|---|---|---|---|
+| 0 | Walking skeleton | STS (client credentials, token exchange), decision service with staged pipeline, OpenFGA, audit chain, kill switch | Done |
+| 1 | Enforcement and SDK | HTTP proxy (YARP) and MCP proxy, 60-second tool tokens, `tools/list` filtering, description pinning, Keycloak sign-in, .NET agent SDK (Extensions.AI, Semantic Kernel), shadow mode, OpenTelemetry | Done |
+| 1 | Registry and admin portal | Agent and tool registry service (PostgreSQL): lifecycle, versions, grants, four-eyes review, change log, GitOps; React admin portal with an access matrix | Done |
+| 2 | P2.1 Approval service | Calls that need approval are held; a person approves; the agent retries with a signed, single-use grant bound to the exact call | Done |
+| 2 | P2.2 Approver experience | Call approvals inbox in the portal, email to approvers, SDK wait-and-resume | Done |
+| 2 | P2.4 Limits | Rate, daily and monthly quota, cost per day and per run, calls and minutes per run, loop detection; Redis-backed | Done |
+| 2 | P2.3 Step-up and CIBA | Fresh MFA for tier-3 calls (RFC 9470), confirmation on the user's device (CIBA) | Next |
+| 2 | P2.5–P2.8 | Admin portal v1 (audit search, kill switch), consent center, Cedar policy engine, DPoP | Planned |
+
+Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
+
+## Architecture
 
 ```
-user sign-in ─► Gateway STS ─► token exchange (sub = user, act = agent)
-                                    │
-agent ── POST /v1/decisions + Bearer token ──► Decision service (PDP)
-                                                 ├─ kill switch            (in-memory | Redis)
-                                                 ├─ request validation     (tool registry)
-                                                 ├─ principal              (agent registry, tier, autonomy)
-                                                 ├─ scopes                 (token)
-                                                 ├─ relationships          (OpenFGA BatchCheck + HybridCache)
-                                                 ├─ argument rules         (tool manifest)
-                                                 └─ hash-chained audit     (in-memory | PostgreSQL)
+                      Keycloak (users, groups, roles)
+                         │ user token
+                         ▼
+ agent ──client creds / token exchange──▶ Gateway STS ──▶ gateway token (sub = user, act = agent chain)
+   │
+   ├─ MCP client ──▶ MCP proxy :5400 ─┐
+   ├─ HTTP ────────▶ HTTP proxy :5300 ─┼──▶ Decision service (PDP) :5200 ──▶ OpenFGA, Redis, audit (PostgreSQL)
+   └─ in-process tools (SDK asks) ─────┘        │                  │
+                                                │                  └──▶ Approval service :5700 (held calls, signed grants)
+                                                │                          └──▶ Mailpit (approver email)
+         Registry service :5500 ◀── polled ─────┘  (agents, tools, grants; every service keeps a live snapshot)
+         Admin portal :5600 (access matrix, reviews, call approvals)
+   on Permit: the proxy gets a 60-second token for that one tool from the STS ──▶ tool (HTTP API or MCP server)
 ```
 
-It returns `Permit`, `PermitWithObligations`, `RequireApproval` or `Deny`, with reason codes and per-stage timings.
+The decision pipeline runs these stages in order. A deny stops it; an escalation (approval, step-up) is recorded and the later stages still run:
+
+```
+KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenFGA) → ArgumentRules → Budget → ApprovalCheck → audit
+```
+
+| Outcome | Meaning |
+|---|---|
+| `Permit` / `PermitWithObligations` | Run the call (obligations: idempotency key, token lifetime, audit level) |
+| `RequireApproval` | A person must approve this exact call first; the response carries `approvalId` |
+| `RequireStepUp` | The user must sign in again more strongly |
+| `Deny` | Refused, with reason codes such as `FGA.RELATIONSHIP_MISSING`, `BUDGET.RATE`, `LOOP.REPEATED` |
+
+Combining order: Deny > RequireStepUp > RequireApproval > Permit. Every outcome has reason codes and per-stage timings.
 
 ## Quick start (containers, everything in memory)
 
@@ -26,7 +66,16 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents, runs 71 scenarios: decisions across 6 tools (including shadow mode and a batch), and real tool calls through the HTTP proxy and the MCP proxy, turns the kill switch on and off, changes the [agent and tool registry](#agent-and-tool-registry) live (suspend an agent, Shadow to Enforce, request, approve and revoke access), and checks both hash chains. Expected last line: `All 71 scenarios returned the expected decision.` It can be re-run against the same stack.
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 101 scenarios:
+- decisions across 6 tools, including shadow mode and a batch;
+- real tool calls through the HTTP proxy and the MCP proxy;
+- the kill switch on and off;
+- live changes to the [agent and tool registry](#agent-and-tool-registry): suspend an agent, Shadow to Enforce, request, approve and revoke access;
+- [limits](#limits-and-loop-detection): a loop of identical emails, and a run over its cost budget;
+- a [held payment](#human-approval-mcp-tools) approved by another person, then resumed with the grant, which is refused for another amount and on reuse;
+- the audit, registry and approval hash chains.
+
+Expected last line: `All 101 scenarios returned the expected decision.` It can be re-run against the same stack.
 
 Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
 
@@ -34,7 +83,7 @@ Then run the sample agent, which does the pilot scenarios the way a real agent w
 docker compose --profile agent run --rm --build sample-agent
 ```
 
-Expected last line: `All 23 agent scenarios behaved as expected.`
+Expected last line: `All 39 agent scenarios behaved as expected.`
 
 | Service | URL on your machine |
 |---|---|
@@ -77,6 +126,7 @@ Gateway metrics (dashboard → Metrics):
 | | `gateway.fga.batch.duration` (ms) | failed |
 | `DecisionGateway.Enforcement` (proxies) | `gateway.enforcement.calls` | pep (http, mcp), tool, result (forwarded or refusal code) |
 | | `gateway.enforcement.overhead` (ms): time added before forwarding | same |
+| `DecisionGateway.Decision` (pdp) | `gateway.budget.refusals`, `gateway.budget.soft_limit` (a counter past 80%) | code, tool, agent |
 
 Tool and agent tags only hold registered ids (anything else is `unknown`), so callers can't inflate metric cardinality. Outside compose, set `OTEL_EXPORTER_OTLP_ENDPOINT` to send telemetry anywhere OTLP is accepted; without it nothing is exported. Agents using the SDK get the `DecisionGateway.Sdk` activity source for their side of the trace.
 
@@ -96,7 +146,7 @@ agent ──Bearer gateway token──▶ proxy :5300 /tools/invoices/INV-42
 | Permit / PermitWithObligations | the tool's response, plus `X-Gateway-Decision-Id` |
 | Deny | 403 with reason codes |
 | Over a rate, quota, cost, run or loop limit | 429 `limit_exceeded`, with `retryAfter` when waiting helps |
-| RequireApproval | 202, not executed (approval workflow comes in Phase 2) |
+| RequireApproval | 202, not executed; resuming with a grant works over MCP only (see [Human approval](#human-approval-mcp-tools)) |
 | RequireStepUp | 401 `insufficient_user_authentication` |
 | side-effecting tool without `Idempotency-Key` | 428 |
 | gateway unreachable | 503 (fail closed) |
@@ -138,12 +188,13 @@ IChatClient chat = anyChatClient.AsBuilder().UseDecisionGateway(gateway).Build()
 ```
 
 What `UseDecisionGateway()` does for each tool call the model makes:
-- **Proxied tools** (MCP tools, HTTP functions marked `.ViaGatewayProxy(id)`) run normally; the proxy decides. Refusals become a structured result instead of an error: `pending_approval` (RequireApproval), `denied`, `step_up_required` or `not_executed`, with the decision id, reasons and guidance telling the model to explain rather than retry or work around it.
+- **Proxied tools** (MCP tools, HTTP functions marked `.ViaGatewayProxy(id)`) run normally; the proxy decides. Refusals become a structured result instead of an error: `pending_approval` (RequireApproval), `denied`, `limit_exceeded` (with `retryAfter`), `step_up_required` or `not_executed`, with the decision id, reasons and guidance telling the model to explain rather than retry or work around it.
 - **In-process tools** (`.EnforcedInProcess(id)`, functions with no proxy in front) are decided first and run only on a permit. Unknown obligations, a missing idempotency key for a side-effecting tool, or an unreachable PDP mean "not executed".
 - **Calls that need approval.** By default the model gets `pending_approval` with an `approvalId`.
   - **To wait instead,** set `GatewayAgentOptions.ApprovalWait`, e.g. `TimeSpan.FromMinutes(5)`. The SDK polls with backoff until a person decides, then resubmits the **same** call once, with the signed grant and the same idempotency key. If the person rejects it, the model gets `approval_rejected` with who decided and their note. If time runs out, it gets `pending_approval` again.
   - **To resume yourself,** call `gateway.WaitForApprovalAsync(approvalId, timeout)`, then make the call inside `using (GatewayCall.WithApprovalGrant(status.Grant))`.
   - **How the grant travels:** the SDK sends it in the `Gateway-Approval` header, and the MCP proxy accepts it there or in `_meta`.
+- **Limits:** wrap a task in `using (GatewayCall.BeginRun())` so per-run limits apply to it (the `Gateway-Run` header). With `GatewayAgentOptions.LimitWait` set, the SDK waits out a short `retryAfter` and tries once more; it never retries a loop. See [Limits and loop detection](#limits-and-loop-detection).
 - **Idempotency:** the model's tool call id becomes the `Idempotency-Key`, so a call the model retries is recognised by the tool (the sample shows the retried payment returning the same payment id).
 
 The **sample agent** (`samples/DecisionGateway.Samples.Agent`) runs the pilots this way: alice with invoice-assistant (MCP payments and email, HTTP invoices), bob with support-copilot (in-process KB search, HTTP tickets), carol with expired consent, and the autonomous report-bot, plus a check that the agent cannot reach a tool API directly. A scripted `IChatClient` plays the model so it runs offline and in CI; swap in any real `IChatClient` and the gateway part stays the same. Outside compose, run it with `dotnet run --project samples/DecisionGateway.Samples.Agent` (it uses the localhost ports).
@@ -364,6 +415,8 @@ docker run --rm -v ${PWD}/ui/registry-admin:/app -w /app node:22-alpine sh -c "n
 | `email.send` | 3 | approval for recipients outside contoso.com |
 | `analytics.query` | 1 | **shadow mode**: no grants yet, so every call would be denied; calls go through and the audit records `shadowDecision: Deny` |
 
+Limits: `payments.pay` 60 calls a minute and 500 a day; `email.send` 60 a minute, 0.05 USD a call, and at most 3 identical emails a minute; `invoice-assistant` 0.25 USD a run and 50 USD a day. Other tools use their tier's defaults.
+
 Users: **alice** (Keycloak group finance; payment limit 5,000 on INV-42), **bob** (group support), **carol** (no group; her consent to support-copilot has expired).
 
 ## Who owns which relationships
@@ -409,7 +462,7 @@ src/
   DecisionGateway.Abstractions     contracts: requests, decisions, ports (FGA, audit, kill switch, registry)
   DecisionGateway.Decision.Engine  pipeline + stages + combining (no infrastructure dependencies)
   DecisionGateway.Decision.Fga     OpenFGA adapter, HybridCache decorator, store/model/tuple bootstrapper
-  DecisionGateway.Infrastructure   in-memory/Postgres audit, in-memory/Redis kill switch, cache wiring
+  DecisionGateway.Infrastructure   in-memory/Postgres audit, in-memory/Redis kill switch and limit counters, cache wiring
   DecisionGateway.Registry.Api     agent and tool registry: lifecycle, versions, grants, change log (EF Core + PostgreSQL) + Dockerfile
   DecisionGateway.Registry.Client  registry for gateway services: live HTTP snapshot (polled) or the git manifests
   DecisionGateway.Approvals.Api    approval service: requests, separation of duties, signed single-use grants (EF Core + PostgreSQL) + Dockerfile
@@ -435,11 +488,13 @@ tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration test
 docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...)
 ```
 
-## Deliberate shortcuts (Phase 0/1)
+## Deliberate shortcuts (so far)
 
 - **Users come from Keycloak; agents from the STS config.** The STS trusts user tokens from the issuers in `Sts:TrustedIssuers` (Keycloak in compose) and maps `preferred_username` to `user:<name>`. Agent client secrets are throwaway values in `appsettings.Development.json`; `/dev/login` remains as an offline stand-in (`demo.ps1 -UseDevLogin`), Development only. Signing keys are PEM files in a volume (`Sts:KeysPath`), rotated every 30 days, not yet in Key Vault / an HSM.
 - **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
 - **Approvals resume only over MCP.** The YARP proxy stops a call that needs approval but cannot carry a grant (ADR 0001). Notifications are email only (Teams/Slack later, behind the same `INotifier`). Approvers are roles or groups, not yet FGA relations. Request summaries are generic, not per-tool templates.
+- **Limits are partly done.** Error-storm detection is not built, and an agent's owner is not emailed at 80% of a limit yet (a metric and a log warning only). Run ids come from the agent, so per-run limits stop runaway runs, not a determined caller. The Redis limit store assumes a single Redis node.
+- **No step-up yet.** `RequireStepUp` exists in the pipeline and the SDK, but no stage raises it until P2.3.
 - **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.
