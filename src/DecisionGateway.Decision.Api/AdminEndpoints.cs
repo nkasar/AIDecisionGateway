@@ -169,13 +169,13 @@ public static class AdminEndpoints
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
     }
 
-    private static StepUpPolicy OperatorPolicy(AdminOptions o) => new() { Acr = AuthStrength.Mfa, MaxAgeSeconds = o.OperatorStepUpMaxAgeSeconds };
+    internal static StepUpPolicy OperatorPolicy(AdminOptions o) => new() { Acr = AuthStrength.Mfa, MaxAgeSeconds = o.OperatorStepUpMaxAgeSeconds };
 
     /// <summary>RFC 9470: 401 with the sign-in needed, in the header and the body.</summary>
-    private static IResult StepUp(HttpContext http, StepUpChallenge c)
+    internal static IResult StepUp(HttpContext http, StepUpChallenge c, string action = "Changing a kill switch")
     {
         http.Response.Headers.WWWAuthenticate = $"Bearer error=\"insufficient_user_authentication\", acr_values=\"{c.AcrValues}\", max_age={c.MaxAge}";
-        return Results.Problem("Changing a kill switch needs a sign-in with your authenticator code from the last " +
+        return Results.Problem($"{action} needs a sign-in with your authenticator code from the last " +
                                $"{c.MaxAge / 60} minutes.", statusCode: 401, title: "insufficient_user_authentication",
             extensions: new Dictionary<string, object?> { ["code"] = "insufficient_user_authentication", ["acr_values"] = c.AcrValues, ["max_age"] = c.MaxAge });
     }
@@ -203,7 +203,7 @@ public static class AdminEndpoints
         };
     }
 
-    private static async Task<AuditRecord?> TryAuditAsync(IAuditSink audit, AuditRecord record, ILoggerFactory logs, CancellationToken ct)
+    internal static async Task<AuditRecord?> TryAuditAsync(IAuditSink audit, AuditRecord record, ILoggerFactory logs, CancellationToken ct)
     {
         try { return await audit.AppendAsync(record, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)

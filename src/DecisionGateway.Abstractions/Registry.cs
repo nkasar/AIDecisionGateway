@@ -28,6 +28,9 @@ public sealed record AgentDescriptor
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Draft;
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
 
+    /// <summary>Highest data classification the agent may touch (P2.7 classification-ceiling policy). Unset: no ceiling.</summary>
+    public DataClassification? MaxClassification { get; init; }
+
     /// <summary>
     /// Tools this agent is granted (OpenFGA <c>agent:x allowed_agent tool:y</c>). The manifest is the source of
     /// truth: the PDP syncs these grants at startup, adding missing ones and removing any not listed here.
@@ -125,6 +128,9 @@ public sealed record ToolDescriptor
     public McpBinding? Mcp { get; init; }
     public LifecycleStatus Status { get; init; } = LifecycleStatus.Approved;
     public EnforcementMode Enforcement { get; init; } = EnforcementMode.Enforce;
+
+    /// <summary>Classification of the data the tool reads or returns (P2.7 policies). Unset: not classified.</summary>
+    public DataClassification? Classification { get; init; }
 
     /// <summary>Who approves calls that need a human (argument rules with RequireApproval). Default: role gateway.approver, 60 minutes.</summary>
     public ApprovalPolicy? Approval { get; init; }

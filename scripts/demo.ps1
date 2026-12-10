@@ -546,6 +546,71 @@ if (-not $UseDevLogin) {
     Invoke-Decision "kill switch (bob) lifted: search KB" $bobSupport "kb.search" @{ query = "reset vpn" } "Permit" | Out-Null
     $history = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.killswitch&user=bob&limit=2" "carol").Body.items)
     Add-Check "kill switch: both actions are in the audit" (($history | ForEach-Object { "$($_.reasons[0].code) $($_.reasons[0].message)" }) -join "; ") "KILLSWITCH.RELEASED demo over; KILLSWITCH.ENGAGED demo incident (portal)"
+
+    # ---- Contextual policy (P2.7): Cedar in the decision service. The compose image carries a signed bundle with the
+    # starter policies; "autonomous agents may not read confidential data" ships in shadow mode. Then: a tampered bundle
+    # is refused, a signed one that enforces the shadow policy hot-loads, and bob rolls it back.
+    Write-Host "Contextual policy: shadow, hot reload, rollback ($Pdp)..." -ForegroundColor Cyan
+    $policy = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status
+    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 5"
+    $read = Invoke-Decision "report-bot: read INV-42 (shadow policy would deny)" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit"
+    $traced = (Invoke-Admin Get "/v1/audit/decisions/$($read.decisionId)" "carol").Body.policy
+    Add-Check "policy: the audit records what the shadow policy would deny" "$($traced.result) $($traced.wouldDeny -join ',')" "allow autonomous-confidential"
+
+    $compose = @("compose", "-f", (Join-Path $PSScriptRoot "../docker-compose.yml"))
+    $running = & docker @compose ps -q pdp 2>$null
+    if (-not $running) {
+        Write-Host "  (the decision service is not the compose container: skipping hot reload and rollback)" -ForegroundColor Yellow
+    } else {
+        $work = Join-Path ([IO.Path]::GetTempPath()) "dg-policy-$run"
+        New-Item -ItemType Directory -Force $work | Out-Null
+        # docker cp writes progress to stderr, which Windows PowerShell 5.1 would turn into a stopping error.
+        function Copy-Container([string]$From, [string]$To) {
+            $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+            try { & docker cp --quiet $From $To 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { throw "docker cp $From $To failed" } }
+            finally { $ErrorActionPreference = $eap }
+        }
+        $pdpId = "$running".Trim()
+        foreach ($f in "bundle.json", "bundle.json.sig", "demo/enforce-autonomous-confidential.json", "demo/enforce-autonomous-confidential.json.sig") {
+            Copy-Container "${pdpId}:/app/policy/$f" (Join-Path $work (Split-Path $f -Leaf))
+        }
+        function Set-Bundle([string]$Json, [string]$Sig) {
+            Copy-Container $Sig "${pdpId}:/app/policy/bundle.json.sig"
+            Copy-Container $Json "${pdpId}:/app/policy/bundle.json"
+        }
+        function Wait-Policy([scriptblock]$Done) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            do { $s = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status; if (& $Done $s) { break }; Start-Sleep -Milliseconds 500 } while ($sw.Elapsed.TotalSeconds -lt 20)
+            return $s
+        }
+        $enforceJson = Join-Path $work "enforce-autonomous-confidential.json"
+        $enforceSig = Join-Path $work "enforce-autonomous-confidential.json.sig"
+
+        # Edited after signing: the signature no longer matches, so it is refused and "compose" stays.
+        $tampered = Join-Path $work "tampered.json"
+        [IO.File]::WriteAllText($tampered, [IO.File]::ReadAllText($enforceJson).Replace('"compose-enforce"', '"compose-enforce-2"'))
+        Set-Bundle $tampered $enforceSig
+        $s = Wait-Policy { param($s) $s.lastError -like "*Signature check failed*" }
+        Add-Check "policy: an edited bundle is refused (signature)" "$($s.active.version) $([bool]($s.lastError -like '*Signature check failed*'))" "compose True"
+
+        Set-Bundle $enforceJson $enforceSig
+        $s = Wait-Policy { param($s) $s.active.version -eq "compose-enforce" }
+        Add-Check "policy: the signed bundle hot-loads" "$($s.active.version) $($s.previous.version)" "compose-enforce compose"
+        $denied = Invoke-Decision "POLICY enforced: report-bot reads INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Deny"
+        Add-Check "policy: the reason names the policy" $denied.reasons[0].code "POLICY.AUTONOMOUS_CONFIDENTIAL"
+
+        $weakRollback = Invoke-Admin Post "/v1/admin/policy/rollback" "bob" @{ reason = "nightly report blocked" }
+        Add-Check "policy: rollback needs a recent MFA sign-in" "$($weakRollback.Status) $($weakRollback.Body.code)" "401 insufficient_user_authentication"
+        $rolledBack = Invoke-Admin Post "/v1/admin/policy/rollback" "bob" @{ reason = "nightly report blocked" } -Mfa
+        Add-Check "policy: bob rolls back to the previous bundle" "$($rolledBack.Status) $($rolledBack.Body.active.version)" "200 compose"
+        Invoke-Decision "policy rolled back: report-bot reads INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
+        $changes = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.policy&limit=2" "carol").Body.items)
+        Add-Check "policy: bundle changes are in the audit" (($changes | ForEach-Object { "$($_.reasons[0].code) $($_.subject)" }) -join "; ") "POLICY.BUNDLE_ROLLED_BACK user:bob; POLICY.BUNDLE_ACTIVATED system:policy-reloader"
+
+        # Put the image's bundle file back (the same version is active, so nothing changes).
+        Set-Bundle (Join-Path $work "bundle.json") (Join-Path $work "bundle.json.sig")
+        Remove-Item -Recurse -Force $work
+    }
 }
 
 $Results | Format-Table -AutoSize -Wrap

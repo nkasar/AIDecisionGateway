@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.Abstractions\DecisionGateway.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Wasmtime" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Built from engine/cedar (Rust) by scripts/build-cedar.ps1; CI rebuilds it and checks it matches. -->
+    <EmbeddedResource Include="gateway_cedar.wasm" LogicalName="DecisionGateway.Policy.gateway_cedar.wasm" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />
+  </ItemGroup>
+</Project>

@@ -10,6 +10,7 @@
     <PackageVersion Include="Aspire.Hosting.Redis" Version="17.0.1" />
     <!-- Authorization -->
     <PackageVersion Include="OpenFga.Sdk" Version="0.10.5" />
+    <PackageVersion Include="Wasmtime" Version="50.0.1" />
     <!-- Identity -->
     <PackageVersion Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.15" />
     <PackageVersion Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.19.2" />

@@ -217,6 +217,22 @@ services:
       Gateway__KillSwitch__Provider: InMemory
       # People in the admin portal (audit search, kill switch) sign in with Keycloak.
       Gateway__Auth__Users__MetadataAddress: http://keycloak:8080/realms/gateway/.well-known/openid-configuration
+      # Contextual policy (P2.7): the signed bundle baked into the image; swap it with docker compose cp to hot-reload.
+      Gateway__Policy__Bundle: /app/policy/bundle.json
+      Gateway__Policy__PublicKeyPath: /app/policy/signing.pub.pem
+      Gateway__Policy__RequireSignature: "true"
+      Gateway__Policy__PollSeconds: "2"
+      # Every hour counts as business hours here, so the demo gives the same answers at night. Set real hours
+      # (TimeZone, Start, End, Days) in a deployment; the policy tests cover the out-of-hours rule.
+      Gateway__Policy__BusinessHours__Start: "0"
+      Gateway__Policy__BusinessHours__End: "24"
+      Gateway__Policy__BusinessHours__Days__0: Monday
+      Gateway__Policy__BusinessHours__Days__1: Tuesday
+      Gateway__Policy__BusinessHours__Days__2: Wednesday
+      Gateway__Policy__BusinessHours__Days__3: Thursday
+      Gateway__Policy__BusinessHours__Days__4: Friday
+      Gateway__Policy__BusinessHours__Days__5: Saturday
+      Gateway__Policy__BusinessHours__Days__6: Sunday
       Gateway__Registry__Provider: Http
       Gateway__Registry__Url: http://registry:8080
       Gateway__Registry__TokenUrl: http://sts:8080/connect/token

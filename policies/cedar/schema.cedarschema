@@ -1,0 +1,31 @@
+// What the decision service tells the policy engine about each call. Built from the registry (agents and
+// tools) and the request; the arguments themselves are not passed (argument rules in tool manifests cover them).
+//
+// Classification ranks: 0 public, 1 internal, 2 confidential, 3 restricted.
+
+entity Agent = {
+  autonomy: String,          // "delegated" or "autonomous"
+  riskTier: Long,            // highest tool tier the agent is approved for
+  owner: String,
+  maxClassification?: Long,  // highest data classification the agent may touch
+};
+
+entity Tool = {
+  riskTier: Long,            // 0 to 3
+  sideEffect: String,        // "none", "reversible" or "irreversible"
+  owner: String,
+  classification?: Long,     // data classification of what the tool reads or returns
+};
+
+action "tool.invoke" appliesTo {
+  principal: Agent,
+  resource: Tool,
+  context: {
+    tenant: String,
+    delegated: Bool,         // acting for a signed-in user (on-behalf-of)
+    user?: String,           // that user, e.g. "user:alice"
+    hour: Long,              // local hour (0-23) in the gateway's business time zone
+    weekday: Long,           // 1 Monday to 7 Sunday
+    withinBusinessHours: Bool,
+  }
+};

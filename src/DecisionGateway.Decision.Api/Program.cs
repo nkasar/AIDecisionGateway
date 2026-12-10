@@ -5,6 +5,7 @@ using DecisionGateway.Decision.Api;
 using DecisionGateway.Decision.Engine;
 using DecisionGateway.Decision.Fga;
 using DecisionGateway.Infrastructure;
+using DecisionGateway.Policy;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.Caching.Hybrid;
 
@@ -14,6 +15,23 @@ builder.AddServiceDefaults();
 builder.Services.AddGatewayInfrastructure(builder.Configuration);
 builder.Services.AddOpenFga(builder.Configuration);
 builder.Services.AddDecisionEngine();
+
+// ---- Contextual policy (P2.7): Cedar, in-process ----
+var policySection = builder.Configuration.GetSection(PolicyOptions.Section);
+if (policySection.GetValue<bool>("Enabled"))
+{
+    string? Rooted(string? path) => string.IsNullOrWhiteSpace(path) ? null
+        : Path.IsPathRooted(path) ? path : Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, path));
+    builder.Services.AddCedarPolicies(o =>
+    {
+        policySection.Bind(o);
+        o.Bundle = Rooted(o.Bundle);
+        o.Directory = o.Bundle is null ? Rooted(o.Directory) : null;
+        o.PublicKeyPath = Rooted(o.PublicKeyPath);
+        if (string.IsNullOrWhiteSpace(o.PublicKey)) o.PublicKey = null;
+    });
+    builder.Services.AddPolicyStage(h => builder.Configuration.GetSection(BusinessHoursOptions.Section).Bind(h));
+}
 builder.Services.AddGatewayApprovals(builder.Configuration);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
@@ -141,6 +159,8 @@ app.MapGet("/v1/registry/revision", (IRegistryChangeFeed f) => Results.Ok(new { 
 
 // ---- Audit search, decision detail and kill switch (P2.5) ----
 app.MapAdminEndpoints();
+app.MapPolicyEndpoints();
+app.AuditPolicyChanges();
 
 // ---- Admin ----
 app.MapPost("/v1/admin/cache/flush", async (HybridCache cache, CancellationToken ct) =>

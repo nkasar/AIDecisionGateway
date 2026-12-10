@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>policy</AssemblyName>
+    <RootNamespace>DecisionGateway.PolicyTool</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DecisionGateway.Policy\DecisionGateway.Policy.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />
+  </ItemGroup>
+</Project>

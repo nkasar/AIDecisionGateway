@@ -26,6 +26,80 @@ jobs:
       - name: Unit tests (no Docker needed)
         run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build
 
+  policy:
+    # Contextual policy (P2.7): validate the Cedar policies against the schema, run their tests, replay recorded
+    # decisions against them and post what changes on the pull request, then pack and sign the bundle.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      POLICY: dotnet run --project tools/DecisionGateway.PolicyTool -c Release --no-build --
+      HAS_SIGNING_KEY: ${{ secrets.POLICY_SIGNING_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build the policy tool
+        run: dotnet build tools/DecisionGateway.PolicyTool -c Release
+      - name: Validate against the schema
+        run: $POLICY validate policies/cedar
+      - name: Policy tests
+        run: $POLICY test policies/cedar
+      - name: Replay recorded decisions
+        # policies/cedar/replay holds an export of audited decisions (policy export). In a deployment, export the
+        # last 7 days from the audit on a schedule and point this step at that file instead.
+        run: |
+          $POLICY replay policies/cedar --audit policies/cedar/replay/decisions.jsonl --markdown replay.md
+          cat replay.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Post the replay on the pull request
+        if: github.event_name == 'pull_request'
+        continue-on-error: true # pull requests from forks get a read-only token
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- policy-replay -->';
+            const body = marker + '\n' + fs.readFileSync('replay.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const mine = comments.find(c => c.body && c.body.startsWith(marker));
+            if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });
+      - name: Pack and sign the bundle
+        env:
+          POLICY_SIGNING_KEY: ${{ secrets.POLICY_SIGNING_KEY }}
+        run: |
+          key=deploy/policy/dev-only-signing.key.pem
+          if [ -n "$POLICY_SIGNING_KEY" ]; then key="$RUNNER_TEMP/signing.key.pem"; printf '%s' "$POLICY_SIGNING_KEY" > "$key"; \
+          else echo "::warning::No POLICY_SIGNING_KEY secret: signing with the throwaway dev key."; fi
+          $POLICY pack policies/cedar --out out/bundle.json --version "${GITHUB_SHA::12}" --source "$GITHUB_REPOSITORY@$GITHUB_SHA" --key "$key"
+          if [ -z "$POLICY_SIGNING_KEY" ]; then $POLICY verify out/bundle.json --key deploy/policy/dev-only-signing.pub.pem; fi
+      - uses: sigstore/cosign-installer@v3
+      - name: Check the signature with cosign too
+        if: env.HAS_SIGNING_KEY != 'true'
+        run: cosign verify-blob --key deploy/policy/dev-only-signing.pub.pem --signature out/bundle.json.sig --insecure-ignore-tlog=true out/bundle.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: policy-bundle
+          path: out/
+
+  cedar-wasm:
+    # The decision service embeds the Cedar engine as WebAssembly (src/DecisionGateway.Policy/gateway_cedar.wasm),
+    # built from engine/cedar. Rebuild it and check the committed module is exactly what the source produces.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the module
+        run: docker build -f engine/cedar/Dockerfile --target wasm --output type=local,dest=out engine/cedar
+      - name: Compare with the committed module
+        run: |
+          sha256sum out/gateway_cedar.wasm src/DecisionGateway.Policy/gateway_cedar.wasm
+          cmp out/gateway_cedar.wasm src/DecisionGateway.Policy/gateway_cedar.wasm || { echo "::error::Run scripts/build-cedar.ps1 and commit the module"; exit 1; }
+          cmp out/Cargo.lock engine/cedar/Cargo.lock
+
   registry-ui:
     runs-on: ubuntu-latest
     defaults:

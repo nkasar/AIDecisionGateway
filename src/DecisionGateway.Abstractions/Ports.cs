@@ -90,6 +90,10 @@ public sealed record AuditRecord
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? Kind { get; init; }
 
+    /// <summary>What the Policy stage was asked and answered (P2.7), so a new policy bundle can be replayed against it.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public PolicyTrace? Policy { get; init; }
+
     public string PrevHash { get; init; } = "";
     public string Hash { get; init; } = "";
 }
@@ -100,7 +104,7 @@ public static class AuditKinds
 {
     public const string Admin = "admin";
     /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
-    public const string KillSwitchTool = "gateway.killswitch";
+    public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy";
 
     /// <summary>The agent a record is about: the current actor, or the subject of an autonomous agent's call.</summary>
     public static string? AgentOf(AuditRecord r) =>

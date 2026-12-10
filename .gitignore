@@ -4,3 +4,7 @@ obj/
 .idea/
 *.user
 TestResults/
+
+# Rust build output (engine/cedar)
+engine/cedar/target/
+engine/cedar/out/

@@ -5,6 +5,7 @@
     "owner": "group:knowledge-platform",
     "riskTier": 0,
     "sideEffect": "None",
+    "classification": "Public",
     "requiredScopes": [ "kb.search" ],
     "requiredArguments": [ "query" ],
     "argumentRules": [
@@ -17,6 +18,7 @@
     "owner": "group:finance-platform",
     "riskTier": 1,
     "sideEffect": "None",
+    "classification": "Confidential",
     "requiredScopes": [ "invoices.read" ],
     "resource": { "type": "invoice", "idArgument": "invoiceId", "relation": "can_read" },
     "http": { "cluster": "invoices-api", "method": "GET", "path": "/invoices/{invoiceId}", "audience": "tool:invoices-api" }
@@ -27,6 +29,7 @@
     "owner": "group:itsm-platform",
     "riskTier": 2,
     "sideEffect": "Reversible",
+    "classification": "Internal",
     "requiredScopes": [ "tickets.write" ],
     "requiredArguments": [ "title" ],
     "resource": { "type": "queue", "idArgument": "queue", "relation": "can_create_ticket" },
@@ -42,6 +45,7 @@
     "owner": "group:treasury-platform",
     "riskTier": 3,
     "sideEffect": "Irreversible",
+    "classification": "Confidential",
     "requiredScopes": [ "payments.pay" ],
     "requiredArguments": [ "amount", "currency" ],
     "resource": {
@@ -65,6 +69,7 @@
     "owner": "group:messaging-platform",
     "riskTier": 3,
     "sideEffect": "Irreversible",
+    "classification": "Internal",
     "requiredScopes": [ "email.send" ],
     "requiredArguments": [ "to", "subject" ],
     "argumentRules": [
@@ -80,6 +85,7 @@
     "owner": "group:data-platform",
     "riskTier": 1,
     "sideEffect": "None",
+    "classification": "Internal",
     "enforcement": "Shadow",
     "requiredScopes": [ "kb.search" ],
     "requiredArguments": [ "query" ]

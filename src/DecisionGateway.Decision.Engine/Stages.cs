@@ -54,7 +54,9 @@ public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
 }
 
 /// <summary>Stage 3: the calling agent is registered, approved, cleared for the tool's tier, and used in its declared mode.</summary>
-public sealed class PrincipalStage(IRegistry registry) : IDecisionStage
+/// <remarks>Without a policy engine it also asks for approval when an agent acting on its own calls an irreversible tool;
+/// with one, the Cedar policy <c>autonomous-irreversible</c> does that (same reason code).</remarks>
+public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = null) : IDecisionStage
 {
     public string Name => "Principal";
     public int Order => 300;
@@ -83,7 +85,7 @@ public sealed class PrincipalStage(IRegistry registry) : IDecisionStage
         if (agent.RiskTier < tool.RiskTier)
             return StageResult.Deny("PRINCIPAL.AGENT_TIER_TOO_LOW", $"{agent.Id} is approved for tier {agent.RiskTier}; {tool.Id} is tier {tool.RiskTier}.");
 
-        if (!p.IsDelegated && tool.SideEffect == SideEffect.Irreversible)
+        if (policy is null && !p.IsDelegated && tool.SideEffect == SideEffect.Irreversible)
             return new StageResult.EscalateResult(DecisionOutcome.RequireApproval,
                 new Reason("POLICY.AUTONOMOUS_IRREVERSIBLE", $"Autonomous agents need approval for irreversible tool {tool.Id}."));
 

@@ -5,6 +5,7 @@
     "owner": "group:finance-engineering",
     "autonomy": "Delegated",
     "riskTier": 3,
+    "maxClassification": "Confidential",
     "status": "Approved",
     "tools": [ "invoices.get", "payments.pay", "email.send" ],
     "limits": { "costPerRunUsd": 0.25, "costPerDayUsd": 50 }
@@ -15,6 +16,7 @@
     "owner": "group:support-engineering",
     "autonomy": "Delegated",
     "riskTier": 2,
+    "maxClassification": "Confidential",
     "status": "Approved",
     "tools": [ "kb.search", "tickets.create", "invoices.get" ]
   },
@@ -24,6 +26,7 @@
     "owner": "group:data-platform",
     "autonomy": "Autonomous",
     "riskTier": 1,
+    "maxClassification": "Confidential",
     "status": "Approved",
     "tools": [ "kb.search", "invoices.get" ]
   }

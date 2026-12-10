@@ -1,0 +1,36 @@
+// Starter policies (doc 06, section 3).
+//
+// Annotations:
+//   @id       the policy's name; denials carry it as POLICY.<ID> (autonomous-irreversible -> POLICY.AUTONOMOUS_IRREVERSIBLE)
+//   @message  what the caller and the audit are told
+//   @advice("RequireApproval")  a match asks a person to approve the call instead of denying it; a valid approval
+//             grant for the call then lets it through. Without @advice a forbid is a hard deny.
+//   @mode("shadow")  evaluated but not enforced: matches are reported as "would deny" (audit and metrics), so a new
+//             policy can be watched before it is switched on.
+
+@id("autonomous-irreversible")
+@advice("RequireApproval")
+@message("An agent acting on its own (no user) needs a person's approval to run a tool whose effect cannot be undone.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when { !context.delegated && resource.sideEffect == "irreversible" };
+
+@id("tier3-outside-business-hours")
+@advice("RequireApproval")
+@message("Tier-3 tools outside business hours need a person's approval.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when { resource.riskTier == 3 && !context.withinBusinessHours };
+
+@id("classification-ceiling")
+@message("The tool handles data above the agent's classification ceiling.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when {
+  principal has maxClassification && resource has classification &&
+  resource.classification > principal.maxClassification
+};
+
+// Proposed by data-platform; in shadow until the would-deny numbers have been reviewed.
+@id("autonomous-confidential")
+@mode("shadow")
+@message("Autonomous agents may not read confidential or restricted data.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when { principal.autonomy == "autonomous" && resource has classification && resource.classification >= 2 };

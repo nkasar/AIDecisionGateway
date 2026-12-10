@@ -1,0 +1,31 @@
+[package]
+name = "gateway-cedar"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Cedar policy evaluation for the Agentic AI Decision Gateway, built as a WASM module the decision service runs in-process."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cedar-policy = { version = "4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Spike only: the same engine behind HTTP, to compare with running it in-process.
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }
+
+[features]
+sidecar = ["dep:axum", "dep:tokio"]
+
+[[bin]]
+name = "cedar-sidecar"
+required-features = ["sidecar"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

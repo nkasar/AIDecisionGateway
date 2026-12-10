@@ -16,6 +16,7 @@
       "riskTier": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Highest tool tier the agent may use." },
       "status": { "enum": [ "Draft", "PendingReview", "Approved", "Suspended", "Retired" ] },
       "enforcement": { "enum": [ "Enforce", "Shadow" ] },
+      "maxClassification": { "enum": [ "Public", "Internal", "Confidential", "Restricted" ], "description": "Highest data classification the agent may touch (classification-ceiling policy, P2.7)." },
       "tools": {
         "type": "array",
         "uniqueItems": true,

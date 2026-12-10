@@ -282,7 +282,8 @@ public sealed class DecisionEngine(
             TaskId = ctx.Principal.TaskId,
             ShadowDecision = response.ShadowDecision,
             EnforcementPoint = enforcementPoint,
-            ApprovalId = response.ApprovalId ?? ctx.Approval?.ApprovalId
+            ApprovalId = response.ApprovalId ?? ctx.Approval?.ApprovalId,
+            Policy = ctx.Policy
         };
 
         try

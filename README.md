@@ -22,7 +22,8 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.3 Step-up | Tier-3 calls and their approvals need an MFA sign-in from the last 10 minutes (RFC 9470); Keycloak TOTP; the SDK can sign the user in again and retry | Done |
 | 2 | P2.3 CIBA | A user who isn't at the screen confirms the exact call on their device (Keycloak CIBA, mock authenticator); the confirmation is a single-use grant for that call | Done |
 | 2 | P2.5 Admin portal v1 | One portal for approvals, operations and the registry: audit search with decision detail (stages, linked approval, trace, chain check), and a kill-switch screen for operators who have stepped up | Done |
-| 2 | P2.6–P2.8 | Consent center, Cedar policy engine, DPoP | Next: P2.7 |
+| 2 | P2.7 Contextual policy | Cedar policies in the decision service (in-process, WebAssembly): an agent acting alone on an irreversible tool, tier 3 out of hours, classification ceiling; shadow policies; signed bundles that hot-reload and roll back; policy CI with tests and a replay of recorded decisions | Done |
+| 2 | P2.6, P2.8 | Consent center, DPoP | Next: P2.6 |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -48,7 +49,7 @@ Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approva
 The decision pipeline runs these stages in order. A deny stops it; an escalation (approval, step-up) is recorded and the later stages still run:
 
 ```
-KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenFGA) → ArgumentRules → StepUp → Budget → ApprovalCheck → audit
+KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenFGA) → ArgumentRules → Policy (Cedar) → StepUp → Budget → ApprovalCheck → audit
 ```
 
 | Outcome | Meaning |
@@ -69,7 +70,7 @@ docker compose up --build -d
 ./scripts/demo.ps1
 ```
 
-The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 129 scenarios:
+The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and runs 140 scenarios:
 - decisions across 6 tools, including shadow mode and a batch;
 - real tool calls through the HTTP proxy and the MCP proxy;
 - the kill switch on and off;
@@ -79,9 +80,10 @@ The demo signs 3 users in to Keycloak, exchanges their tokens for 3 agents and r
 - [step-up](#step-up-authentication): a password-only sign-in can read but not pay, and bob can't approve a payment without a fresh MFA sign-in;
 - [confirmation on the user's device](#confirmation-on-the-users-device-ciba): alice confirms one payment on her phone and declines another;
 - the [admin portal's APIs](#audit-search-and-kill-switch-admin-portal) as people: carol searches the audit and checks a record against the chain, alice is refused, and bob steps up before engaging and releasing a kill switch, both recorded in the audit;
+- [contextual policy](#contextual-policy-cedar): a shadow policy reports what it would deny, an edited bundle is refused, a signed one that enforces the policy hot-loads, and bob rolls it back;
 - the audit, registry and approval hash chains.
 
-Expected last line: `All 129 scenarios returned the expected decision.` It can be re-run against the same stack.
+Expected last line: `All 140 scenarios returned the expected decision.` It can be re-run against the same stack.
 
 Then run the sample agent, which does the pilot scenarios the way a real agent would (see [Building an agent](#building-an-agent-net-sdk)):
 
@@ -382,6 +384,52 @@ The audit keeps a hash of the arguments, not the values; an approval request sho
 
 Scripts keep using an STS token with the `gateway.admin` scope (the `gateway-admin` client); a machine has no sign-in to step up.
 
+## Contextual policy (Cedar)
+
+Gateway-wide rules that don't belong to one tool are [Cedar](https://www.cedarpolicy.com/) policies in `policies/cedar`. The decision service runs them in-process: the official Cedar engine, compiled to WebAssembly from `engine/cedar` and run with Wasmtime, takes about 0.15 ms a decision (see the [spike](spikes/policy-engine/README.md) and `docs/adr/0002`). The Policy stage runs after the argument rules and sees:
+
+| Entity / context | Attributes |
+|---|---|
+| `Agent` | `autonomy`, `riskTier`, `owner`, `maxClassification` (optional) |
+| `Tool` | `riskTier`, `sideEffect`, `owner`, `classification` (optional) |
+| context | `tenant`, `delegated`, `user`, `hour`, `weekday`, `withinBusinessHours` |
+
+Classifications are ranks (0 public, 1 internal, 2 confidential, 3 restricted), set in the manifests (`classification` on tools, `maxClassification` on agents). Arguments are not passed: the argument rules in tool manifests cover them.
+
+The starter policies (`policies/cedar/starter.cedar`):
+
+| Policy | Effect |
+|---|---|
+| `autonomous-irreversible` | an agent acting alone (no user) needs approval for an irreversible tool |
+| `tier3-outside-business-hours` | tier-3 tools outside business hours need approval |
+| `classification-ceiling` | denied when the tool's data is above the agent's ceiling |
+| `autonomous-confidential` | **shadow**: autonomous agents reading confidential data, reported but not enforced |
+
+Annotations shape the result: a `forbid` denies with code `POLICY.<ID>` and its `@message`; with `@advice("RequireApproval")` it asks for approval instead, and the approval grant for the call satisfies it; with `@mode("shadow")` it never changes the decision but is counted (`gateway.policy.would_deny`) and recorded in the audit as "would deny". The stage fails closed: no bundle, or any evaluation error, is a deny. Every audit record keeps what the stage was asked and answered (`policy`), which is what replay uses.
+
+Business hours are `Gateway:Policy:BusinessHours` (`TimeZone`, `Start`, `End`, `Days`; default Monday to Friday 08:00-18:00 UTC). Compose and the integration tests count every hour as business hours, so the demo gives the same answers at night.
+
+**Bundles.** The decision service loads a bundle: one JSON file with the schema and policies, a digest of them and a version, signed with ECDSA P-256 in the format `cosign sign-blob --key` writes (so `cosign verify-blob` checks it too). It checks the file every few seconds and activates a new one only if the signature, the digest and Cedar's validation against the schema all pass; otherwise the active bundle stays and the status shows the error. The previous bundle is kept for an instant rollback.
+
+| Endpoint | Who |
+|---|---|
+| `GET /v1/admin/policy` | active and previous bundle, their policies, the last load error (`audit.reader` or `gateway.operator`) |
+| `POST /v1/admin/policy/reload` | load the configured bundle now (`gateway.operator` with MFA from the last 10 minutes, or the STS admin scope) |
+| `POST /v1/admin/policy/rollback` `{ "reason": "..." }` | back to the previous bundle (same) |
+
+Each load, reload and rollback is written to the decision audit chain (tool `gateway.policy`). In compose, the image carries the starter bundle signed with the throwaway key in `deploy/policy`; replace `/app/policy/bundle.json` and `.sig` in the container (`docker compose cp`) to hot-load another. Run outside containers, the service builds an unsigned bundle from `policies/cedar` (`Gateway:Policy:Directory`, development only).
+
+**The policy tool** (`dotnet run --project tools/DecisionGateway.PolicyTool -- <command>`):
+
+```powershell
+dotnet run --project tools/DecisionGateway.PolicyTool -- validate policies/cedar        # parse and check against the schema
+dotnet run --project tools/DecisionGateway.PolicyTool -- test policies/cedar            # policies/cedar/tests/*.json
+dotnet run --project tools/DecisionGateway.PolicyTool -- replay policies/cedar --audit policies/cedar/replay/decisions.jsonl
+dotnet run --project tools/DecisionGateway.PolicyTool -- pack policies/cedar --out out/bundle.json --key <private.pem>
+```
+
+**Policy CI** (the `policy` job): validate, run the policy tests, replay recorded decisions against the changed policies and post the decisions that would change on the pull request, then pack and sign the bundle (with the `POLICY_SIGNING_KEY` secret, or the dev key) and check the signature with cosign. The recorded decisions are an export (`policy export`) in `policies/cedar/replay`; in a deployment, export the last 7 days from the audit on a schedule instead. The `cedar-wasm` job rebuilds the WebAssembly module and checks the committed copy is exactly what the source produces (`scripts/build-cedar.ps1` rebuilds it).
+
 ## Durable mode (PostgreSQL + Redis)
 
 ```powershell
@@ -424,7 +472,7 @@ OpenFGA (plus PostgreSQL and Redis in durable mode) still runs as containers. Th
 dotnet test --project tests/DecisionGateway.Decision.Engine.Tests
 ```
 
-175 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer), and audit search (filters, paging, time bounds, a record checked against its neighbours, tampering caught, decisions linked to their approval).
+197 unit tests (no Docker needed) cover each stage, the deny/approval combining order, fail-closed behaviour, A2A attenuation, the audit chain and tamper detection, the FGA cache, the STS (token exchange, trusted Keycloak tokens, persisted keys, downstream tool tokens), the proxies, policy validation, metrics, and the agent SDK (token refresh, refusals, in-process checks, the Extensions.AI pipeline and the Semantic Kernel filter, waiting for approval and resuming the same call once), the STS registry check, and approval grants (bound to the call, single use, never overriding a deny, fail closed), and limits (rate windows, loops, quotas given back when a call doesn't run, cost and run budgets, the fail-open and fail-closed fallback, shadow mode, 429 with `retryAfter`, and the SDK's run header and `LimitWait`), and step-up (password, old and unknown sign-ins challenged, tier defaults and per-tool policy, autonomous agents skipped, step-up before approval, the RFC 9470 challenge, `amr` to `acr` in the STS, a chain that can't freshen `auth_time`, and the SDK signing in again and retrying once), and confirmations on the user's device (opened only when asked and only for a user, single use, bound to the call, not an approval, step-up carried into the approval grant, and the SDK waiting for the answer), and audit search (filters, paging, time bounds, a record checked against its neighbours, tampering caught, decisions linked to their approval), and contextual policy (the shipped policies validate and pass their tests, business hours and time zones, advice turned into approval and satisfied by a grant, the classification ceiling, shadow policies recorded and counted, fail closed, signed bundles only, hot reload, rollback that polling does not undo, concurrent decisions, and replay).
 
 Integration tests need Docker:
 
@@ -432,7 +480,7 @@ Integration tests need Docker:
 dotnet test --project tests/DecisionGateway.IntegrationTests
 ```
 
-They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays), and the admin APIs with real Keycloak users (carol searches, alice and agents are refused, bob is asked to step up, then engages and releases a kill switch, both audited; script admin tokens still work). They run audit search, paging, record checks and the column backfill against a real **PostgreSQL**. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
+They start real **Keycloak** (with `deploy/keycloak/gateway-realm.json`) and **OpenFGA** containers with Testcontainers, and run the STS and the PDP in-process with `WebApplicationFactory`: Keycloak sign-in → token exchange (groups carried) → decisions against the real FGA model (group membership as contextual tuples, consent, resource rights), `tools/visible` and batches, grant sync revoking a hand-written grant, and the audit chain, and step-up with real Keycloak TOTP (a password sign-in is asked to step up, an MFA sign-in pays), and the admin APIs with real Keycloak users (carol searches, alice and agents are refused, bob is asked to step up, then engages and releases a kill switch, both audited; script admin tokens still work), and the Cedar policies in the running service (the shadow policy recorded in the audit, bundle status, reload and rollback only for operators who stepped up). They run audit search, paging, record checks and the column backfill against a real **PostgreSQL**. They also run the limit counters' Lua scripts against a real **Redis**: all-or-nothing charging, 50 concurrent calls that never overshoot, refunds, and sliding and run-time windows. About 40 seconds, most of it Keycloak starting.
 
 ```powershell
 dotnet test --project tests/DecisionGateway.Registry.Tests
@@ -528,6 +576,7 @@ Admin endpoints (`/v1/killswitch`, `/v1/audit/...`, `/v1/admin/...`) take a toke
 src/
   DecisionGateway.Abstractions     contracts: requests, decisions, ports (FGA, audit, kill switch, registry)
   DecisionGateway.Decision.Engine  pipeline + stages + combining (no infrastructure dependencies)
+  DecisionGateway.Policy           Cedar policies in-process (WebAssembly via Wasmtime), bundles, signatures, hot reload
   DecisionGateway.Decision.Fga     OpenFGA adapter, HybridCache decorator, store/model/tuple bootstrapper
   DecisionGateway.Infrastructure   in-memory/Postgres audit, in-memory/Redis kill switch and limit counters, cache wiring
   DecisionGateway.Registry.Api     agent and tool registry: lifecycle, versions, grants, change log (EF Core + PostgreSQL) + Dockerfile
@@ -545,10 +594,13 @@ src/
   DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration
+engine/     cedar: the Cedar engine wrapper (Rust), built to WebAssembly for DecisionGateway.Policy
+tools/      DecisionGateway.PolicyTool: validate, test, replay, pack and sign policy bundles
+spikes/     policy-engine: Cedar in-process vs sidecar vs OPA, the measurements behind ADR 0002
 samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, mock authenticator (the users' phones), sample agent
-deploy/     Keycloak realm, Postgres init
-policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests
-scripts/    demo.ps1, totp.ps1 (a test user's current sign-in code)
+deploy/     Keycloak realm, Postgres init, the throwaway policy signing key
+policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests, Cedar policies + tests + recorded decisions
+scripts/    demo.ps1, totp.ps1 (a test user's current sign-in code), build-cedar.ps1
 ui/         registry-admin: React admin UI for agents, tools and access
 tests/      unit tests (DecisionGateway.Decision.Engine.Tests), integration tests with containers (DecisionGateway.IntegrationTests,
             DecisionGateway.Registry.Tests, DecisionGateway.Approvals.Tests)
@@ -564,7 +616,7 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 - **Step-up is checked at the gateway, not at Keycloak.** Keycloak's own `acr_values` level-of-authentication flows don't work with the password grant, so MFA is read from `amr`, and dev clients sign in with the password grant and a seeded TOTP secret. The portal doesn't ask Keycloak for a specific `acr`; it forces a fresh sign-in (`prompt=login`, `max_age=0`), which asks for the code because every user has one.
 - **The users' phones are a mock.** The mock authenticator lets anyone who can open http://localhost:5800 answer for any test user, and keeps requests in memory. Keycloak's CIBA token is used only to see who confirmed, read from Keycloak's own token endpoint rather than verified again. CIBA runs in poll mode; ping and push are not used.
 - **Portal sign-ins don't renew.** The portal's Keycloak token lasts 5 minutes and is not refreshed silently, so it asks you to sign in again. A kill switch engaged in an emergency needs MFA from the last 10 minutes, like approving a tier-3 call; scripts with the admin scope don't. Kill-switch history is in the decision audit, so an in-memory audit (outside compose) loses it on restart.
-- **No policy engine yet.** Argument rules are declarative JSON, standing in for Cedar/OPA and CEL.
+- **Policies see the call, not its arguments.** Argument rules in tool manifests are still declarative JSON, standing in for CEL. Cedar policies get the agent, the tool and the time, not argument values or prompt provenance. Bundles are signed with a key (cosign's format), not keyless Sigstore; the decision service polls a file rather than pulling from an OCI registry; and CI replays a committed sample of decisions, not the live audit.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
 - **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.
 - **No sender-constrained tokens.** There is no DPoP or mTLS, and HTTP is plain inside the compose network.

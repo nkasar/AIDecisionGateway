@@ -13,6 +13,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\DecisionGateway.Decision.Engine\DecisionGateway.Decision.Engine.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.Policy\DecisionGateway.Policy.csproj" />
+    <ProjectReference Include="..\..\tools\DecisionGateway.PolicyTool\DecisionGateway.PolicyTool.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Decision.Fga\DecisionGateway.Decision.Fga.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Infrastructure\DecisionGateway.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Decision.Api\DecisionGateway.Decision.Api.csproj" />
@@ -27,6 +29,6 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
-    <Content Include="..\..\policies\**\*.json" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\policies\**\*.json;..\..\policies\**\*.cedar;..\..\policies\**\*.cedarschema" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

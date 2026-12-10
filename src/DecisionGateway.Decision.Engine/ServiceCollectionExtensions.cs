@@ -26,4 +26,20 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ToolVisibility>();
         return services;
     }
+
+    /// <summary>Adds the Policy stage (P2.7). Needs an <see cref="IPolicyEngine"/>, e.g. the Cedar store.</summary>
+    public static IServiceCollection AddPolicyStage(this IServiceCollection services, Action<BusinessHoursOptions>? hours = null)
+    {
+        var options = services.AddOptions<BusinessHoursOptions>();
+        if (hours is not null) options.Configure(hours);
+        // A time zone this machine doesn't know would make every policy decision fail (closed): refuse to start instead.
+        options.Validate(o =>
+            {
+                try { o.Zone(); return o.Start is >= 0 and <= 23 && o.End is >= 1 and <= 24 && o.Start < o.End; }
+                catch (TimeZoneNotFoundException) { return false; }
+            }, "Gateway:Policy:BusinessHours needs a time zone this machine knows (UTC needs no time-zone data) and 0 <= Start < End <= 24.")
+            .ValidateOnStart();
+        services.AddSingleton<IDecisionStage, PolicyStage>();
+        return services;
+    }
 }

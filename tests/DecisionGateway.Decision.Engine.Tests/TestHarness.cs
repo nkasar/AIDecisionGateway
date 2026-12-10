@@ -19,8 +19,11 @@ public sealed class FakeFga : IFgaAuthorizer
 
     public Task<IReadOnlyList<FgaCheckResult>> CheckAsync(IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
     {
-        Calls++;
-        Received.AddRange(checks);
+        lock (Received)
+        {
+            Calls++;
+            Received.AddRange(checks);
+        }
         return Task.FromResult<IReadOnlyList<FgaCheckResult>>(checks
             .Select(c => Fail ? new FgaCheckResult(c, false, "boom") : new FgaCheckResult(c, !Deny.Contains(c.ToString())))
             .ToList());
@@ -54,14 +57,21 @@ public sealed class TestHarness
     /// <summary>Include the StepUp stage. Off by default so other tests don't have to sign their users in with MFA.</summary>
     public bool StepUp { get; init; }
 
+    /// <summary>Include the Policy stage (Cedar, P2.7) with this engine. Off by default.</summary>
+    public IPolicyEngine? Policy { get; init; }
+
+    /// <summary>Business hours for the Policy stage. Default: always open, so tests don't depend on the clock.</summary>
+    public BusinessHoursOptions Hours { get; init; } = new() { Start = 0, End = 24, Days = Enum.GetValues<DayOfWeek>() };
+
     public DecisionEngine Engine => new(
         [
             new KillSwitchStage(KillSwitch),
             new RequestValidationStage(Registry),
-            new PrincipalStage(Registry),
+            new PrincipalStage(Registry, Policy),
             new ScopeStage(),
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
+            .. (Policy is not null ? new IDecisionStage[] { new PolicyStage(Policy, Microsoft.Extensions.Options.Options.Create(Hours), Metrics) } : []),
             .. (StepUp ? new IDecisionStage[] { new StepUpStage() } : []),
             new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),
             new ApprovalStage(Approvals)

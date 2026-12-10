@@ -87,6 +87,13 @@ public sealed class GatewayStack : IAsyncLifetime
                 ["Gateway:Auth:MetadataAddress"] = "http://sts.test/.well-known/openid-configuration",
                 ["Gateway:Audit:Provider"] = "InMemory",
                 ["Gateway:KillSwitch:Provider"] = "InMemory",
+                // Policy (P2.7): the shipped Cedar sources, with every hour counted as business hours so results don't depend on the clock.
+                ["Gateway:Policy:BusinessHours:Start"] = "0",
+                ["Gateway:Policy:BusinessHours:End"] = "24",
+                ["Gateway:Policy:BusinessHours:Days:0"] = "Monday", ["Gateway:Policy:BusinessHours:Days:1"] = "Tuesday",
+                ["Gateway:Policy:BusinessHours:Days:2"] = "Wednesday", ["Gateway:Policy:BusinessHours:Days:3"] = "Thursday",
+                ["Gateway:Policy:BusinessHours:Days:4"] = "Friday", ["Gateway:Policy:BusinessHours:Days:5"] = "Saturday",
+                ["Gateway:Policy:BusinessHours:Days:6"] = "Sunday",
                 // People in the admin portal: Keycloak tokens (P2.5).
                 ["Gateway:Auth:Users:Issuer"] = RealmUrl,
                 ["Gateway:Auth:Users:MetadataAddress"] = RealmUrl + "/.well-known/openid-configuration",
@@ -106,6 +113,7 @@ public sealed class GatewayStack : IAsyncLifetime
     /// <summary>The PDP has bootstrapped OpenFGA once report-bot (grant + seed tuple) may read INV-42.</summary>
     private async Task WaitForBootstrapAsync()
     {
+        await WaitForKeycloakGroupsAsync();
         var token = await AgentTokenAsync("report-bot");
         var deadline = DateTime.UtcNow.AddSeconds(60);
         DecisionResponse? last = null;
@@ -116,6 +124,25 @@ public sealed class GatewayStack : IAsyncLifetime
             await Task.Delay(500);
         }
         throw new TimeoutException($"OpenFGA bootstrap did not finish: last decision {last?.Decision} {string.Join(", ", last?.Reasons.Select(r => r.Code) ?? [])}");
+    }
+
+    /// <summary>
+    /// Right after its realm import, Keycloak can issue tokens without the groups claim for a while, which made the first
+    /// tests that rely on group membership fail now and then. Wait until alice's token carries her group.
+    /// </summary>
+    private async Task WaitForKeycloakGroupsAsync()
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        string? last = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            var token = await PasswordGrantAsync("alice", "demo-cli", null);
+            var payload = token.Split('.')[1].Replace('-', '+').Replace('_', '/');
+            last = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=')));
+            if (last.Contains("\"groups\"", StringComparison.Ordinal) && last.Contains("finance", StringComparison.Ordinal)) return;
+            await Task.Delay(500);
+        }
+        throw new TimeoutException($"Keycloak tokens never carried groups: {last}");
     }
 
     // ---- Tokens ----------------------------------------------------------------------------------

@@ -1,0 +1,45 @@
+{
+  "defaults": {
+    "agent": { "id": "invoice-assistant", "autonomy": "delegated", "riskTier": 3, "owner": "group:finance-engineering", "maxClassification": 2 },
+    "tool": { "id": "payments.pay", "riskTier": 3, "sideEffect": "irreversible", "owner": "group:payments", "classification": 2 },
+    "context": { "tenant": "contoso", "delegated": true, "user": "user:alice", "hour": 10, "weekday": 3, "withinBusinessHours": true }
+  },
+  "cases": [
+    { "name": "delegated tier-3 payment in business hours is allowed", "expect": "allow", "policies": ["base"] },
+
+    { "name": "agent on its own + irreversible tool needs approval",
+      "context": { "delegated": false, "user": null }, "expect": "approval", "policies": ["autonomous-irreversible"] },
+    { "name": "agent on its own + reversible tool is allowed",
+      "tool": { "id": "tickets.create", "riskTier": 2, "sideEffect": "reversible", "classification": 1 },
+      "context": { "delegated": false, "user": null }, "expect": "allow" },
+
+    { "name": "tier 3 outside business hours needs approval",
+      "context": { "hour": 22, "withinBusinessHours": false }, "expect": "approval", "policies": ["tier3-outside-business-hours"] },
+    { "name": "tier 2 outside business hours is allowed",
+      "tool": { "id": "tickets.create", "riskTier": 2, "sideEffect": "reversible", "classification": 1 },
+      "context": { "hour": 22, "withinBusinessHours": false }, "expect": "allow" },
+    { "name": "both approval policies match: one approval covers both",
+      "context": { "delegated": false, "user": null, "hour": 22, "withinBusinessHours": false },
+      "expect": "approval", "policies": ["autonomous-irreversible", "tier3-outside-business-hours"] },
+
+    { "name": "data above the agent's ceiling is denied",
+      "agent": { "maxClassification": 1 }, "expect": "deny", "policies": ["classification-ceiling"] },
+    { "name": "a hard deny wins over approval advice",
+      "agent": { "maxClassification": 1 }, "context": { "hour": 22, "withinBusinessHours": false },
+      "expect": "deny", "policies": ["classification-ceiling"] },
+    { "name": "data at the ceiling is allowed", "agent": { "maxClassification": 2 }, "expect": "allow" },
+    { "name": "no ceiling set: allowed", "agent": { "maxClassification": null }, "expect": "allow" },
+    { "name": "unclassified tool: allowed", "agent": { "maxClassification": 0 }, "tool": { "classification": null }, "expect": "allow" },
+
+    { "name": "shadow: autonomous agent reading confidential data is allowed but reported",
+      "agent": { "id": "report-bot", "autonomy": "autonomous", "riskTier": 1 },
+      "tool": { "id": "invoices.get", "riskTier": 1, "sideEffect": "none", "classification": 2 },
+      "context": { "delegated": false, "user": null },
+      "expect": "allow", "wouldDeny": ["autonomous-confidential"] },
+    { "name": "shadow: internal data is not reported",
+      "agent": { "id": "report-bot", "autonomy": "autonomous", "riskTier": 1 },
+      "tool": { "id": "kb.search", "riskTier": 0, "sideEffect": "none", "classification": 0 },
+      "context": { "delegated": false, "user": null },
+      "expect": "allow", "wouldDeny": [] }
+  ]
+}
