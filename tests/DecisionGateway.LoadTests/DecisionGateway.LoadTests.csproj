@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <Description>Load test: drives the running gateway (compose) through the agent SDK, with DPoP proofs, and reports latency percentiles against the targets. Not run by dotnet test.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DecisionGateway.Sdk\DecisionGateway.Sdk.csproj" />
+  </ItemGroup>
+</Project>

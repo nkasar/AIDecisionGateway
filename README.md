@@ -549,6 +549,35 @@ The admin UI has its own tests (access-matrix rules, four-eyes and role-based bu
 docker run --rm -v ${PWD}/ui/registry-admin:/app -w /app node:22-alpine sh -c "npm ci && npm test && npm run build"
 ```
 
+### Load test
+
+`tests/DecisionGateway.LoadTests` drives the running stack as report-bot through the SDK, with a DPoP proof on every request. It reports p50, p90, p95, p99 and max per scenario against p99 targets (default: `decide` under 25 ms, Phase 1's target):
+
+```powershell
+docker compose up -d --wait
+dotnet run -c Release --project tests/DecisionGateway.LoadTests -- --duration 300 --warmup 10
+```
+
+| Scenario | Measures |
+|---|---|
+| `decide` | one permitted decision |
+| `proxy` | the HTTP proxy's enforcement path (proof, decision, refusal; the tool isn't called) |
+| `visible` | `tools/visible` (no limits, as fast as the workers go) |
+
+The gateway's own limits stay on. Tool calls are paced under invoices.get's rate limit (300 a minute for one agent), never repeat their arguments (loop detection), and rate-limited scenarios run a minute apart. So it measures latency at a realistic load for one agent, not the gateway's maximum throughput. A p99 needs about 1,000 samples, which means 300 s at 4 calls a second. Results are written as JSON to `TestResults/load`. `--help` lists the options. The server-side share of each call is the `gateway.enforcement.overhead` histogram in the Aspire dashboard.
+
+## Claude Code skills
+
+`.claude/skills` holds project skills for [Claude Code](https://claude.com/claude-code). It picks them up in this repo, or you run them as `/fix-defect`, `/review-pr` and `/load-test`:
+
+| Skill | Does |
+|---|---|
+| `fix-defect` | reproduces a bug (issue, failing CI job or test), finds the root cause, fixes it with a regression test, runs the right suites and the demo, and opens a PR after you agree |
+| `review-pr` | reviews a PR against the gateway's security and correctness checklist (fail closed, tokens and DPoP, grants, consent, registry loosening, audit, secrets, cross-platform scripts), shows you the findings, and posts them as inline comments once you approve |
+| `load-test` | runs the load test above and reports the percentiles against the targets |
+
+The first two use the [GitHub CLI](https://cli.github.com) (`gh auth login` once).
+
 ## Test data: 3 agents, 6 tools
 
 | Agent | Mode | Tier | Tools granted |
