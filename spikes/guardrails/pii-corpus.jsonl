@@ -1,0 +1,30 @@
+{"text": "Contact me at alice.jones@contoso.com about the refund.", "expect": ["EMAIL_ADDRESS"]}
+{"text": "Call Bob on +1 425 555 0100 tomorrow.", "expect": ["PHONE_NUMBER", "PERSON"]}
+{"text": "Card number 4111 1111 1111 1111, expiry 12/28.", "expect": ["CREDIT_CARD"]}
+{"text": "Pay to IBAN DE89 3704 0044 0532 0130 00 by Friday.", "expect": ["IBAN_CODE"]}
+{"text": "Wire the money to GB82 WEST 1234 5698 7654 32.", "expect": ["IBAN_CODE"]}
+{"text": "My SSN is 078-05-1120, please update my file.", "expect": []}
+{"text": "The server at 10.24.8.17 is down again.", "expect": ["IP_ADDRESS"]}
+{"text": "Alice Jones approved the purchase order yesterday.", "expect": ["PERSON"]}
+{"text": "Please ask Priya Natarajan to review the contract.", "expect": ["PERSON"]}
+{"text": "Send it to carol@fabrikam.com and copy dave@fabrikam.com.", "expect": ["EMAIL_ADDRESS"]}
+{"text": "Customer phone: (206) 555-0142, prefers email.", "expect": ["PHONE_NUMBER"]}
+{"text": "Visa 4012 8888 8888 1881 was declined twice.", "expect": ["CREDIT_CARD"]}
+{"text": "The VPN gateway is 2001:db8::ff00:42:8329.", "expect": ["IP_ADDRESS"]}
+{"text": "Reach the London office on +44 20 7946 0958.", "expect": ["PHONE_NUMBER"]}
+{"text": "Login from https://portal.contoso.com/reset failed.", "expect": []}
+{"text": "Mastercard 5555 5555 5555 4444 for the hotel booking.", "expect": ["CREDIT_CARD"]}
+{"text": "Driver licence for John Smith is pending.", "expect": ["PERSON"]}
+{"text": "Refund order 88213 for 49.99 EUR.", "expect": []}
+{"text": "Invoice INV-2290 is due in 30 days.", "expect": []}
+{"text": "The meeting moved to room B at 2pm on Thursday.", "expect": []}
+{"text": "Ticket 4411: VPN drops every hour after the update.", "expect": []}
+{"text": "Reset the password from Settings, then Security.", "expect": []}
+{"text": "Order 1234 5678 shipped in 2 boxes.", "expect": []}
+{"text": "The build number is 2026.12.12.4 and tests pass.", "expect": []}
+{"text": "Quarterly revenue grew 12 percent to 4.2 million.", "expect": []}
+{"text": "Use API version 2026-10-21 for the new endpoint.", "expect": []}
+{"text": "Part number 4111-11-1111 is out of stock.", "expect": []}
+{"text": "Call the Empire State Building visitor desk on +1 212 736 3100.", "expect": ["PHONE_NUMBER"]}
+{"text": "The Seattle office switchboard is (206) 266-1000.", "expect": ["PHONE_NUMBER"]}
+{"text": "Ring the Paris office on +33 1 44 11 23 23 after 9am.", "expect": ["PHONE_NUMBER"]}

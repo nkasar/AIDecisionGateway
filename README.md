@@ -566,6 +566,8 @@ dotnet run -c Release --project tests/DecisionGateway.LoadTests -- --duration 30
 
 The gateway's own limits stay on. Tool calls are paced under invoices.get's rate limit (300 a minute for one agent), never repeat their arguments (loop detection), and rate-limited scenarios run a minute apart. So it measures latency at a realistic load for one agent, not the gateway's maximum throughput. A p99 needs about 1,000 samples, which means 300 s at 4 calls a second. Results are written as JSON to `TestResults/load`. `--help` lists the options. The server-side share of each call is the `gateway.enforcement.overhead` histogram in the Aspire dashboard.
 
+The Phase 2 baseline (P3.0) is in [docs/perf](docs/perf/README.md): `decide` p99 26 ms on compose and 42 ms on the durable stack, most of it the PostgreSQL audit append. The guardrail spikes (prompt-injection classifier, Presidio) are in [spikes/guardrails](spikes/guardrails/README.md).
+
 ## Claude Code skills
 
 `.claude/skills` holds project skills for [Claude Code](https://claude.com/claude-code). It picks them up in this repo, or you run them as `/fix-defect`, `/review-pr` and `/load-test`:
