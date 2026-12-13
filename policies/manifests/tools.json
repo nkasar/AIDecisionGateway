@@ -12,7 +12,10 @@
       { "argument": "query", "type": "string", "onViolation": "Deny" }
     ],
     "guardrails": {
-      "input": [ { "provider": "secrets", "mode": "Shadow" } ]
+      "input": [
+        { "provider": "secrets", "mode": "Shadow" },
+        { "provider": "injection", "mode": "Shadow", "timeoutMs": 300 }
+      ]
     }
   },
   {
@@ -49,7 +52,8 @@
             "title": { "type": "string", "minLength": 1, "maxLength": 200 },
             "description": { "type": "string", "maxLength": 4000 }
           } } } },
-        { "provider": "secrets" }
+        { "provider": "secrets" },
+        { "provider": "injection", "arguments": [ "title", "description" ], "timeoutMs": 300, "settings": { "threshold": 0.999 } }
       ]
     },
     "http": { "cluster": "tickets-api", "method": "POST", "path": "/queues/{queue}/tickets", "audience": "tool:tickets-api" }
@@ -87,9 +91,6 @@
     "classification": "Internal",
     "requiredScopes": [ "email.send" ],
     "requiredArguments": [ "to", "subject" ],
-    "argumentRules": [
-      { "argument": "to", "type": "emailDomain", "allowed": [ "contoso.com" ], "onViolation": "RequireApproval", "message": "Email outside contoso.com needs human approval." }
-    ],
     "approval": { "approvers": [ "role:gateway.approver" ], "expiresAfterMinutes": 60 },
     "limits": { "ratePerMinute": 60, "costUsd": 0.05, "loopMaxRepeats": 3, "loopWindowSeconds": 60 },
     "guardrails": {
@@ -101,7 +102,12 @@
             "subject": { "type": "string", "minLength": 1, "maxLength": 200 },
             "body": { "type": "string", "maxLength": 20000 }
           } } } },
-        { "provider": "secrets" }
+        { "provider": "secrets" },
+        { "provider": "egress", "arguments": [ "to" ], "settings": { "lists": [ "internal" ] } },
+        { "provider": "pii", "arguments": [ "subject", "body" ], "timeoutMs": 300, "settings": {
+          "entities": [ "CREDIT_CARD", "US_SSN", "IBAN_CODE" ], "block": [ "CREDIT_CARD", "US_SSN", "IBAN_CODE" ],
+          "recipients": "to", "internal": "internal" } },
+        { "provider": "injection", "arguments": [ "subject", "body" ], "timeoutMs": 300, "settings": { "threshold": 0.999 } }
       ]
     },
     "mcp": { "server": "email-mcp", "tool": "send_email", "audience": "tool:email-mcp", "pin": "sha256:2eb52e95450ced9f8eb06fd97ba8af709a2098f0985c09c36ee189c8406d1105" }

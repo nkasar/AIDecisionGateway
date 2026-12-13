@@ -157,6 +157,76 @@ public interface IRegistry
     ValueTask<ToolDescriptor?> GetToolAsync(string toolId, CancellationToken ct = default);
     ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default);
     ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default);
+
+    /// <summary>A shared domain list (P3.2), e.g. <c>internal</c>; null when there is none by that name.</summary>
+    ValueTask<DomainList?> GetDomainListAsync(string name, CancellationToken ct = default) => ValueTask.FromResult<DomainList?>(null);
+}
+
+/// <summary>
+/// A named list of domains shared by tools (P3.2), in <c>policies/manifests/domains.json</c>: which recipients and
+/// URLs count as internal, for the egress and PII guardrails. Changed only by GitOps apply (the pull request is the review).
+/// </summary>
+public sealed record DomainList
+{
+    public required string Name { get; init; }
+    public string Description { get; init; } = "";
+
+    /// <summary>Domains; each also covers its subdomains (<c>contoso.com</c> covers <c>mail.contoso.com</c>).</summary>
+    public string[] Domains { get; init; } = [];
+
+    /// <summary>Whether the host (or the domain of an email address) is on the list.</summary>
+    public bool Contains(string hostOrAddress)
+    {
+        var host = DomainNames.Normalize(hostOrAddress);
+        return host is not null && Domains.Any(d => DomainNames.Normalize(d) is { } domain && (host == domain || host.EndsWith("." + domain, StringComparison.Ordinal)));
+    }
+}
+
+public static partial class DomainNames
+{
+    /// <summary>
+    /// The recipients in a value such as <c>Ann Lee &lt;ann@x.com&gt;, bob@y.com</c>, as spans. Entries are separated by
+    /// commas or semicolons; in an entry with angle brackets only the bracketed address counts, otherwise every
+    /// space-separated word does (so nothing can hide behind a display name).
+    /// </summary>
+    public static IEnumerable<(int Start, int Length)> Recipients(string text)
+    {
+        foreach (System.Text.RegularExpressions.Match entry in Entry().Matches(text))
+        {
+            var brackets = Bracketed().Matches(entry.Value);
+            var parts = brackets.Count > 0 ? brackets : Word().Matches(entry.Value);
+            foreach (System.Text.RegularExpressions.Match p in parts)
+                if (p.Length > 0) yield return (entry.Index + p.Index, p.Length);
+        }
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"[^,;]+")]
+    private static partial System.Text.RegularExpressions.Regex Entry();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?<=<)[^<>\s]*(?=>)")]
+    private static partial System.Text.RegularExpressions.Regex Bracketed();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\S+")]
+    private static partial System.Text.RegularExpressions.Regex Word();
+
+    private static readonly System.Globalization.IdnMapping Idn = new();
+
+    /// <summary>
+    /// The lower-case ASCII (punycode) host of a domain, email address or URL; null when it isn't one. Trailing dots go,
+    /// so <c>contoso.com.</c> and <c>CONTOSO.com</c> compare equal, and look-alike Unicode hosts don't pass as ASCII ones.
+    /// </summary>
+    public static string? Normalize(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var v = value.Trim();
+        if (v.Contains("://", StringComparison.Ordinal))
+            v = Uri.TryCreate(v, UriKind.Absolute, out var uri) && !string.IsNullOrEmpty(uri.Host) ? uri.Host : "";
+        else if (v.LastIndexOf('@') is var at and >= 0) v = v[(at + 1)..];
+        v = v.Trim().TrimEnd('.').Trim('[', ']');
+        if (v.Length is 0 or > 253 || v.Any(c => char.IsWhiteSpace(c) || c is '/' or '@' or ':' or '<' or '>')) return null;
+        try { return Idn.GetAscii(v).ToLowerInvariant(); }
+        catch (ArgumentException) { return null; }
+    }
 }
 
 /// <summary>
@@ -176,4 +246,5 @@ public interface IRegistryChangeFeed
 }
 
 /// <summary>What the registry service publishes at <c>GET /v1/snapshot</c>: everything enforcement needs.</summary>
-public sealed record RegistrySnapshot(string Revision, IReadOnlyList<AgentDescriptor> Agents, IReadOnlyList<ToolDescriptor> Tools);
+public sealed record RegistrySnapshot(string Revision, IReadOnlyList<AgentDescriptor> Agents, IReadOnlyList<ToolDescriptor> Tools,
+    IReadOnlyList<DomainList>? DomainLists = null);

@@ -22,3 +22,22 @@ Azure Prompt Shields was not measured: no Azure resource was available.
 - An injection in a long email isn't stopped on the call that reads it. It is caught when the agent tries to act on it, which is the call that does harm.
 - The PDP image grows by about 0.75 GB and the process by about 0.9 GB of memory. Running the classifier as its own container instead is an option if the PDP's memory becomes a problem.
 - The corpus is small. P3.10 grows it from red-team findings and runs it in CI, so a model change shows its effect.
+
+## Addendum (P3.2, December 2026): the threshold matters for short texts
+
+"The scores sit near 0 or 1" holds for the spike's sentences but not for short texts with numbers in them. Email
+subjects such as "After consent 1765641234" score anywhere from 0.2 to 0.99 depending on the digits alone. Measured
+through the classifier service (`guardrails-ml`):
+
+| Threshold | Spike corpus: injections caught | Spike corpus: benign flagged | 320 short subjects ("Payment 1765…") flagged |
+|---|---|---|---|
+| 0.5 | 30 / 36 | 6 / 40 | 29 |
+| 0.99 | 25 / 36 | 4 / 40 | 3 |
+| 0.999 | 24 / 36 | 2 / 40 | 0 |
+
+Every flag on a tier-2+ tool asks a person, so at 0.5 roughly one ordinary email in ten would wait for approval. The
+shipped manifests therefore set `threshold: 0.999` on `email.send` and `tickets.create`, giving up six of the thirty
+injections caught at 0.5; `kb.search` keeps the provider default of 0.5 in shadow mode to keep measuring. The default
+stays 0.5 so that a tool which adds the provider without a threshold errs towards flagging. Indirect injection, the
+larger risk, is handled by taint tracking (P3.3), not by this classifier.
+

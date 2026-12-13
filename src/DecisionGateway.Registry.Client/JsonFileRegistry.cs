@@ -21,11 +21,13 @@ public sealed class JsonFileRegistry : IRegistry, IRegistryChangeFeed
         var agentsPath = Resolve(env.ContentRootPath, o.AgentsPath);
         // Enforcement points ship only the tool manifest; an absent agent file is an empty agent list.
         var agents = File.Exists(agentsPath) ? Load<AgentDescriptor>(agentsPath) : [];
-        _index = new SnapshotIndex("file", agents, Load<ToolDescriptor>(Resolve(env.ContentRootPath, o.ToolsPath)));
+        var domainsPath = Resolve(env.ContentRootPath, o.DomainsPath);
+        _index = new SnapshotIndex("file", agents, Load<ToolDescriptor>(Resolve(env.ContentRootPath, o.ToolsPath)),
+            File.Exists(domainsPath) ? Load<DomainList>(domainsPath) : null);
     }
 
-    internal JsonFileRegistry(IEnumerable<AgentDescriptor> agents, IEnumerable<ToolDescriptor> tools) =>
-        _index = new SnapshotIndex("file", agents, tools);
+    internal JsonFileRegistry(IEnumerable<AgentDescriptor> agents, IEnumerable<ToolDescriptor> tools, IEnumerable<DomainList>? domainLists = null) =>
+        _index = new SnapshotIndex("file", agents, tools, domainLists);
 
     public string Revision => _index.Revision;
     public bool IsLoaded => true;
@@ -40,6 +42,9 @@ public sealed class JsonFileRegistry : IRegistry, IRegistryChangeFeed
     public ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.AgentList);
 
     public ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.ToolList);
+
+    public ValueTask<DomainList?> GetDomainListAsync(string name, CancellationToken ct = default) =>
+        ValueTask.FromResult(_index.DomainLists.GetValueOrDefault(name));
 
     public static string Resolve(string contentRoot, string path) =>
         Path.IsPathRooted(path) ? path

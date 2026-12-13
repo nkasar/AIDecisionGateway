@@ -151,7 +151,7 @@ public sealed class RegistryApiTests(RegistryHost host)
         // Refused: a provider the gateway doesn't have, a schema that doesn't compile, the schema provider without one.
         foreach (var bad in new object[]
         {
-            new { input = new object[] { new { provider = "pii" } } },
+            new { input = new object[] { new { provider = "toxicity" } } },
             new { input = new object[] { new { provider = "schema", settings = new { schema = new { type = 12 } } } } },
             new { input = new object[] { new { provider = "schema" } } },
             new { output = new object[] { new { provider = "schema", settings = new { schema = new { } } } } }
@@ -166,6 +166,40 @@ public sealed class RegistryApiTests(RegistryHost host)
         var more = new { input = new object[] { new { provider = "secrets" }, new { provider = "schema", settings = new { schema = new { type = "object" } } } } };
         Assert.Equal("Approved", await Status(await Put(Alice, "/v1/tools/test.guarded", tool with { Guardrails = more })));
         Assert.Equal("PendingReview", await Status(await Put(Alice, "/v1/tools/test.guarded", tool with { Guardrails = secrets })));
+    }
+
+    [Fact]
+    public async Task Domain_lists_are_seeded_applied_and_in_the_snapshot()
+    {
+        JsonElement List(JsonElement snapshot, string name) =>
+            snapshot.GetProperty("domainLists").EnumerateArray().Single(l => l.GetProperty("name").GetString() == name);
+
+        var snapshot = await Json(await host.Service().GetAsync("/v1/snapshot", Ct));
+        Assert.Equal(["contoso.com"], List(snapshot, "internal").GetProperty("domains").EnumerateArray().Select(d => d.GetString()));
+
+        // Apply normalises (lower case, no trailing dot), sorts and de-duplicates; a second apply changes nothing.
+        var partners = new { domainLists = new[] { new { name = "partners", description = "test", domains = new[] { "Fabrikam.com.", "adatum.com", "fabrikam.com" } } } };
+        Assert.Equal(1, (await Json(await Alice.PostAsJsonAsync("/v1/manifests:apply", partners, Ct))).GetProperty("created").GetInt32());
+        Assert.Equal(1, (await Json(await Alice.PostAsJsonAsync("/v1/manifests:apply", partners, Ct))).GetProperty("unchanged").GetInt32());
+        snapshot = await Json(await host.Service().GetAsync("/v1/snapshot", Ct));
+        Assert.Equal(["adatum.com", "fabrikam.com"], List(snapshot, "partners").GetProperty("domains").EnumerateArray().Select(d => d.GetString()));
+        var events = await Json(await Alice.GetAsync("/v1/events?entityType=domains&entityId=partners", Ct));
+        Assert.Contains(events.EnumerateArray(), e => e.GetProperty("action").GetString() == "domains.applied.created");
+
+        foreach (var bad in new[] { "not a domain", "ap@contoso.com", "https://contoso.com", "localhost" })
+        {
+            var resp = await Alice.PostAsJsonAsync("/v1/manifests:apply", new { domainLists = new[] { new { name = "bad", domains = new[] { bad } } } }, Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+            Assert.Equal("INVALID_DOMAIN_LIST", (await Json(resp)).GetProperty("code").GetString());
+        }
+
+        // A tool can only name lists the registry has.
+        var egress = new { input = new object[] { new { provider = "egress", arguments = new[] { "to" }, settings = new { lists = new[] { "nowhere" } } } } };
+        var refused = await Alice.PostAsJsonAsync("/v1/tools", Tool("test.egress", 2) with { Guardrails = egress }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Contains("nowhere", (await Json(refused)).GetProperty("detail").GetString());
+        var ok = new { input = new object[] { new { provider = "egress", arguments = new[] { "to" }, settings = new { lists = new[] { "partners", "internal" } } } } };
+        Assert.Equal(HttpStatusCode.Created, (await Alice.PostAsJsonAsync("/v1/tools", Tool("test.egress", 2) with { Guardrails = ok }, Ct)).StatusCode);
     }
 
     [Fact]

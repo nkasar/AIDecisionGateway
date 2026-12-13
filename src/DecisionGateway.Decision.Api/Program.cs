@@ -5,6 +5,7 @@ using DecisionGateway.Decision.Api;
 using DecisionGateway.Decision.Engine;
 using DecisionGateway.Decision.Fga;
 using DecisionGateway.Infrastructure;
+using DecisionGateway.Infrastructure.Guardrails;
 using DecisionGateway.Policy;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.Caching.Hybrid;
@@ -15,6 +16,7 @@ builder.AddServiceDefaults();
 builder.Services.AddGatewayInfrastructure(builder.Configuration);
 builder.Services.AddOpenFga(builder.Configuration);
 builder.Services.AddDecisionEngine();
+builder.Services.AddContentGuardrails();
 
 // ---- Contextual policy (P2.7): Cedar, in-process ----
 var policySection = builder.Configuration.GetSection(PolicyOptions.Section);

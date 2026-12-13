@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <Description>Prompt-injection classifier for the injection guardrail (ADR 0009): an ONNX model run in process, behind one HTTP endpoint.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" />
+    <PackageReference Include="Microsoft.ML.Tokenizers" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
+  </ItemGroup>
+</Project>

@@ -175,7 +175,9 @@ public static class RegistryStartup
                 {
                     var set = new ManifestSet(
                         JsonFileRegistry.Load<AgentDescriptor>(JsonFileRegistry.Resolve(env.ContentRootPath, o.AgentsPath)),
-                        JsonFileRegistry.Load<ToolDescriptor>(JsonFileRegistry.Resolve(env.ContentRootPath, o.ToolsPath)));
+                        JsonFileRegistry.Load<ToolDescriptor>(JsonFileRegistry.Resolve(env.ContentRootPath, o.ToolsPath)),
+                        File.Exists(JsonFileRegistry.Resolve(env.ContentRootPath, o.DomainsPath))
+                            ? JsonFileRegistry.Load<DomainList>(JsonFileRegistry.Resolve(env.ContentRootPath, o.DomainsPath)) : null);
                     var result = await registry.ApplyAsync(set, "gitops:seed", ct);
                     logger.LogInformation("Registry seeded from manifests: {Result}", result);
                 }

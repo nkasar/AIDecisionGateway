@@ -15,15 +15,17 @@ public sealed class HttpRegistryTests
     {
         public RegistrySnapshot Snapshot { get; set; } = Snap("r1", LifecycleStatus.Approved);
         public bool Down { get; set; }
+        public Task Gate { get; set; } = Task.CompletedTask;
         public List<string?> IfNoneMatch { get; } = [];
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            await Gate.WaitAsync(ct);
             if (Down) throw new HttpRequestException("connection refused");
             var inm = request.Headers.IfNoneMatch.FirstOrDefault()?.Tag;
             IfNoneMatch.Add(inm);
-            if (inm == $"\"{Snapshot.Revision}\"") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotModified));
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(Snapshot, options: JsonFileRegistry.Json) });
+            if (inm == $"\"{Snapshot.Revision}\"") return new HttpResponseMessage(HttpStatusCode.NotModified);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(Snapshot, options: JsonFileRegistry.Json) };
         }
     }
 
@@ -40,7 +42,8 @@ public sealed class HttpRegistryTests
 
     private static RegistrySnapshot Snap(string revision, LifecycleStatus status) => new(revision,
         [new AgentDescriptor { Id = "report-bot", Status = status, Tools = ["kb.search"] }],
-        [new ToolDescriptor { Id = "kb.search", Status = LifecycleStatus.Approved }]);
+        [new ToolDescriptor { Id = "kb.search", Status = LifecycleStatus.Approved }],
+        [new DomainList { Name = "internal", Domains = ["contoso.com"] }]);
 
     private static (HttpRegistry Registry, FakeRegistryService Service) Create()
     {
@@ -97,5 +100,23 @@ public sealed class HttpRegistryTests
         service.Down = false;
         await Task.Delay(1100, Ct); // lookups retry at most once a second
         Assert.NotNull(await registry.GetAgentAsync("report-bot", Ct));
+    }
+
+    [Fact]
+    public async Task A_lookup_during_the_first_fetch_waits_for_it()
+    {
+        var (registry, service) = Create();
+        var release = new TaskCompletionSource();
+        service.Gate = release.Task;
+
+        var first = registry.RefreshAsync(Ct);                       // the poller's first fetch, still in flight
+        var lookup = registry.ListToolsAsync(Ct).AsTask();
+        await Task.Delay(50, Ct);
+        Assert.False(lookup.IsCompleted);
+
+        release.SetResult();
+        await first;
+        Assert.Single(await lookup);                                 // not the empty index
+        Assert.True((await registry.GetDomainListAsync("internal", Ct))!.Contains("ap@eu.contoso.com"));
     }
 }

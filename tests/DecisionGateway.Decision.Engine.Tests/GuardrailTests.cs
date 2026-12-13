@@ -137,8 +137,8 @@ public sealed class GuardrailTests
         Assert.DoesNotContain(AwsKey, JsonSerializer.Serialize(r));
 
         var record = (await audit.GetAsync(r.DecisionId, Ct))!;
-        Assert.Equal(["schema", "secrets"], record.Guardrails!.Select(g => g.Provider));
-        Assert.All(record.Guardrails!, g => Assert.Equal("1.0.0", g.Version));
+        Assert.Equal(["schema", "secrets", "egress", "pii", "injection"], record.Guardrails!.Select(g => g.Provider));
+        Assert.All(record.Guardrails!, g => Assert.StartsWith("1.0.0", g.Version));
         var secrets = record.Guardrails!.Single(g => g.Provider == "secrets");
         Assert.Equal((GuardrailVerdict.Block, "/body"), (secrets.Verdict!.Value, secrets.Findings.Single().Location));
         Assert.DoesNotContain(AwsKey, JsonSerializer.Serialize(record));
@@ -188,11 +188,11 @@ public sealed class GuardrailTests
 
         Assert.Equal(DecisionOutcome.Permit, r.Decision);
         Assert.Equal("shadow would block: secrets", r.Stages.Single(s => s.Stage == "Guardrails").Detail);
-        var trace = Assert.Single((await audit.GetAsync(r.DecisionId, Ct))!.Guardrails!);
+        var trace = (await audit.GetAsync(r.DecisionId, Ct))!.Guardrails!.Single(g => g.Provider == "secrets");
         Assert.Equal((GuardrailMode.Shadow, GuardrailVerdict.Block), (trace.Mode, trace.Verdict!.Value));
         var wouldBlock = Assert.Single(counted, c => c.Instrument == "gateway.guardrail.would_block");
         Assert.Equal(("secrets", "kb.search"), ((string)wouldBlock.Tags["gateway.guardrail"]!, (string)wouldBlock.Tags["gateway.tool"]!));
-        var verdict = Assert.Single(counted, c => c.Instrument == "gateway.guardrail.verdicts");
+        var verdict = Assert.Single(counted, c => c.Instrument == "gateway.guardrail.verdicts" && (string)c.Tags["gateway.guardrail"]! == "secrets");
         Assert.Equal(("block", "Shadow"), ((string)verdict.Tags["gateway.guardrail_verdict"]!, (string)verdict.Tags["gateway.guardrail_mode"]!));
     }
 
@@ -311,7 +311,8 @@ public sealed class GuardrailTests
     {
         var registry = LoadRegistry(tool: t => t.Id == "email.send" ? t with
         {
-            Guardrails = new ToolGuardrails { Input = [new GuardrailUse { Provider = "a" }, new GuardrailUse { Provider = "b" }, new GuardrailUse { Provider = "c" }] }
+            // A generous budget each: this checks they overlap, not how fast a busy test machine is.
+            Guardrails = new ToolGuardrails { Input = [.. new[] { "a", "b", "c" }.Select(p => new GuardrailUse { Provider = p, TimeoutMs = 1000 })] }
         } : t);
         var delay = TimeSpan.FromMilliseconds(100);
         var h = new TestHarness
@@ -336,7 +337,7 @@ public sealed class GuardrailTests
             Input = [new GuardrailUse { Provider = "schema" }, new GuardrailUse { Provider = "secrets", TimeoutMs = 300 }],
             Output = [new GuardrailUse { Provider = "secrets", Mode = GuardrailMode.Shadow }]
         }));
-        Assert.Contains("unknown guardrail provider 'pii'", GuardrailProviders.Problems(new ToolGuardrails { Input = [new GuardrailUse { Provider = "pii" }] }));
+        Assert.Contains("unknown guardrail provider 'toxicity'", GuardrailProviders.Problems(new ToolGuardrails { Input = [new GuardrailUse { Provider = "toxicity" }] }));
         Assert.Contains("guardrail 'schema' cannot check output", GuardrailProviders.Problems(new ToolGuardrails { Output = [new GuardrailUse { Provider = "schema" }] }));
         Assert.Contains("guardrail 'secrets' listed twice for input",
             GuardrailProviders.Problems(new ToolGuardrails { Input = [new GuardrailUse { Provider = "secrets" }, new GuardrailUse { Provider = "secrets" }] }));
@@ -355,7 +356,7 @@ public sealed class GuardrailTests
         }
     }
 
-    private static readonly CedarWasm Wasm = new();
+    private static CedarWasm Wasm => TestHarness.Cedar;
 
     private static PolicyStore Shipped()
     {

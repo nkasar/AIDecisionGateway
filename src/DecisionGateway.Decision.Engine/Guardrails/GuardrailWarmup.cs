@@ -14,6 +14,16 @@ public sealed class GuardrailWarmup(IEnumerable<IGuardrailProvider> providers, I
     public async Task StartAsync(CancellationToken ct)
     {
         var names = providers.Select(p => p.Name).ToList();
+        foreach (var provider in providers.OfType<IGuardrailWarmup>())
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(30));
+            try { await provider.WarmUpAsync(limit.Token); }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogWarning("Guardrail {Provider} did not warm up ({Error}); its first calls may time out", ((IGuardrailProvider)provider).Name, ex.Message);
+            }
+        }
         try
         {
             var schemas = 0;

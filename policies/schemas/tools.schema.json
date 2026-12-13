@@ -125,7 +125,7 @@
       "additionalProperties": false,
       "required": [ "provider" ],
       "properties": {
-        "provider": { "enum": [ "schema", "secrets" ], "description": "schema: JSON Schema of the arguments (settings.schema). secrets: keys, tokens and private keys in text." },
+        "provider": { "enum": [ "schema", "secrets", "injection", "pii", "egress" ], "description": "schema: JSON Schema of the arguments (settings.schema). secrets: keys, tokens and private keys in text. injection: prompt injection in short texts (flags only; settings threshold, maxTokens). pii: personal data via Presidio (settings entities, threshold, block, recipients, internal). egress: recipients and URLs against domain lists (settings lists, allow, onViolation)." },
         "mode": { "enum": [ "Enforce", "Shadow" ], "description": "Shadow: run, record and count (would block) without acting on it." },
         "arguments": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/argumentName" }, "description": "Arguments to check; left out: all." },
         "settings": { "type": "object" },

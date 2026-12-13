@@ -25,6 +25,9 @@ public sealed class RegistryServiceOptions
     public string AgentsPath { get; set; } = "policies/manifests/agents.json";
     public string ToolsPath { get; set; } = "policies/manifests/tools.json";
 
+    /// <summary>Shared domain lists (P3.2); optional.</summary>
+    public string DomainsPath { get; set; } = "policies/manifests/domains.json";
+
     /// <summary>FGA model every write is validated against (relations named by tool resource bindings).</summary>
     public string ModelPath { get; set; } = "policies/fga/model.json";
 }
@@ -54,7 +57,7 @@ public sealed record VersionView(int Version, JsonElement Manifest, string Manif
 
 public sealed record GrantRequest(string AgentId, string ToolId, string? Reason, DateTimeOffset? ExpiresAt);
 
-public sealed record ManifestSet(List<AgentDescriptor>? Agents, List<ToolDescriptor>? Tools);
+public sealed record ManifestSet(List<AgentDescriptor>? Agents, List<ToolDescriptor>? Tools, List<DomainList>? DomainLists = null);
 
 public sealed record ApplyResult(int Created, int Updated, int Unchanged, int GrantsAdded, int GrantsRevoked);
 
@@ -73,7 +76,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    public const string AgentType = "agent", ToolType = "tool", GrantType = "grant";
+    public const string AgentType = "agent", ToolType = "tool", GrantType = "grant", DomainListType = "domains";
     private const long WriteLockKey = 0x5245_4749_5354; // "REGIST"
 
     private string _lastHash = "";
@@ -169,11 +172,14 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
             Tools = live.Where(g => g.AgentId == a.Id).Select(g => g.ToolId).Order(StringComparer.Ordinal).ToArray()
         }).ToList();
         var toolDescriptors = tools.Select(ToDescriptor).ToList();
+        var domainLists = (await db.DomainLists.AsNoTracking().OrderBy(l => l.Id).ToListAsync(ct)).Select(ToDomainList).ToList();
 
-        var body = JsonSerializer.SerializeToUtf8Bytes(new { agentDescriptors, toolDescriptors }, Json);
+        var body = JsonSerializer.SerializeToUtf8Bytes(domainLists.Count == 0
+            ? new { agentDescriptors, toolDescriptors }                 // revisions from before P3.2 stay the same
+            : (object)new { agentDescriptors, toolDescriptors, domainLists }, Json);
         var revision = Convert.ToHexStringLower(SHA256.HashData(body))[..20];
         var nextExpiry = approved.Where(g => g.ExpiresAt > now).Select(g => g.ExpiresAt).Min();
-        return (new RegistrySnapshot(revision, agentDescriptors, toolDescriptors), nextExpiry);
+        return (new RegistrySnapshot(revision, agentDescriptors, toolDescriptors, domainLists), nextExpiry);
     }
 
     /// <summary>Latest change log revision (0 when empty): cheap check before rebuilding the snapshot.</summary>
@@ -184,7 +190,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     public async Task<ManifestSet> ExportAsync(CancellationToken ct)
     {
         var (snapshot, _) = await BuildSnapshotAsync(ct);
-        return new ManifestSet([.. snapshot.Agents], [.. snapshot.Tools]);
+        return new ManifestSet([.. snapshot.Agents], [.. snapshot.Tools], [.. snapshot.DomainLists ?? []]);
     }
 
     // ------------------------------------------------------------------ agents
@@ -234,6 +240,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         CheckId(tool.Id);
         CheckTool(tool);
+        await CheckGuardrailListsAsync(tool, ct);
         if (await db.Tools.AnyAsync(t => t.Id == tool.Id, ct)) throw RegistryException.Conflict("ALREADY_EXISTS", $"Tool '{tool.Id}' already exists.");
         var now = Now();
         var row = new ToolRow { Id = tool.Id, Status = LifecycleStatus.Draft, CreatedAt = now };
@@ -248,6 +255,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         if (tool.Id != id) throw new RegistryException(400, "ID_MISMATCH", $"Body id '{tool.Id}' does not match '{id}'.");
         CheckTool(tool);
+        await CheckGuardrailListsAsync(tool, ct);
         var row = await db.Tools.FirstOrDefaultAsync(t => t.Id == id, ct) ?? throw RegistryException.NotFound($"Tool '{id}'");
         CheckEditable(row, ifMatch);
         var before = ToDescriptor(row);
@@ -339,10 +347,27 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         int created = 0, updated = 0, unchanged = 0, added = 0, revoked = 0;
         var now = Now();
+        // Domain lists first: tools may name them.
+        foreach (var list in set.DomainLists ?? [])
+        {
+            var domains = CheckDomainList(list);
+            var row = await db.DomainLists.FirstOrDefaultAsync(l => l.Id == list.Name, ct);
+            var isNew = row is null;
+            if (row is null) db.DomainLists.Add(row = new DomainListRow { Id = list.Name });
+            else if (row.Description == list.Description && ToDomainList(row).Domains.SequenceEqual(domains)) { unchanged++; continue; }
+            row.Description = list.Description;
+            row.Domains = JsonSerializer.Serialize(domains);
+            AddVersion(DomainListType, list.Name, row, Serialize(ToDomainList(row)), actor, now, approved: true);
+            await AddEventAsync(actor, isNew ? "domains.applied.created" : "domains.applied.updated", DomainListType, list.Name, row.CurrentVersion, "gitops apply", new { domains = list.Domains.Length });
+            if (isNew) created++; else updated++;
+        }
+        await db.SaveChangesAsync(ct);
+
         foreach (var tool in set.Tools ?? [])
         {
             CheckId(tool.Id);
             CheckTool(tool);
+            await CheckGuardrailListsAsync(tool, ct);
             var row = await db.Tools.FirstOrDefaultAsync(t => t.Id == tool.Id, ct);
             var isNew = row is null;
             if (row is null) db.Tools.Add(row = new ToolRow { Id = tool.Id, CreatedAt = now });
@@ -519,6 +544,39 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         if (tool.StepUp is { Required: true } s && (AuthStrength.Rank(s.Acr) == 0 || s.MaxAgeSeconds is < 30 or > 86400))
             throw new RegistryException(400, "INVALID_STEP_UP", "stepUp.acr must be pwd or mfa, and maxAgeSeconds 30 to 86400.");
         if (tool.Guardrails is { } g) CheckGuardrails(g);
+    }
+
+    /// <summary>A valid list name and domains; returns the domains normalised (lower-case ASCII) and sorted.</summary>
+    private static string[] CheckDomainList(DomainList list)
+    {
+        if (!IdPattern().IsMatch(list.Name ?? "")) throw new RegistryException(400, "INVALID_ID", "Domain list names are 2-63 characters: lower-case letters, digits, '.', '-' or '_'.");
+        var normalised = list.Domains.Select(d => (Raw: d, Host: DomainNames.Normalize(d))).ToList();
+        foreach (var (raw, host) in normalised)
+            if (host is null || !host.Contains('.') || raw.Contains('@') || raw.Contains("://"))
+                throw new RegistryException(400, "INVALID_DOMAIN_LIST", $"Domain list '{list.Name}': '{raw}' is not a domain.");
+        return [.. normalised.Select(d => d.Host!).Distinct().Order(StringComparer.Ordinal)];
+    }
+
+    private static DomainList ToDomainList(DomainListRow r) => new()
+    {
+        Name = r.Id, Description = r.Description, Domains = JsonSerializer.Deserialize<string[]>(r.Domains) ?? []
+    };
+
+    /// <summary>The domain lists a tool's egress and PII guardrails name must exist.</summary>
+    private async Task CheckGuardrailListsAsync(ToolDescriptor tool, CancellationToken ct)
+    {
+        if (tool.Guardrails is not { } g) return;
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var use in g.Input.Concat(g.Output))
+        {
+            if (use.Settings is not { ValueKind: JsonValueKind.Object } s) continue;
+            if (s.TryGetProperty("lists", out var lists) && lists.ValueKind == JsonValueKind.Array)
+                foreach (var l in lists.EnumerateArray()) if (l.ValueKind == JsonValueKind.String) names.Add(l.GetString()!);
+            if (s.TryGetProperty("internal", out var i) && i.ValueKind == JsonValueKind.String) names.Add(i.GetString()!);
+        }
+        foreach (var name in names)
+            if (!await db.DomainLists.AnyAsync(l => l.Id == name, ct))
+                throw new RegistryException(400, "INVALID_GUARDRAILS", $"Tool {tool.Id}: domain list '{name}' is not in the registry.");
     }
 
     /// <summary>Known providers in phases they support, sane timeouts, and for the schema guardrail a schema that compiles.</summary>

@@ -14,7 +14,7 @@ namespace DecisionGateway.Decision.Engine.Tests;
 public sealed class CedarPolicyTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
-    private static readonly CedarWasm Wasm = new(); // compiling the module takes about a second: once per run
+    private static CedarWasm Wasm => TestHarness.Cedar; // compiling the module takes about a second: once per run
     private static readonly string CedarDir = Path.Combine(AppContext.BaseDirectory, "policies", "cedar");
     private static readonly (string Private, string Public) Key = BundleSignature.NewKeyPair();
 

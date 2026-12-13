@@ -11,6 +11,9 @@ public sealed class RegistryOptions
     public string AgentsPath { get; set; } = "policies/manifests/agents.json";
     public string ToolsPath { get; set; } = "policies/manifests/tools.json";
 
+    /// <summary>Shared domain lists (P3.2); optional.</summary>
+    public string DomainsPath { get; set; } = "policies/manifests/domains.json";
+
     // ---- Http ----
     /// <summary>Registry service base URL, e.g. <c>http://registry:8080</c>.</summary>
     public string Url { get; set; } = "http://localhost:5500";

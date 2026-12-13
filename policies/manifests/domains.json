@@ -1,0 +1,7 @@
+[
+  {
+    "name": "internal",
+    "description": "Company domains: recipients and URLs here stay inside the company. Used by the egress and PII guardrails (P3.2).",
+    "domains": [ "contoso.com" ]
+  }
+]

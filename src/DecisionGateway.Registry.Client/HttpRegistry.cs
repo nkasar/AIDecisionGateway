@@ -48,9 +48,20 @@ public sealed class HttpRegistry(
 
     public async ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default) => (await IndexAsync(ct)).ToolList;
 
+    public async ValueTask<DomainList?> GetDomainListAsync(string name, CancellationToken ct = default) =>
+        (await IndexAsync(ct)).DomainLists.GetValueOrDefault(name);
+
     private async ValueTask<SnapshotIndex> IndexAsync(CancellationToken ct)
     {
-        if (_loaded || clock.GetUtcNow() - _lastAttempt < TimeSpan.FromSeconds(1)) return _index;
+        if (_loaded) return _index;
+        if (_refreshGate.CurrentCount == 0)
+        {
+            // A first fetch is in flight (the poller's, at startup): wait for it rather than answer from an empty index.
+            await _refreshGate.WaitAsync(ct);
+            _refreshGate.Release();
+            return _index;
+        }
+        if (clock.GetUtcNow() - _lastAttempt < TimeSpan.FromSeconds(1)) return _index;
         // Not loaded yet (startup, or the registry was down from the start): try now, at most once a second.
         try { await RefreshAsync(ct); } catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
         return _index;
@@ -77,7 +88,7 @@ public sealed class HttpRegistry(
                 var snapshot = await resp.Content.ReadFromJsonAsync<RegistrySnapshot>(JsonFileRegistry.Json, ct)
                                ?? throw new HttpRequestException("Registry service returned an empty snapshot.");
                 var previous = _index.Revision;
-                _index = new SnapshotIndex(snapshot.Revision, snapshot.Agents, snapshot.Tools);
+                _index = new SnapshotIndex(snapshot.Revision, snapshot.Agents, snapshot.Tools, snapshot.DomainLists);
                 _loaded = true;
                 Succeeded();
                 if (previous == snapshot.Revision) return false;

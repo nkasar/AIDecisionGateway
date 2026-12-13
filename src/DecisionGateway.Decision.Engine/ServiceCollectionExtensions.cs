@@ -19,6 +19,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IDecisionStage, Guardrails.GuardrailsStage>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IGuardrailProvider, Guardrails.SchemaGuardrail>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IGuardrailProvider, Guardrails.SecretsGuardrail>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IGuardrailProvider, Guardrails.EgressGuardrail>());
         services.AddHostedService<Guardrails.GuardrailWarmup>();
         services.AddSingleton<IDecisionStage, StepUpStage>();
         services.AddSingleton<IDecisionStage, BudgetStage>();
@@ -45,6 +46,7 @@ public static class ServiceCollectionExtensions
             }, "Gateway:Policy:BusinessHours needs a time zone this machine knows (UTC needs no time-zone data) and 0 <= Start < End <= 24.")
             .ValidateOnStart();
         services.AddSingleton<IDecisionStage, PolicyStage>();
+        services.AddSingleton<Guardrails.PolicyDecidesGuardrailFlags>();
         return services;
     }
 }

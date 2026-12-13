@@ -97,13 +97,21 @@ public sealed class GatewayStack : IAsyncLifetime
                 // People in the admin portal: Keycloak tokens (P2.5).
                 ["Gateway:Auth:Users:Issuer"] = RealmUrl,
                 ["Gateway:Auth:Users:MetadataAddress"] = RealmUrl + "/.well-known/openid-configuration",
-                ["Gateway:Auth:Users:RequireHttpsMetadata"] = "false"
+                ["Gateway:Auth:Users:RequireHttpsMetadata"] = "false",
+                // Content guardrails (P3.2): stand-ins that find nothing (the engine tests cover what they find).
+                ["Gateway:Guardrails:InjectionUrl"] = "http://guardrails-ml.test",
+                ["Gateway:Guardrails:PresidioUrl"] = "http://presidio.test"
             }));
             // The PDP reaches the in-process STS for its discovery document and signing keys (Keycloak is a real container).
-            b.ConfigureTestServices(s => s.ConfigureAll<JwtBearerOptions>(o =>
+            b.ConfigureTestServices(s =>
             {
-                if (!o.MetadataAddress.StartsWith(RealmUrl, StringComparison.Ordinal)) o.BackchannelHttpHandler = stsHandler;
-            }));
+                s.ConfigureAll<JwtBearerOptions>(o =>
+                {
+                    if (!o.MetadataAddress.StartsWith(RealmUrl, StringComparison.Ordinal)) o.BackchannelHttpHandler = stsHandler;
+                });
+                s.AddHttpClient<DecisionGateway.Infrastructure.Guardrails.InjectionGuardrail>().ConfigurePrimaryHttpMessageHandler(() => new CleanContent());
+                s.AddHttpClient<DecisionGateway.Infrastructure.Guardrails.PiiGuardrail>().ConfigurePrimaryHttpMessageHandler(() => new CleanContent());
+            });
         });
         _ = Pdp.Server;   // start the host: the OpenFGA bootstrapper writes the model, seed tuples and grants
 
@@ -258,3 +266,19 @@ public sealed class GatewayStack : IAsyncLifetime
         if (_openFga is not null) await _openFga.DisposeAsync();
     }
 }
+
+/// <summary>Plays the injection classifier and Presidio, finding nothing.</summary>
+internal sealed class CleanContent : HttpMessageHandler
+{
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        object result = new List<object>();   // Presidio: no entities
+        if (request.RequestUri!.AbsolutePath == "/v1/injection")
+        {
+            using var body = System.Text.Json.JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            result = new { model = "clean@test", results = body.RootElement.GetProperty("texts").EnumerateArray().Select(_ => new { score = 0.01, tokens = 8 }).ToArray() };
+        }
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = System.Net.Http.Json.JsonContent.Create(result) };
+    }
+}
+

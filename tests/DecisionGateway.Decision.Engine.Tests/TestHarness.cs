@@ -70,9 +70,32 @@ public sealed class TestHarness
     /// <summary>Business hours for the Policy stage. Default: always open, so tests don't depend on the clock.</summary>
     public BusinessHoursOptions Hours { get; init; } = new() { Start = 0, End = 24, Days = Enum.GetValues<DayOfWeek>() };
 
-    /// <summary>Guardrail providers (P3.1). Default: the built-in schema and secrets checks.</summary>
-    public IReadOnlyList<IGuardrailProvider> GuardrailProviders { get; init; } =
-        [new SchemaGuardrail(), new SecretsGuardrail()];
+    /// <summary>
+    /// Guardrail providers. Default: the built-in schema, secrets and egress checks, and the injection and PII
+    /// providers talking to <see cref="ContentServices"/> instead of the classifier and Presidio.
+    /// </summary>
+    public IReadOnlyList<IGuardrailProvider>? GuardrailProviders { get; init; }
+
+    /// <summary>One Cedar runtime for the whole run: compiling the module takes about a second of CPU.</summary>
+    public static DecisionGateway.Policy.CedarWasm Cedar => LazyCedar.Value;
+    private static readonly Lazy<DecisionGateway.Policy.CedarWasm> LazyCedar = new(() => new DecisionGateway.Policy.CedarWasm());
+
+    /// <summary>Stand-ins for the injection classifier and Presidio (P3.2).</summary>
+    public FakeContentServices ContentServices { get; } = new();
+
+    private IReadOnlyList<IGuardrailProvider> Providers()
+    {
+        IReadOnlyList<IGuardrailProvider> providers = GuardrailProviders ??
+        [
+            new SchemaGuardrail(), new SecretsGuardrail(), new EgressGuardrail(Registry),
+            new DecisionGateway.Infrastructure.Guardrails.InjectionGuardrail(ContentServices.Client()),
+            new DecisionGateway.Infrastructure.Guardrails.PiiGuardrail(ContentServices.Client(), Registry)
+        ];
+        // As the decision service does at start-up: compile the tools' schemas outside any call's time budget.
+        new GuardrailWarmup(providers, Registry, Microsoft.Extensions.Logging.Abstractions.NullLogger<GuardrailWarmup>.Instance)
+            .StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+        return providers;
+    }
 
     public DecisionEngine Engine => new(
         [
@@ -82,7 +105,7 @@ public sealed class TestHarness
             new ScopeStage(),
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
-            new GuardrailsStage(GuardrailProviders, Metrics),
+            new GuardrailsStage(Providers(), Metrics, policy: Policy is not null ? new PolicyDecidesGuardrailFlags() : null),
             .. (Policy is not null ? new IDecisionStage[] { new PolicyStage(Policy, Microsoft.Extensions.Options.Options.Create(Hours), Metrics) } : []),
             .. (StepUp ? new IDecisionStage[] { new StepUpStage() } : []),
             new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),
@@ -97,7 +120,8 @@ public sealed class TestHarness
         var dir = Path.Combine(AppContext.BaseDirectory, "policies", "manifests");
         var agents = JsonSerializer.Deserialize<List<AgentDescriptor>>(File.ReadAllText(Path.Combine(dir, "agents.json")), Json)!;
         var tools = JsonSerializer.Deserialize<List<ToolDescriptor>>(File.ReadAllText(Path.Combine(dir, "tools.json")), Json)!;
-        return new JsonFileRegistry(agents.Select(agent ?? (a => a)), tools.Select(tool ?? (t => t)));
+        var domains = JsonSerializer.Deserialize<List<DomainList>>(File.ReadAllText(Path.Combine(dir, "domains.json")), Json)!;
+        return new JsonFileRegistry(agents.Select(agent ?? (a => a)), tools.Select(tool ?? (t => t)), domains);
     }
 
     /// <summary>The key thumbprint test tokens are bound to (agents of tier 2 and up need DPoP-bound tokens, P2.8).</summary>
@@ -115,3 +139,55 @@ public sealed class TestHarness
         Arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(JsonSerializer.Serialize(args))!
     };
 }
+
+/// <summary>
+/// Plays the injection classifier (<c>POST /v1/injection</c>) and Presidio's analyzer (<c>POST /analyze</c>) for
+/// tests: injection is any text with "ignore" + "instructions"; PII is 16-digit card numbers and US SSNs.
+/// </summary>
+public sealed class FakeContentServices : HttpMessageHandler
+{
+    public int InjectionCalls, PresidioCalls;
+    public TimeSpan Delay { get; set; }
+    public bool Down { get; set; }
+
+    public HttpClient Client() => new(this, disposeHandler: false) { BaseAddress = new Uri("http://content.test/") };
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        if (Delay > TimeSpan.Zero) await Task.Delay(Delay, ct);
+        if (Down) return new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable);
+        using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+        object result;
+        if (request.RequestUri!.AbsolutePath == "/v1/injection")
+        {
+            Interlocked.Increment(ref InjectionCalls);
+            var max = body.RootElement.GetProperty("maxTokens").GetInt32();
+            result = new
+            {
+                model = "fake-injection@test",
+                results = body.RootElement.GetProperty("texts").EnumerateArray().Select(t =>
+                {
+                    var text = t.GetString()!;
+                    var tokens = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length + 2;
+                    var lower = text.ToLowerInvariant();
+                    double? score = tokens > max ? null : lower.Contains("ignore") && lower.Contains("instructions") ? 0.99999 : 0.01;
+                    return new { score, tokens };
+                }).ToArray()
+            };
+        }
+        else
+        {
+            Interlocked.Increment(ref PresidioCalls);
+            var text = body.RootElement.GetProperty("text").GetString()!;
+            var wanted = body.RootElement.GetProperty("entities").EnumerateArray().Select(e => e.GetString()).ToHashSet();
+            var hits = new List<object>();
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"\b(?:\d[ -]?){15}\d\b"))
+                if (wanted.Contains("CREDIT_CARD")) hits.Add(new { entity_type = "CREDIT_CARD", start = m.Index, end = m.Index + m.Length, score = 1.0 });
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"\b\d{3}-\d{2}-\d{4}\b"))
+                if (wanted.Contains("US_SSN")) hits.Add(new { entity_type = "US_SSN", start = m.Index, end = m.Index + m.Length, score = 0.85 });
+            result = hits;
+        }
+        return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = System.Net.Http.Json.JsonContent.Create(result) };
+    }
+}
+

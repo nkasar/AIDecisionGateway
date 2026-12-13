@@ -8,8 +8,9 @@ internal sealed class SnapshotIndex
 {
     public static readonly SnapshotIndex Empty = new("", [], []);
 
-    public SnapshotIndex(string revision, IEnumerable<AgentDescriptor> agents, IEnumerable<ToolDescriptor> tools)
+    public SnapshotIndex(string revision, IEnumerable<AgentDescriptor> agents, IEnumerable<ToolDescriptor> tools, IEnumerable<DomainList>? domainLists = null)
     {
+        DomainLists = (domainLists ?? []).ToFrozenDictionary(l => l.Name, StringComparer.Ordinal);
         Revision = revision;
         Agents = agents.ToFrozenDictionary(a => a.Id, StringComparer.Ordinal);
         Tools = tools.ToFrozenDictionary(t => t.Id, StringComparer.Ordinal);
@@ -22,4 +23,5 @@ internal sealed class SnapshotIndex
     public FrozenDictionary<string, ToolDescriptor> Tools { get; }
     public IReadOnlyList<AgentDescriptor> AgentList { get; }
     public IReadOnlyList<ToolDescriptor> ToolList { get; }
+    public FrozenDictionary<string, DomainList> DomainLists { get; }
 }

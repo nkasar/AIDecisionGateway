@@ -55,11 +55,23 @@ public static class GuardrailProviders
     /// <summary>Keys, tokens and private keys in text arguments (gitleaks-style rules plus an entropy check).</summary>
     public const string Secrets = "secrets";
 
+    /// <summary>Prompt injection in text (an offline classifier, ADR 0009). Flags, never blocks.</summary>
+    public const string Injection = "injection";
+
+    /// <summary>Personal data in text (Presidio, ADR 0010); settings choose entities and when to block.</summary>
+    public const string Pii = "pii";
+
+    /// <summary>Recipient and URL arguments against shared domain lists (settings: <c>lists</c>, <c>onViolation</c>).</summary>
+    public const string Egress = "egress";
+
     /// <summary>The providers the gateway ships and where each can run. The registry refuses manifests that name any other.</summary>
     public static readonly IReadOnlyDictionary<string, GuardrailPhase> Known = new Dictionary<string, GuardrailPhase>(StringComparer.Ordinal)
     {
         [Schema] = GuardrailPhase.Input,
-        [Secrets] = GuardrailPhase.Both
+        [Secrets] = GuardrailPhase.Both,
+        [Injection] = GuardrailPhase.Both,
+        [Pii] = GuardrailPhase.Both,
+        [Egress] = GuardrailPhase.Input
     };
 
     /// <summary>Default time a provider gets per call (doc 07 §8).</summary>
@@ -90,12 +102,51 @@ public static class GuardrailProviders
 }
 
 /// <summary>What a provider is given: the call, the tool's tier and the arguments it should look at.</summary>
+/// <param name="Content">The arguments the provider should check (<see cref="GuardrailUse.Arguments"/>, or all).</param>
+/// <param name="Arguments">All the call's arguments, for context, e.g. the recipient when the PII check looks at the body.</param>
 public sealed record GuardrailInput(
     string Tool,
     int RiskTier,
     GuardrailPhase Phase,
     IReadOnlyDictionary<string, JsonElement> Content,
-    GuardrailUse Use);
+    GuardrailUse Use,
+    IReadOnlyDictionary<string, JsonElement>? Arguments = null)
+{
+    public IReadOnlyDictionary<string, JsonElement> AllArguments => Arguments ?? Content;
+
+    /// <summary>A setting from <see cref="GuardrailUse.Settings"/>, or undefined.</summary>
+    public JsonElement Setting(string name) =>
+        Use.Settings is { ValueKind: JsonValueKind.Object } s && s.TryGetProperty(name, out var v) ? v : default;
+
+    /// <summary>A string-array setting; empty when unset.</summary>
+    public string[] Strings(string name) => Setting(name) is { ValueKind: JsonValueKind.Array } a
+        ? [.. a.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!)]
+        : [];
+
+    /// <summary>Every string in <see cref="Content"/>, nested ones included, with its JSON pointer.</summary>
+    public IEnumerable<(string Location, string Text)> Texts()
+    {
+        foreach (var (name, value) in Content)
+            foreach (var t in Walk(value, "/" + name.Replace("~", "~0").Replace("/", "~1"))) yield return t;
+
+        static IEnumerable<(string, string)> Walk(JsonElement e, string at)
+        {
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.String: yield return (at, e.GetString()!); break;
+                case JsonValueKind.Object:
+                    foreach (var p in e.EnumerateObject())
+                        foreach (var t in Walk(p.Value, at + "/" + p.Name.Replace("~", "~0").Replace("/", "~1"))) yield return t;
+                    break;
+                case JsonValueKind.Array:
+                    var i = 0;
+                    foreach (var item in e.EnumerateArray())
+                        foreach (var t in Walk(item, $"{at}/{i++}")) yield return t;
+                    break;
+            }
+        }
+    }
+}
 
 /// <summary>
 /// One thing a provider found. <see cref="Location"/> is a JSON pointer into the arguments (<c>/body</c>) and the span is
@@ -123,6 +174,15 @@ public interface IGuardrailProvider
     GuardrailPhase Phases { get; }
 
     ValueTask<GuardrailResult> EvaluateAsync(GuardrailInput input, CancellationToken ct);
+}
+
+/// <summary>
+/// A provider with a first-use cost (a connection to open, a model to load) that it can pay at start-up, so the
+/// first calls after a deployment don't run out of their time budget.
+/// </summary>
+public interface IGuardrailWarmup
+{
+    Task WarmUpAsync(CancellationToken ct);
 }
 
 /// <summary>One provider's verdict on one call, as recorded in the audit and used by policy.</summary>

@@ -36,6 +36,7 @@ public sealed class PolicyTests
     [Theory]
     [InlineData("agents.schema.json", "agents.json")]
     [InlineData("tools.schema.json", "tools.json")]
+    [InlineData("domains.schema.json", "domains.json")]
     public void Shipped_manifests_match_their_schema(string schema, string manifest)
     {
         Assert.Empty(SchemaErrors(schema, Policy("manifests", manifest)));

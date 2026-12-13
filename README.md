@@ -4,7 +4,7 @@ A gateway that decides, for every tool call an AI agent makes, whether the call 
 
 - **Who is calling:** the agent, the user it acts for (OAuth token exchange, RFC 8693), and every agent in an agent-to-agent chain.
 - **May they:** the agent and tool are registered and approved, the agent's tier covers the tool, the scopes match, and OpenFGA relationships hold for the agent, the user (with consent) and the resource.
-- **Should they, right now:** argument rules, content guardrails (schema, secrets), rate, quota, cost and run limits, loop detection, and a person's approval for risky calls.
+- **Should they, right now:** argument rules, content guardrails (schema, secrets, prompt injection, PII, egress), rate, quota, cost and run limits, loop detection, and a person's approval for risky calls.
 - **What happened:** every decision is audited in a hash-chained log and traced end to end with OpenTelemetry.
 
 The plan and design documents are in `..\Plan`; architecture decisions are in `docs/adr`.
@@ -26,6 +26,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.6 Consent Center | Users allow each agent per tool (standing, until a date, or for one task), see and revoke it in the portal; a call without consent asks for it; revoking an agent also stops its tokens | Done |
 | 2 | P2.8 DPoP | Agent tokens bound to a key the agent holds (RFC 9449): the STS binds tokens to the proof key and requires it for agents of risk tier 2 and up; every enforcement point checks a fresh proof per request, so a captured token or proof can't be replayed; the SDK does it automatically | Done |
 | 3 | P3.1 Guardrails (input) | Content checks on the arguments before a call: providers run in parallel within a time budget; a JSON Schema check and a secrets check (gitleaks-style rules plus entropy) built in; block, flag to policy (flagged tier-2+ calls need approval), or watch in shadow mode; every verdict audited with its provider version | Done |
+| 3 | P3.2 Content guardrails | Prompt injection (an offline DeBERTa classifier in its own service, flags only, short texts inline), PII (Presidio analyzer; blocks chosen entities sent outside), egress (recipients and URLs against shared domain lists kept in the registry); `email.send` moves from a domain argument rule to these | Done |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -107,6 +108,8 @@ Expected last line: `All 57 agent scenarios behaved as expected.`
 | Mailpit: emails the stack sends, such as approval requests (development only) | http://localhost:8025 |
 | Mock authenticator: the users' phones. Confirm or decline what agents ask, and read each user's sign-in code (development only) | http://localhost:5800 |
 | Agent and tool registry API | http://localhost:5500 (OpenAPI: `/openapi/v1.json`) |
+| Prompt-injection classifier (`POST /v1/injection`; the first build downloads the pinned model, about 740 MB) | http://localhost:5900 |
+| Presidio analyzer (PII; `POST /analyze`) | http://localhost:5901 |
 | Approval service API (approvers' inbox, grant keys) | http://localhost:5700 (OpenAPI: `/openapi/v1.json`) |
 | Gateway STS | http://localhost:5100 |
 | Keycloak (users alice/bob/carol, passwords `dev-only-<name>`, each with a seeded TOTP authenticator; admin console `admin` / `dev-only-admin`) | http://localhost:8081 |
@@ -464,7 +467,21 @@ the `Guardrails` stage runs them on the arguments after the argument rules and b
 - Metrics: `gateway.guardrail.verdicts` (provider, verdict, mode, tool), `gateway.guardrail.duration`, `gateway.guardrail.would_block`.
 - The registry refuses unknown providers, a provider in a phase it can't check, and schemas that don't compile. Removing a guardrail, relaxing it to Shadow, checking fewer arguments or changing its settings sends the tool back for review.
 
-In the test data, `email.send` and `tickets.create` have a schema and the secrets check; `kb.search` runs the secrets check in shadow mode. `output` checks are accepted in manifests but not run yet: the enforcement points will run them on results (P3.4). Prompt-injection and PII detection come in P3.2 and P3.3 (see `spikes/guardrails`).
+### Content providers (P3.2)
+
+| Provider | Settings | What it does |
+|---|---|---|
+| `injection` | `threshold` (0.5), `maxTokens` (64) | Scores each text with `protectai/deberta-v3-base-prompt-injection-v2` (ONNX, pinned revision and SHA-256) in the `guardrails-ml` service. Flags only, never blocks (ADR 0009): a score is not proof. Texts longer than `maxTokens` are not scored inline (finding `injection.deferred`); they are scanned after the response from P3.3. It also scores some ordinary instructions highly ("Please charge card … for invoice INV-42" 0.99; "the db password: …" 1.0), which is why it only flags. Short texts with numbers are noisy at 0.5, so the shipped tier-2/3 tools use 0.999 (ADR 0009 addendum has the measurements). |
+| `pii` | `entities`, `threshold` (0.4), `block`, `recipients`, `internal` | Presidio's analyzer (ADR 0010). Any entity found flags. An entity in `block` blocks when the argument named by `recipients` holds an address outside the domain list `internal` (or there is no such argument). Findings are `pii.<ENTITY>` with the place, never the value. |
+| `egress` | `lists`, `allow`, `onViolation` (`Flag`/`Block`) | Every recipient or URL in the arguments must be in one of the named domain lists or `allow`. A domain covers its subdomains; names are compared lower-case in IDN ASCII, so a look-alike is a different host. In `Ann <ann@contoso.com>` only the bracketed address counts; elsewhere every word does, so nothing hides behind a display name. |
+
+The `injection` and `pii` providers are registered only when `Gateway:Guardrails:InjectionUrl` / `PresidioUrl` are set (compose and the AppHost set both). A tool that names a provider the decision service doesn't have, or a service that is down or slow, fails closed from tier 2 (`GUARDRAIL.UNAVAILABLE`).
+
+**Domain lists** are shared by the registry: `policies/manifests/domains.json` (schema `policies/schemas/domains.schema.json`), seeded on first start and changed only by GitOps apply (`"domainLists"` in `manifests:apply`; the pull request is the review). They travel in the registry snapshot. The registry refuses entries that aren't domains and tools that name a list it doesn't have.
+
+When no Cedar policy stage runs (for example tests and embedders without policies), the Guardrails stage itself asks for approval on enforced flags for tier-2 and tier-3 tools (`GUARDRAIL.FLAGGED`).
+
+In the test data, `email.send` has a schema, the secrets check, egress on `to` (list `internal`: contoso.com), PII on `subject` and `body` (card numbers, SSNs and IBANs blocked when sent outside) and injection on `subject` and `body`; this replaces its old `emailDomain` argument rule. `tickets.create` adds injection on `title` and `description`; `kb.search` runs secrets and injection in shadow mode. `output` checks are accepted in manifests but not run yet: the enforcement points will run them on results (P3.4).
 
 ## Consent Center
 
@@ -626,7 +643,7 @@ The first two use the [GitHub CLI](https://cli.github.com) (`gh auth login` once
 | `invoices.get` | 1 | `can_read` on the invoice |
 | `tickets.create` | 2 | `can_create_ticket` on the queue; queue must be support or finance |
 | `payments.pay` | 3 | `can_pay` on the invoice, up to the approver's limit; approval over 1,000; hard maximum 25,000 |
-| `email.send` | 3 | approval for recipients outside contoso.com |
+| `email.send` | 3 | approval for recipients outside contoso.com (egress guardrail), card numbers sent outside blocked, injected instructions held for approval |
 | `analytics.query` | 1 | **shadow mode**: no grants yet, so every call would be denied; calls go through and the audit records `shadowDecision: Deny` |
 
 Step-up: `payments.pay` and `email.send` (tier 3) need an MFA sign-in from the last 10 minutes.

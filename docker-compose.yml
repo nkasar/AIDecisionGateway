@@ -244,6 +244,10 @@ services:
       Gateway__Approvals__TokenUrl: http://sts:8080/connect/token
       Gateway__Approvals__ClientId: pdp
       Gateway__Approvals__ClientSecret: dev-only-pdp-secret   # throwaway test value
+      # Content guardrails (P3.2): the injection classifier and Presidio. A tool that uses one that isn't up yet is
+      # refused from tier 2 (GUARDRAIL.UNAVAILABLE), so the decision service waits for both to be healthy.
+      Gateway__Guardrails__InjectionUrl: http://guardrails-ml:8080
+      Gateway__Guardrails__PresidioUrl: http://presidio-analyzer:3000
     ports:
       - "5200:8080"
     depends_on:
@@ -257,6 +261,44 @@ services:
         condition: service_started
       approvals:
         condition: service_started
+      guardrails-ml:
+        condition: service_healthy
+      presidio-analyzer:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Prompt-injection classifier for the injection guardrail (P3.2, ADR 0009). The image downloads the pinned model
+  # (about 740 MB) when it is built and holds it in memory (about 0.9 GB).
+  guardrails-ml:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.Guardrails.Classifier/Dockerfile
+    image: decision-gateway/guardrails-ml:dev
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: guardrails-ml
+      Classifier__Threads: "4"
+    ports:
+      - "5900:8080"   # POST /v1/injection, for trying it out
+    healthcheck:
+      test: [ "CMD", "dotnet", "DecisionGateway.Guardrails.Classifier.dll", "--health-probe" ]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  # Presidio analyzer for the PII guardrail (P3.2, ADR 0010), pinned by digest. About 1.5 GB of memory (spaCy model).
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer@sha256:286e3fa7f3a7426e775e8564fe1870f1ba8f999d3ab8bbb8cc46a44355d9d6e9
+    ports:
+      - "5901:3000"   # POST /analyze, for trying it out
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health', timeout=3)" ]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 15s
     restart: unless-stopped
 
   proxy:

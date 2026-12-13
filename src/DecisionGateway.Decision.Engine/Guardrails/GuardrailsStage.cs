@@ -17,11 +17,14 @@ namespace DecisionGateway.Decision.Engine.Guardrails;
 /// <c>GUARDRAIL.UNAVAILABLE</c> and is noted for lower tiers (doc 07 §8: fail closed from tier 2).</item>
 /// <item>Shadow providers run and are recorded and counted ("would block") but change nothing.</item>
 /// </list>
+/// Without a Policy stage (no Cedar bundle configured) nothing would act on a flag, so this stage asks for approval
+/// itself for flagged tier-2+ calls (<c>GUARDRAIL.FLAGGED</c>), as the starter policy would.
 /// </summary>
 public sealed class GuardrailsStage(
     IEnumerable<IGuardrailProvider> providers,
     DecisionMetrics? metrics = null,
-    ILogger<GuardrailsStage>? logger = null) : IDecisionStage
+    ILogger<GuardrailsStage>? logger = null,
+    PolicyDecidesGuardrailFlags? policy = null) : IDecisionStage
 {
     public const int FailClosedFromTier = 2;
 
@@ -56,6 +59,12 @@ public sealed class GuardrailsStage(
         var notes = new List<string>();
         var flagged = traces.Where(t => t is { Mode: GuardrailMode.Enforce, Verdict: GuardrailVerdict.Flag }).Select(t => t.Provider).ToList();
         if (flagged.Count > 0) notes.Add("flagged by " + string.Join(", ", flagged));
+        if (flagged.Count > 0 && policy is null && tool.RiskTier >= FailClosedFromTier)
+        {
+            var kinds = traces.Where(t => flagged.Contains(t.Provider)).SelectMany(t => t.Findings).Select(f => f.Kind).Distinct().Take(5);
+            return new StageResult.EscalateResult(DecisionOutcome.RequireApproval, new Reason("GUARDRAIL.FLAGGED",
+                $"The {string.Join(", ", flagged)} guardrail flagged the arguments ({string.Join(", ", kinds)}); tier-{FailClosedFromTier}+ calls need a person's approval."));
+        }
         var unavailable = traces.Where(t => t is { Mode: GuardrailMode.Enforce, Error: not null }).Select(t => t.Provider).ToList();
         if (unavailable.Count > 0) notes.Add("not checked (fail open below tier 2): " + string.Join(", ", unavailable));
         var wouldBlock = traces.Where(t => t is { Mode: GuardrailMode.Shadow, Verdict: GuardrailVerdict.Block }).Select(t => t.Provider).ToList();
@@ -85,7 +94,7 @@ public sealed class GuardrailsStage(
         var content = use.Arguments.Length == 0
             ? arguments
             : use.Arguments.Where(arguments.ContainsKey).ToDictionary(a => a, a => arguments[a], StringComparer.Ordinal);
-        var input = new GuardrailInput(tool.Id, tool.RiskTier, GuardrailPhase.Input, content, use);
+        var input = new GuardrailInput(tool.Id, tool.RiskTier, GuardrailPhase.Input, content, use, arguments);
         var timeout = TimeSpan.FromMilliseconds(use.TimeoutMs ?? GuardrailProviders.DefaultTimeoutMs);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -107,3 +116,6 @@ public sealed class GuardrailsStage(
         }
     }
 }
+
+/// <summary>Registered with the Policy stage: Cedar policy, not the Guardrails stage, decides what a flag leads to.</summary>
+public sealed class PolicyDecidesGuardrailFlags;

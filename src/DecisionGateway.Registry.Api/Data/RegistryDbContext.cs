@@ -51,6 +51,22 @@ public sealed class ToolRow : IRegistryItem
     public DateTimeOffset UpdatedAt { get; set; }
 }
 
+/// <summary>
+/// A shared domain list (P3.2), e.g. <c>internal</c>. Changed only by GitOps apply; always in force (no review state:
+/// the pull request that changes domains.json is the review).
+/// </summary>
+public sealed class DomainListRow : IRegistryItem
+{
+    public string Id { get; set; } = "";
+    public string Description { get; set; } = "";
+
+    /// <summary>The domains as a JSON array.</summary>
+    public string Domains { get; set; } = "[]";
+    public LifecycleStatus Status { get; set; } = LifecycleStatus.Approved;
+    public int CurrentVersion { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
 /// <summary>One version of an agent or tool manifest. Append-only.</summary>
 public sealed class VersionRow
 {
@@ -105,6 +121,7 @@ public sealed class RegistryDbContext(DbContextOptions<RegistryDbContext> option
     public DbSet<VersionRow> Versions => Set<VersionRow>();
     public DbSet<GrantRow> Grants => Set<GrantRow>();
     public DbSet<EventRow> Events => Set<EventRow>();
+    public DbSet<DomainListRow> DomainLists => Set<DomainListRow>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -125,6 +142,13 @@ public sealed class RegistryDbContext(DbContextOptions<RegistryDbContext> option
             e.Property(x => x.Status).HasConversion<string>();
             e.Property(x => x.Enforcement).HasConversion<string>();
             e.Property(x => x.Manifest).HasColumnType("jsonb");
+        });
+        b.Entity<DomainListRow>(e =>
+        {
+            e.ToTable("domain_lists");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Status).HasConversion<string>();
+            e.Property(x => x.Domains).HasColumnType("jsonb");
         });
         b.Entity<VersionRow>(e =>
         {
