@@ -19,6 +19,9 @@ public sealed class DecisionMetrics
     private readonly Counter<long> _budgetRefused;
     private readonly Counter<long> _budgetSoftLimit;
     private readonly Counter<long> _policyWouldDeny;
+    private readonly Counter<long> _guardrailVerdicts;
+    private readonly Counter<long> _guardrailWouldBlock;
+    private readonly Histogram<double> _guardrailDuration;
 
     public DecisionMetrics(IMeterFactory meters)
     {
@@ -37,6 +40,13 @@ public sealed class DecisionMetrics
             "Calls refused by a rate, quota, cost, run or loop limit, by code, tool and agent.");
         _policyWouldDeny = meter.CreateCounter<long>("gateway.policy.would_deny", "{decision}",
             "Decisions a shadow policy would have denied (P2.7), by policy, tool and agent. Watch this before enforcing a policy.");
+        _guardrailVerdicts = meter.CreateCounter<long>("gateway.guardrail.verdicts", "{verdict}",
+            "Guardrail verdicts (P3.1), by provider, verdict (pass, flag, block, or the error: timeout, error, unavailable), mode and tool.");
+        _guardrailWouldBlock = meter.CreateCounter<long>("gateway.guardrail.would_block", "{call}",
+            "Calls a guardrail in shadow mode would have blocked, by provider and tool. Watch this before enforcing it.");
+        _guardrailDuration = meter.CreateHistogram<double>("gateway.guardrail.duration", "ms",
+            "Time each guardrail provider took on one call.",
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 150, 250, 500, 1000] });
         _budgetSoftLimit = meter.CreateCounter<long>("gateway.budget.soft_limit", "{event}",
             "A limit passed 80% of its value (once per window), by code, tool and agent.");
     }
@@ -46,6 +56,19 @@ public sealed class DecisionMetrics
 
     internal void PolicyWouldDeny(string policy, ToolDescriptor tool, AgentDescriptor? agent) =>
         _policyWouldDeny.Add(1, new TagList { { "gateway.policy", policy }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });
+
+    internal void Guardrail(GuardrailTrace t, ToolDescriptor tool, AgentDescriptor? agent)
+    {
+        var verdict = t.Verdict?.ToString().ToLowerInvariant() ?? t.Error ?? "error";
+        _guardrailVerdicts.Add(1, new TagList
+        {
+            { "gateway.guardrail", t.Provider }, { "gateway.guardrail_verdict", verdict },
+            { "gateway.guardrail_mode", t.Mode.ToString() }, { "gateway.tool", tool.Id }
+        });
+        _guardrailDuration.Record(t.DurationMs, new TagList { { "gateway.guardrail", t.Provider } });
+        if (t is { Mode: GuardrailMode.Shadow, Verdict: GuardrailVerdict.Block })
+            _guardrailWouldBlock.Add(1, new TagList { { "gateway.guardrail", t.Provider }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });
+    }
 
     internal void BudgetSoftLimit(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
         _budgetSoftLimit.Add(1, new TagList { { "gateway.code", code }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });

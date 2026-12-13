@@ -34,3 +34,11 @@ when {
 @message("Autonomous agents may not read confidential or restricted data.")
 forbid (principal, action == Action::"tool.invoke", resource)
 when { principal.autonomy == "autonomous" && resource has classification && resource.classification >= 2 };
+
+// A guardrail (P3.1) found something suspicious but not certain, such as a secret-looking assignment, in the arguments
+// of a call to a tool that changes things or handles sensitive data.
+@id("guardrail-flagged")
+@advice("RequireApproval")
+@message("A content check flagged the arguments; calls to tier-2 and tier-3 tools need a person's approval.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when { context has guardrails && context.guardrails.flagged && resource.riskTier >= 2 };

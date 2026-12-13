@@ -115,6 +115,18 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
             ["withinBusinessHours"] = within
         };
         if (ctx.Principal.IsDelegated) context["user"] = ctx.Principal.Subject;
+        if (ctx.Guardrails.Count > 0)
+        {
+            // Only enforced flags count: shadow verdicts are watched, never acted on. Left out for tools without
+            // guardrails, so decisions recorded before P3.1 replay unchanged.
+            var flagged = ctx.Guardrails.Where(g => g is { Mode: GuardrailMode.Enforce, Verdict: GuardrailVerdict.Flag })
+                .Select(g => g.Provider).Distinct().Order(StringComparer.Ordinal).ToArray();
+            context["guardrails"] = new JsonObject
+            {
+                ["flagged"] = flagged.Length > 0,
+                ["providers"] = new JsonArray([.. flagged.Select(p => (JsonNode)p)])
+            };
+        }
 
         return new PolicyRequest(
             new PolicyEntity("Agent", agent.Id, agentAttrs),

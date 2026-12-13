@@ -40,6 +40,9 @@ public sealed class DecisionContext
 
     /// <summary>Set by the Budget stage when it refuses a call that could succeed later.</summary>
     public DateTimeOffset? RetryAt { get; set; }
+
+    /// <summary>Verdicts of the tool's input guardrails (P3.1), shadow ones included; written to the audit.</summary>
+    public List<GuardrailTrace> Guardrails { get; } = [];
 }
 
 public abstract record StageResult

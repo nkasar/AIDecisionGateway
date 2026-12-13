@@ -3,6 +3,10 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
   <ItemGroup>
+    <!-- The schema guardrail (P3.1). -->
+    <PackageReference Include="JsonSchema.Net" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\DecisionGateway.Abstractions\DecisionGateway.Abstractions.csproj" />
   </ItemGroup>
   <ItemGroup>

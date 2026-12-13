@@ -95,4 +95,44 @@ public sealed class RulesTests
     [InlineData(LifecycleStatus.Draft, true, LifecycleStatus.Draft)]
     public void Expanding_edits_send_live_items_back_to_review(LifecycleStatus before, bool expands, LifecycleStatus after) =>
         Assert.Equal(after, Rules.AfterEdit(before, expands));
+
+    // ---------------- guardrails (P3.1) ----------------
+
+    private static ToolDescriptor Guarded(params GuardrailUse[] input) => Tool with { Guardrails = new ToolGuardrails { Input = input } };
+
+    private static GuardrailUse Use(string provider, GuardrailMode mode = GuardrailMode.Enforce, string[]? args = null, string? settings = null) => new()
+    {
+        Provider = provider, Mode = mode, Arguments = args ?? [],
+        Settings = settings is null ? null : System.Text.Json.JsonDocument.Parse(settings).RootElement.Clone()
+    };
+
+    [Fact]
+    public void Guardrail_edits_that_check_less_need_review()
+    {
+        var both = Guarded(Use("secrets"), Use("schema", settings: """{ "schema": { "maxLength": 10 } }"""));
+
+        Assert.Equal(["input guardrail schema removed"], Rules.ToolExpansions(both, Guarded(Use("secrets"))));
+        Assert.Equal(["input guardrail secrets removed"], Rules.ToolExpansions(Guarded(Use("secrets")), Tool));
+        Assert.Equal(["input guardrail secrets relaxed to Shadow"], Rules.ToolExpansions(Guarded(Use("secrets")), Guarded(Use("secrets", GuardrailMode.Shadow))));
+        Assert.Equal(["input guardrail secrets checks fewer arguments"], Rules.ToolExpansions(Guarded(Use("secrets")), Guarded(Use("secrets", args: ["body"]))));
+        Assert.Equal(["input guardrail secrets checks fewer arguments"],
+            Rules.ToolExpansions(Guarded(Use("secrets", args: ["body", "subject"])), Guarded(Use("secrets", args: ["body"]))));
+        Assert.Equal(["input guardrail schema settings changed"],
+            Rules.ToolExpansions(both, Guarded(Use("secrets"), Use("schema", settings: """{ "schema": { "maxLength": 20 } }"""))));
+        var output = Tool with { Guardrails = new ToolGuardrails { Output = [Use("secrets")] } };
+        Assert.Equal(["output guardrail secrets removed"], Rules.ToolExpansions(output, Tool));
+    }
+
+    [Fact]
+    public void Guardrail_edits_that_check_more_do_not()
+    {
+        var one = Guarded(Use("secrets", GuardrailMode.Shadow, args: ["body"]));
+
+        Assert.Empty(Rules.ToolExpansions(Tool, one));                                                     // added
+        Assert.Empty(Rules.ToolExpansions(one, Guarded(Use("secrets", args: ["body"]))));                  // Shadow to Enforce
+        Assert.Empty(Rules.ToolExpansions(one, Guarded(Use("secrets", GuardrailMode.Shadow))));            // all arguments
+        Assert.Empty(Rules.ToolExpansions(one, Guarded(Use("secrets", GuardrailMode.Shadow, args: ["body"]), Use("schema", settings: "{}"))));
+        // Same settings written differently (key order, spacing) are the same settings.
+        Assert.Empty(Rules.ToolExpansions(Guarded(Use("schema", settings: """{"schema":{"a":1,"b":2}}""")), Guarded(Use("schema", settings: """{ "schema": { "b": 2, "a": 1 } }"""))));
+    }
 }

@@ -75,8 +75,36 @@ public static class Rules
         if (ToolLimitsLoosened(before, after)) reasons.Add("limits raised, removed or made cheaper");
         if (StepUpLoosened(StepUpPolicy.Effective(before), StepUpPolicy.Effective(after))) reasons.Add("step-up turned off, weakened or allowed an older sign-in");
         if (before.Mcp != after.Mcp) reasons.Add(before.Mcp?.Pin != after.Mcp?.Pin ? "MCP pin changed" : "MCP binding changed");
+        reasons.AddRange(GuardrailsLoosened(before.Guardrails, after.Guardrails));
         return [.. reasons];
     }
+
+    /// <summary>
+    /// Guardrail edits that check less (P3.1): a provider removed, Enforce relaxed to Shadow, fewer arguments checked,
+    /// or its settings changed (a schema can be loosened in many ways, so any change is reviewed). Adding a provider,
+    /// checking more arguments or Shadow to Enforce needs no review.
+    /// </summary>
+    internal static IEnumerable<string> GuardrailsLoosened(ToolGuardrails? before, ToolGuardrails? after)
+    {
+        foreach (var (phase, a, b) in new[] { ("input", before?.Input ?? [], after?.Input ?? []), ("output", before?.Output ?? [], after?.Output ?? []) })
+        {
+            foreach (var was in a)
+            {
+                var now = b.FirstOrDefault(u => u.Provider == was.Provider);
+                if (now is null) { yield return $"{phase} guardrail {was.Provider} removed"; continue; }
+                if (was.Mode == GuardrailMode.Enforce && now.Mode == GuardrailMode.Shadow) yield return $"{phase} guardrail {was.Provider} relaxed to Shadow";
+                // An empty list means every argument.
+                if (now.Arguments.Length > 0 && (was.Arguments.Length == 0 || was.Arguments.Except(now.Arguments).Any()))
+                    yield return $"{phase} guardrail {was.Provider} checks fewer arguments";
+                if (!SameSettings(was.Settings, now.Settings)) yield return $"{phase} guardrail {was.Provider} settings changed";
+            }
+        }
+    }
+
+    private static bool SameSettings(System.Text.Json.JsonElement? a, System.Text.Json.JsonElement? b) =>
+        a is null || a.Value.ValueKind == System.Text.Json.JsonValueKind.Undefined
+            ? b is null || b.Value.ValueKind == System.Text.Json.JsonValueKind.Undefined
+            : b is not null && System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(a.Value.GetRawText()), System.Text.Json.Nodes.JsonNode.Parse(b.Value.GetRawText()));
 
     private static bool StepUpLoosened(StepUpPolicy a, StepUpPolicy b) =>
         a.Required && (!b.Required || AuthStrength.Rank(b.Acr) < AuthStrength.Rank(a.Acr) || b.MaxAgeSeconds > a.MaxAgeSeconds);

@@ -93,6 +93,15 @@
           "loopWindowSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 }
         }
       },
+      "guardrails": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Content checks (P3.1). input: run by the decision service on the arguments before the call; output: run by the enforcement points on the result (P3.4). Removing one, relaxing it to Shadow, checking fewer arguments or changing its settings sends the tool back for review.",
+        "properties": {
+          "input": { "type": "array", "items": { "$ref": "#/$defs/guardrail" } },
+          "output": { "type": "array", "items": { "$ref": "#/$defs/guardrail" } }
+        }
+      },
       "mcp": {
         "type": "object",
         "additionalProperties": false,
@@ -111,6 +120,18 @@
     }
   },
   "$defs": {
+    "guardrail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [ "provider" ],
+      "properties": {
+        "provider": { "enum": [ "schema", "secrets" ], "description": "schema: JSON Schema of the arguments (settings.schema). secrets: keys, tokens and private keys in text." },
+        "mode": { "enum": [ "Enforce", "Shadow" ], "description": "Shadow: run, record and count (would block) without acting on it." },
+        "arguments": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/argumentName" }, "description": "Arguments to check; left out: all." },
+        "settings": { "type": "object" },
+        "timeoutMs": { "type": "integer", "minimum": 10, "maximum": 2000, "description": "Time budget per call; default 150 ms. Tier-2+ tools fail closed when it runs out." }
+      }
+    },
     "argumentName": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$" },
     "audience": { "type": "string", "pattern": "^tool:[a-z0-9-]+$" }
   }

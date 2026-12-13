@@ -10,7 +10,10 @@
     "requiredArguments": [ "query" ],
     "argumentRules": [
       { "argument": "query", "type": "string", "onViolation": "Deny" }
-    ]
+    ],
+    "guardrails": {
+      "input": [ { "provider": "secrets", "mode": "Shadow" } ]
+    }
   },
   {
     "id": "invoices.get",
@@ -37,6 +40,18 @@
       { "argument": "queue", "type": "string", "allowed": [ "support", "finance" ], "onViolation": "Deny" },
       { "argument": "title", "type": "string", "onViolation": "Deny" }
     ],
+    "guardrails": {
+      "input": [
+        { "provider": "schema", "settings": { "schema": {
+          "type": "object", "required": [ "queue", "title" ],
+          "properties": {
+            "queue": { "type": "string" },
+            "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "description": { "type": "string", "maxLength": 4000 }
+          } } } },
+        { "provider": "secrets" }
+      ]
+    },
     "http": { "cluster": "tickets-api", "method": "POST", "path": "/queues/{queue}/tickets", "audience": "tool:tickets-api" }
   },
   {
@@ -77,6 +92,18 @@
     ],
     "approval": { "approvers": [ "role:gateway.approver" ], "expiresAfterMinutes": 60 },
     "limits": { "ratePerMinute": 60, "costUsd": 0.05, "loopMaxRepeats": 3, "loopWindowSeconds": 60 },
+    "guardrails": {
+      "input": [
+        { "provider": "schema", "settings": { "schema": {
+          "type": "object", "required": [ "to", "subject" ], "additionalProperties": false,
+          "properties": {
+            "to": { "type": "string", "maxLength": 254 },
+            "subject": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "body": { "type": "string", "maxLength": 20000 }
+          } } } },
+        { "provider": "secrets" }
+      ]
+    },
     "mcp": { "server": "email-mcp", "tool": "send_email", "audience": "tool:email-mcp", "pin": "sha256:2eb52e95450ced9f8eb06fd97ba8af709a2098f0985c09c36ee189c8406d1105" }
   },
   {

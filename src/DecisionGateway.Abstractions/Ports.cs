@@ -94,6 +94,10 @@ public sealed record AuditRecord
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public PolicyTrace? Policy { get; init; }
 
+    /// <summary>Each guardrail provider's verdict (P3.1), with its version. Null when the tool has none.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<GuardrailTrace>? Guardrails { get; init; }
+
     public string PrevHash { get; init; } = "";
     public string Hash { get; init; } = "";
 }

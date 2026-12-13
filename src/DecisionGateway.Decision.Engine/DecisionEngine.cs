@@ -289,7 +289,8 @@ public sealed class DecisionEngine(
             ShadowDecision = response.ShadowDecision,
             EnforcementPoint = enforcementPoint,
             ApprovalId = response.ApprovalId ?? ctx.Approval?.ApprovalId,
-            Policy = ctx.Policy
+            Policy = ctx.Policy,
+            Guardrails = ctx.Guardrails.Count > 0 ? ctx.Guardrails : null
         };
 
         try

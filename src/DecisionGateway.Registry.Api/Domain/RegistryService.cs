@@ -518,6 +518,30 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
             throw new RegistryException(400, "INVALID_LIMITS", "limits can't be negative (0 means no limit).");
         if (tool.StepUp is { Required: true } s && (AuthStrength.Rank(s.Acr) == 0 || s.MaxAgeSeconds is < 30 or > 86400))
             throw new RegistryException(400, "INVALID_STEP_UP", "stepUp.acr must be pwd or mfa, and maxAgeSeconds 30 to 86400.");
+        if (tool.Guardrails is { } g) CheckGuardrails(g);
+    }
+
+    /// <summary>Known providers in phases they support, sane timeouts, and for the schema guardrail a schema that compiles.</summary>
+    private static void CheckGuardrails(ToolGuardrails g)
+    {
+        if (GuardrailProviders.Problems(g).FirstOrDefault() is { } problem)
+            throw new RegistryException(400, "INVALID_GUARDRAILS", problem + ".");
+        foreach (var use in g.Input.Where(u => u.Provider == GuardrailProviders.Schema))
+        {
+            if (use.Settings is not { ValueKind: System.Text.Json.JsonValueKind.Object } s || !s.TryGetProperty("schema", out var schema)
+                || schema.ValueKind is not (System.Text.Json.JsonValueKind.Object or System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False))
+                throw new RegistryException(400, "INVALID_GUARDRAILS", "The schema guardrail needs settings.schema: a JSON Schema for the arguments.");
+            try
+            {
+                // Its own registry, so a $id in the tool's schema can't clash with anything else's.
+                global::Json.Schema.JsonSchema.Build(schema, new global::Json.Schema.BuildOptions { SchemaRegistry = new global::Json.Schema.SchemaRegistry() },
+                    new Uri("https://decision-gateway.local/guardrails/schema/check"));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new RegistryException(400, "INVALID_GUARDRAILS", "settings.schema is not a valid JSON Schema: " + ex.Message);
+            }
+        }
     }
 
     private void AddVersion(string type, string id, IRegistryItem row, string manifest, string actor, DateTimeOffset now, bool approved = false)

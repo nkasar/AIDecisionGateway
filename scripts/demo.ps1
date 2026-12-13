@@ -466,6 +466,39 @@ if (-not $UseDevLogin) {
     Add-Check "registry: change log hash chain" "$($chain.Body.valid)" "True"
 }
 
+# ---- Guardrails (P3.1): content checks on the arguments, between argument rules and policy. email.send checks its
+# arguments against a JSON Schema and for secrets; tickets.create the same; kb.search runs the secrets check in shadow
+# mode. A block denies with GUARDRAIL.<PROVIDER>; a flag (something secret-looking, not certain) goes to policy, and
+# the starter policy asks a person to approve flagged calls to tier-2+ tools. The test values are assembled here so
+# secret scanners don't flag this script.
+Write-Host "Checking arguments with guardrails ($Pdp)..." -ForegroundColor Cyan
+$fakeAwsKey = "AKIA" + "IOSFODNN7EXAMPLE"                 # AWS's documented example key
+$fakeGitHubToken = "ghp_" + ("a" * 18) + ("B" * 18)
+$keyMail = @{ to = "ap@contoso.com"; subject = "Access $run"; body = "Use this key: $fakeAwsKey" }
+# The registry change above reaches the decision service on its next poll: wait for the guardrails to apply.
+$deadline = (Get-Date).AddSeconds(20)
+do {
+    $body = @{ tool = "email.send"; arguments = $keyMail } | ConvertTo-Json -Depth 5
+    $g = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers (Add-Auth @{} $aliceInvoice "POST" "$Pdp/v1/decisions") -ContentType "application/json" -Body $body
+    if ($g.decision -eq "Deny") { break }
+    Start-Sleep -Milliseconds 500
+} while ((Get-Date) -lt $deadline)
+Add-Result "guardrail: email with an AWS key in the body" $g "Deny"
+Add-Check "guardrail: denied by the secrets check" $g.reasons[0].code "GUARDRAIL.SECRETS"
+Add-Check "guardrail: the key is not echoed back" "$(($g | ConvertTo-Json -Depth 10).Contains($fakeAwsKey))" "False"
+$s = Invoke-Decision "guardrail: email with an argument outside the schema" $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Hi $run"; bcc = "x@fabrikam.com" } "Deny"
+Add-Check "guardrail: denied by the schema check" $s.reasons[0].code "GUARDRAIL.SCHEMA"
+$f = Invoke-Decision "guardrail: email with a password in it (flag)" $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Login $run"; body = "the db password: Zx9!qLm2#Vr7pT" } "RequireApproval"
+Add-Check "guardrail: the flag reached policy" "$(@($f.reasons | Where-Object { $_.code -eq 'POLICY.GUARDRAIL_FLAGGED' }).Count)" "1"
+$clean = Invoke-Decision "guardrail: ordinary email passes" $aliceInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Remittance $run"; body = "Paid INV-42 today." } "PermitWithObligations"
+Add-Check "guardrail: stage passed" (($clean.stages | Where-Object { $_.stage -eq "Guardrails" }).result) "pass"
+$shadow = Invoke-Decision "guardrail: KB search with a key (shadow check)" $bobSupport "kb.search" @{ query = "what is $fakeAwsKey" } "Permit"
+Add-Check "guardrail: shadow check would have blocked" (($shadow.stages | Where-Object { $_.stage -eq "Guardrails" }).detail) "shadow would block: secrets"
+$record = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($g.decisionId)" -Headers @{ Authorization = "Bearer $admin" }
+Add-Check "guardrail: audit records each verdict with its version" (($record.guardrails | ForEach-Object { "$($_.provider) $($_.version) $($_.verdict)" }) -join ", ") "schema 1.0.0 Pass, secrets 1.0.0 Block"
+Invoke-McpTool "mcp: alice emails a key" $aliceInvoice "email.send" $keyMail "demo-guard-1-$run" "access_denied" | Out-Null
+Invoke-Tool "proxy: ticket with a GitHub token in the title" POST "/tools/queues/support/tickets" $bobSupport @{ title = "token $fakeGitHubToken" } 403 @{ "Idempotency-Key" = "demo-guard-2-$run" } | Out-Null
+
 # ---- Limits (P2.4): rate, quota, cost, run and loop limits from the tool and agent manifests. Over a limit, the MCP
 # proxy refuses the call with limit_exceeded, the BUDGET.* / LOOP.* reason, and retryAfter when waiting helps.
 # email.send: 0.05 USD a call, a loop is the same email more than 3 times a minute. invoice-assistant: 0.25 USD a run.
@@ -616,7 +649,7 @@ if (-not $UseDevLogin) {
     # is refused, a signed one that enforces the shadow policy hot-loads, and bob rolls it back.
     Write-Host "Contextual policy: shadow, hot reload, rollback ($Pdp)..." -ForegroundColor Cyan
     $policy = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status
-    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 5"
+    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 6"
     $read = Invoke-Decision "report-bot: read INV-42 (shadow policy would deny)" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit"
     $traced = (Invoke-Admin Get "/v1/audit/decisions/$($read.decisionId)" "carol").Body.policy
     Add-Check "policy: the audit records what the shadow policy would deny" "$($traced.result) $($traced.wouldDeny -join ',')" "allow autonomous-confidential"

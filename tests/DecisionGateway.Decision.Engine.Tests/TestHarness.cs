@@ -1,6 +1,7 @@
 using System.Text.Json;
 using DecisionGateway.Abstractions;
 using DecisionGateway.Decision.Engine;
+using DecisionGateway.Decision.Engine.Guardrails;
 using DecisionGateway.Infrastructure.Audit;
 using DecisionGateway.Infrastructure.KillSwitch;
 using DecisionGateway.Infrastructure.Registry;
@@ -69,6 +70,10 @@ public sealed class TestHarness
     /// <summary>Business hours for the Policy stage. Default: always open, so tests don't depend on the clock.</summary>
     public BusinessHoursOptions Hours { get; init; } = new() { Start = 0, End = 24, Days = Enum.GetValues<DayOfWeek>() };
 
+    /// <summary>Guardrail providers (P3.1). Default: the built-in schema and secrets checks.</summary>
+    public IReadOnlyList<IGuardrailProvider> GuardrailProviders { get; init; } =
+        [new SchemaGuardrail(), new SecretsGuardrail()];
+
     public DecisionEngine Engine => new(
         [
             new KillSwitchStage(KillSwitch),
@@ -77,6 +82,7 @@ public sealed class TestHarness
             new ScopeStage(),
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
+            new GuardrailsStage(GuardrailProviders, Metrics),
             .. (Policy is not null ? new IDecisionStage[] { new PolicyStage(Policy, Microsoft.Extensions.Options.Options.Create(Hours), Metrics) } : []),
             .. (StepUp ? new IDecisionStage[] { new StepUpStage() } : []),
             new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),

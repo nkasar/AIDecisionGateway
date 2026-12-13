@@ -40,7 +40,7 @@ public sealed class PolicyApiTests(GatewayStack stack)
         Assert.True(status.GetProperty("enabled").GetBoolean());
         var active = status.GetProperty("status").GetProperty("active");
         Assert.StartsWith("dev-", active.GetProperty("version").GetString());
-        Assert.Equal(5, active.GetProperty("policies").GetArrayLength());
+        Assert.Equal(6, active.GetProperty("policies").GetArrayLength());
 
         // The first load is in the audit chain as an operator record.
         var loads = await carol.GetFromJsonAsync<JsonElement>("/v1/audit/decisions?tool=gateway.policy&limit=200", Ct);

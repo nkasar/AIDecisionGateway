@@ -141,6 +141,34 @@ public sealed class RegistryApiTests(RegistryHost host)
     }
 
     [Fact]
+    public async Task Guardrails_are_checked_and_removing_one_needs_review()
+    {
+        var secrets = new { input = new object[] { new { provider = "secrets" } } };
+        var tool = Tool("test.guarded", 2) with { Guardrails = secrets };
+        Assert.Equal(HttpStatusCode.Created, (await Alice.PostAsJsonAsync("/v1/tools", tool, Ct)).StatusCode);
+        Assert.Equal("Approved", await Status(await Bob.PostAsync("/v1/tools/test.guarded:approve", null, Ct)));
+
+        // Refused: a provider the gateway doesn't have, a schema that doesn't compile, the schema provider without one.
+        foreach (var bad in new object[]
+        {
+            new { input = new object[] { new { provider = "pii" } } },
+            new { input = new object[] { new { provider = "schema", settings = new { schema = new { type = 12 } } } } },
+            new { input = new object[] { new { provider = "schema" } } },
+            new { output = new object[] { new { provider = "schema", settings = new { schema = new { } } } } }
+        })
+        {
+            var resp = await Put(Alice, "/v1/tools/test.guarded", tool with { Guardrails = bad });
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+            Assert.Equal("INVALID_GUARDRAILS", (await Json(resp)).GetProperty("code").GetString());
+        }
+
+        // Adding a check needs no review; taking one away does.
+        var more = new { input = new object[] { new { provider = "secrets" }, new { provider = "schema", settings = new { schema = new { type = "object" } } } } };
+        Assert.Equal("Approved", await Status(await Put(Alice, "/v1/tools/test.guarded", tool with { Guardrails = more })));
+        Assert.Equal("PendingReview", await Status(await Put(Alice, "/v1/tools/test.guarded", tool with { Guardrails = secrets })));
+    }
+
+    [Fact]
     public async Task A_change_that_breaks_the_registry_is_refused_whole()
     {
         var resp = await Put(Alice, "/v1/agents/invoice-assistant",
@@ -198,7 +226,7 @@ public sealed class RegistryApiTests(RegistryHost host)
 
     // ---- helpers ----
 
-    private sealed record ToolBody(string Id, string Owner, int RiskTier, string SideEffect, object Http, string Enforcement = "Enforce", string Description = "test tool");
+    private sealed record ToolBody(string Id, string Owner, int RiskTier, string SideEffect, object Http, string Enforcement = "Enforce", string Description = "test tool", object? Guardrails = null);
 
     private static ToolBody Tool(string id, int tier) =>
         new(id, "group:qa", tier, "None", new { cluster = "invoices-api", method = "GET", path = "/" + id, audience = "tool:invoices-api" });

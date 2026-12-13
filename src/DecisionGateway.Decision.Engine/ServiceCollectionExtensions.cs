@@ -16,6 +16,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IDecisionStage, ScopeStage>();
         services.AddSingleton<IDecisionStage, RelationshipStage>();
         services.AddSingleton<IDecisionStage, ArgumentRuleStage>();
+        services.AddSingleton<IDecisionStage, Guardrails.GuardrailsStage>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IGuardrailProvider, Guardrails.SchemaGuardrail>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IGuardrailProvider, Guardrails.SecretsGuardrail>());
+        services.AddHostedService<Guardrails.GuardrailWarmup>();
         services.AddSingleton<IDecisionStage, StepUpStage>();
         services.AddSingleton<IDecisionStage, BudgetStage>();
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();

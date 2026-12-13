@@ -146,6 +146,9 @@ public sealed record ToolDescriptor
 
     /// <summary>When delegated calls need a recent MFA sign-in. Unset: tier-3 tools need MFA within 10 minutes.</summary>
     public StepUpPolicy? StepUp { get; init; }
+
+    /// <summary>Content checks on arguments and results (P3.1). Unset: none.</summary>
+    public ToolGuardrails? Guardrails { get; init; }
 }
 
 public interface IRegistry

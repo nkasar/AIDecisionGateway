@@ -4,7 +4,7 @@ A gateway that decides, for every tool call an AI agent makes, whether the call 
 
 - **Who is calling:** the agent, the user it acts for (OAuth token exchange, RFC 8693), and every agent in an agent-to-agent chain.
 - **May they:** the agent and tool are registered and approved, the agent's tier covers the tool, the scopes match, and OpenFGA relationships hold for the agent, the user (with consent) and the resource.
-- **Should they, right now:** argument rules, rate, quota, cost and run limits, loop detection, and a person's approval for risky calls.
+- **Should they, right now:** argument rules, content guardrails (schema, secrets), rate, quota, cost and run limits, loop detection, and a person's approval for risky calls.
 - **What happened:** every decision is audited in a hash-chained log and traced end to end with OpenTelemetry.
 
 The plan and design documents are in `..\Plan`; architecture decisions are in `docs/adr`.
@@ -25,6 +25,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.7 Contextual policy | Cedar policies in the decision service (in-process, WebAssembly): an agent acting alone on an irreversible tool, tier 3 out of hours, classification ceiling; shadow policies; signed bundles that hot-reload and roll back; policy CI with tests and a replay of recorded decisions | Done |
 | 2 | P2.6 Consent Center | Users allow each agent per tool (standing, until a date, or for one task), see and revoke it in the portal; a call without consent asks for it; revoking an agent also stops its tokens | Done |
 | 2 | P2.8 DPoP | Agent tokens bound to a key the agent holds (RFC 9449): the STS binds tokens to the proof key and requires it for agents of risk tier 2 and up; every enforcement point checks a fresh proof per request, so a captured token or proof can't be replayed; the SDK does it automatically | Done |
+| 3 | P3.1 Guardrails (input) | Content checks on the arguments before a call: providers run in parallel within a time budget; a JSON Schema check and a secrets check (gitleaks-style rules plus entropy) built in; block, flag to policy (flagged tier-2+ calls need approval), or watch in shadow mode; every verdict audited with its provider version | Done |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -50,7 +51,7 @@ Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approva
 The decision pipeline runs these stages in order. A deny stops it; an escalation (approval, step-up) is recorded and the later stages still run:
 
 ```
-KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenFGA) → ArgumentRules → Policy (Cedar) → StepUp → Budget → ApprovalCheck → audit
+KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenFGA) → ArgumentRules → Guardrails → Policy (Cedar) → StepUp → Budget → ApprovalCheck → audit
 ```
 
 | Outcome | Meaning |
@@ -396,7 +397,7 @@ Gateway-wide rules that don't belong to one tool are [Cedar](https://www.cedarpo
 |---|---|
 | `Agent` | `autonomy`, `riskTier`, `owner`, `maxClassification` (optional) |
 | `Tool` | `riskTier`, `sideEffect`, `owner`, `classification` (optional) |
-| context | `tenant`, `delegated`, `user`, `hour`, `weekday`, `withinBusinessHours` |
+| context | `tenant`, `delegated`, `user`, `hour`, `weekday`, `withinBusinessHours`, `guardrails` (optional: `flagged`, `providers`; see Guardrails) |
 
 Classifications are ranks (0 public, 1 internal, 2 confidential, 3 restricted), set in the manifests (`classification` on tools, `maxClassification` on agents). Arguments are not passed: the argument rules in tool manifests cover them.
 
@@ -407,6 +408,7 @@ The starter policies (`policies/cedar/starter.cedar`):
 | `autonomous-irreversible` | an agent acting alone (no user) needs approval for an irreversible tool |
 | `tier3-outside-business-hours` | tier-3 tools outside business hours need approval |
 | `classification-ceiling` | denied when the tool's data is above the agent's ceiling |
+| `guardrail-flagged` | a guardrail flagged the arguments of a call to a tier-2 or tier-3 tool: needs approval |
 | `autonomous-confidential` | **shadow**: autonomous agents reading confidential data, reported but not enforced |
 
 Annotations shape the result: a `forbid` denies with code `POLICY.<ID>` and its `@message`; with `@advice("RequireApproval")` it asks for approval instead, and the approval grant for the call satisfies it; with `@mode("shadow")` it never changes the decision but is counted (`gateway.policy.would_deny`) and recorded in the audit as "would deny". The stage fails closed: no bundle, or any evaluation error, is a deny. Every audit record keeps what the stage was asked and answered (`policy`), which is what replay uses.
@@ -433,6 +435,36 @@ dotnet run --project tools/DecisionGateway.PolicyTool -- pack policies/cedar --o
 ```
 
 **Policy CI** (the `policy` job): validate, run the policy tests, replay recorded decisions against the changed policies and post the decisions that would change on the pull request, then pack and sign the bundle (with the `POLICY_SIGNING_KEY` secret, or the dev key) and check the signature with cosign. The recorded decisions are an export (`policy export`) in `policies/cedar/replay`; in a deployment, export the last 7 days from the audit on a schedule instead. The `cedar-wasm` job rebuilds the WebAssembly module and checks the committed copy is exactly what the source produces (`scripts/build-cedar.ps1` rebuilds it).
+
+## Guardrails (content checks)
+
+Argument rules check single values; guardrails check content. A tool lists the checks it wants in its manifest, and
+the `Guardrails` stage runs them on the arguments after the argument rules and before policy (P3.1):
+
+```json
+"guardrails": {
+  "input": [
+    { "provider": "schema", "settings": { "schema": { "type": "object", "required": ["to", "subject"], "additionalProperties": false } } },
+    { "provider": "secrets" },
+    { "provider": "secrets", "mode": "Shadow", "arguments": ["body"], "timeoutMs": 300 }
+  ]
+}
+```
+
+| Provider | Checks | Verdicts |
+|---|---|---|
+| `schema` | the arguments against the JSON Schema in `settings.schema` (all arguments, or an object of just the `arguments` listed) | Block when they don't match |
+| `secrets` | text arguments, nested values included, for credentials: private keys, AWS, GitHub, Slack, Stripe, Google and Anthropic keys, JWTs (Block); `password=...`-style assignments and long random strings (Flag) | Block or Flag |
+
+- **Block** (enforced) denies the call with `GUARDRAIL.<PROVIDER>` (`GUARDRAIL.SECRETS`, `GUARDRAIL.SCHEMA`).
+- **Flag** (enforced) gives policy `context.guardrails = { flagged, providers }`; the starter policy `guardrail-flagged` asks a person to approve flagged calls to tier-2 and tier-3 tools.
+- **Shadow** providers run and are recorded, but never change the decision; `gateway.guardrail.would_block` counts what they would have blocked.
+- Providers run in parallel, each within `timeoutMs` (default 150 ms). One that runs out of time, fails or isn't deployed denies calls to tier-2+ tools (`GUARDRAIL.UNAVAILABLE`) and is noted for tiers 0-1.
+- Every verdict goes into the audit record (`guardrails`: provider, version, verdict, score, findings, time). Findings say where (a JSON pointer such as `/body` and a character span) and what kind, never the matched text.
+- Metrics: `gateway.guardrail.verdicts` (provider, verdict, mode, tool), `gateway.guardrail.duration`, `gateway.guardrail.would_block`.
+- The registry refuses unknown providers, a provider in a phase it can't check, and schemas that don't compile. Removing a guardrail, relaxing it to Shadow, checking fewer arguments or changing its settings sends the tool back for review.
+
+In the test data, `email.send` and `tickets.create` have a schema and the secrets check; `kb.search` runs the secrets check in shadow mode. `output` checks are accepted in manifests but not run yet: the enforcement points will run them on results (P3.4). Prompt-injection and PII detection come in P3.2 and P3.3 (see `spikes/guardrails`).
 
 ## Consent Center
 
@@ -681,6 +713,7 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 
 ## Deliberate shortcuts (so far)
 
+- **Guardrail schemas are declared, not taken from MCP servers.** The schema guardrail checks the JSON Schema written in the tool manifest. The plan was to use the pinned MCP tool schema for MCP tools; the registry keeps only the pin's hash, so for now copy the reviewed schema from the MCP proxy's `GET /` into the manifest. The secrets check is pattern- and entropy-based: it misses credentials in formats it has no rule for, and its flags can be wrong, which is why they ask for approval rather than deny.
 - **Users come from Keycloak; agents from the STS config.** The STS trusts user tokens from the issuers in `Sts:TrustedIssuers` (Keycloak in compose) and maps `preferred_username` to `user:<name>`. Agent client secrets are throwaway values in `appsettings.Development.json`; `/dev/login` remains as an offline stand-in (`demo.ps1 -UseDevLogin`), Development only. Signing keys are PEM files in a volume (`Sts:KeysPath`), rotated every 30 days, not yet in Key Vault / an HSM.
 - **Proxies trust the STS with decision ids.** The proxies trust the STS to mint tool tokens on its word; the STS does not yet check the decision id with the PDP.
 - **Approvals resume only over MCP.** The YARP proxy stops a call that needs approval but cannot carry a grant (ADR 0001). Notifications are email only (Teams/Slack later, behind the same `INotifier`). Approvers are roles or groups, not yet FGA relations. Request summaries are generic, not per-tool templates.

@@ -27,5 +27,8 @@ action "tool.invoke" appliesTo {
     hour: Long,              // local hour (0-23) in the gateway's business time zone
     weekday: Long,           // 1 Monday to 7 Sunday
     withinBusinessHours: Bool,
+    // Content checks on the arguments (P3.1). Present only when the tool has input guardrails; "providers" lists the
+    // enforced ones that flagged the call (blocks never reach policy: the Guardrails stage has denied them already).
+    guardrails?: { flagged: Bool, providers: Set<String> },
   }
 };

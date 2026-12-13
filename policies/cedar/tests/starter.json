@@ -31,6 +31,17 @@
     { "name": "no ceiling set: allowed", "agent": { "maxClassification": null }, "expect": "allow" },
     { "name": "unclassified tool: allowed", "agent": { "maxClassification": 0 }, "tool": { "classification": null }, "expect": "allow" },
 
+    { "name": "guardrail flag on a tier-3 tool needs approval",
+      "context": { "guardrails": { "flagged": true, "providers": ["secrets"] } }, "expect": "approval", "policies": ["guardrail-flagged"] },
+    { "name": "guardrail flag on a tier-2 tool needs approval",
+      "tool": { "id": "tickets.create", "riskTier": 2, "sideEffect": "reversible", "classification": 1 },
+      "context": { "guardrails": { "flagged": true, "providers": ["secrets"] } }, "expect": "approval", "policies": ["guardrail-flagged"] },
+    { "name": "guardrail flag on a tier-0 tool is allowed",
+      "tool": { "id": "kb.search", "riskTier": 0, "sideEffect": "none", "classification": 1 },
+      "context": { "guardrails": { "flagged": true, "providers": ["secrets"] } }, "expect": "allow" },
+    { "name": "guardrails ran and found nothing: allowed",
+      "context": { "guardrails": { "flagged": false, "providers": [] } }, "expect": "allow" },
+
     { "name": "shadow: autonomous agent reading confidential data is allowed but reported",
       "agent": { "id": "report-bot", "autonomy": "autonomous", "riskTier": 1 },
       "tool": { "id": "invoices.get", "riskTier": 1, "sideEffect": "none", "classification": 2 },
