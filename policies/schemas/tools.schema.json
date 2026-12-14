@@ -99,7 +99,8 @@
         "description": "Content checks (P3.1). input: run by the decision service on the arguments before the call; output: run by the enforcement points on the result (P3.4). Removing one, relaxing it to Shadow, checking fewer arguments or changing its settings sends the tool back for review.",
         "properties": {
           "input": { "type": "array", "items": { "$ref": "#/$defs/guardrail" } },
-          "output": { "type": "array", "items": { "$ref": "#/$defs/guardrail" } }
+          "output": { "type": "array", "items": { "$ref": "#/$defs/guardrail" } },
+          "outputMaxBytes": { "type": "integer", "minimum": 1024, "maximum": 16777216, "description": "Largest result the agent may get when the tool has output checks; default 1 MiB. Raising it needs review." }
         }
       },
       "mcp": {
@@ -129,7 +130,7 @@
         "mode": { "enum": [ "Enforce", "Shadow" ], "description": "Shadow: run, record and count (would block) without acting on it." },
         "arguments": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/argumentName" }, "description": "Arguments to check; left out: all." },
         "settings": { "type": "object" },
-        "timeoutMs": { "type": "integer", "minimum": 10, "maximum": 2000, "description": "Time budget per call; default 150 ms. Tier-2+ tools fail closed when it runs out." }
+        "timeoutMs": { "type": "integer", "minimum": 10, "maximum": 5000, "description": "Time budget per call; default 150 ms for arguments, 1000 ms for results. Tier-2+ tools fail closed when it runs out." }
       }
     },
     "argumentName": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$" },

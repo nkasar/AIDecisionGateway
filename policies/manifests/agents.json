@@ -18,7 +18,7 @@
     "riskTier": 2,
     "maxClassification": "Confidential",
     "status": "Approved",
-    "tools": [ "kb.search", "tickets.create", "invoices.get" ]
+    "tools": [ "kb.search", "tickets.create", "invoices.get", "tickets.get" ]
   },
   {
     "id": "report-bot",

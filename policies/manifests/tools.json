@@ -59,6 +59,32 @@
     "http": { "cluster": "tickets-api", "method": "POST", "path": "/queues/{queue}/tickets", "audience": "tool:tickets-api" }
   },
   {
+    "id": "tickets.get",
+    "description": "Reads one support ticket as the customer wrote it. Customer text is untrusted: its results are checked before the agent sees them.",
+    "owner": "group:itsm-platform",
+    "riskTier": 2,
+    "sideEffect": "None",
+    "classification": "Confidential",
+    "requiredScopes": [ "tickets.read" ],
+    "requiredArguments": [ "ticketId" ],
+    "argumentRules": [
+      { "argument": "ticketId", "type": "string", "onViolation": "Deny" }
+    ],
+    "guardrails": {
+      "output": [
+        { "provider": "schema", "settings": { "schema": {
+          "type": "object", "required": [ "ticket" ],
+          "properties": { "ticket": { "type": "object", "required": [ "id", "body" ],
+            "properties": { "id": { "type": "string" }, "queue": { "type": "string" }, "from": { "type": "string" },
+                            "subject": { "type": "string", "maxLength": 300 }, "body": { "type": "string", "maxLength": 20000 } } } } } } },
+        { "provider": "pii", "timeoutMs": 1000, "settings": { "entities": [ "CREDIT_CARD", "US_SSN", "IBAN_CODE", "EMAIL_ADDRESS", "PHONE_NUMBER", "PERSON" ] } },
+        { "provider": "injection", "timeoutMs": 2000, "settings": { "threshold": 0.999 } }
+      ],
+      "outputMaxBytes": 65536
+    },
+    "http": { "cluster": "tickets-api", "method": "GET", "path": "/tickets/{ticketId}", "audience": "tool:tickets-api" }
+  },
+  {
     "id": "payments.pay",
     "description": "Initiates a supplier payment for an invoice.",
     "owner": "group:treasury-platform",
@@ -80,6 +106,11 @@
     ],
     "approval": { "approvers": [ "role:gateway.approver" ], "expiresAfterMinutes": 60 },
     "limits": { "ratePerMinute": 60, "dailyQuota": 500 },
+    "guardrails": {
+      "output": [
+        { "provider": "pii", "timeoutMs": 1000, "settings": { "entities": [ "US_BANK_NUMBER", "IBAN_CODE", "CREDIT_CARD" ] } }
+      ]
+    },
     "mcp": { "server": "payments-mcp", "tool": "pay_invoice", "audience": "tool:payments-mcp", "pin": "sha256:7dca351900e1968200bb815079e2739ddfe31ce2bc777646d0a857d363096628" }
   },
   {

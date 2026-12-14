@@ -584,11 +584,13 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         if (GuardrailProviders.Problems(g).FirstOrDefault() is { } problem)
             throw new RegistryException(400, "INVALID_GUARDRAILS", problem + ".");
-        foreach (var use in g.Input.Where(u => u.Provider == GuardrailProviders.Schema))
+        if (g.OutputMaxBytes is { } max && (max < 1024 || max > 16 * 1048576))
+            throw new RegistryException(400, "INVALID_GUARDRAILS", "outputMaxBytes must be 1 KiB to 16 MiB.");
+        foreach (var use in g.Input.Concat(g.Output).Where(u => u.Provider == GuardrailProviders.Schema))
         {
             if (use.Settings is not { ValueKind: System.Text.Json.JsonValueKind.Object } s || !s.TryGetProperty("schema", out var schema)
                 || schema.ValueKind is not (System.Text.Json.JsonValueKind.Object or System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False))
-                throw new RegistryException(400, "INVALID_GUARDRAILS", "The schema guardrail needs settings.schema: a JSON Schema for the arguments.");
+                throw new RegistryException(400, "INVALID_GUARDRAILS", "The schema guardrail needs settings.schema: a JSON Schema for the arguments (input) or the result (output).");
             try
             {
                 // Its own registry, so a $id in the tool's schema can't clash with anything else's.

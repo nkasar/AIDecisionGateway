@@ -18,6 +18,7 @@ public sealed class DecisionMetrics
     private readonly Histogram<double> _stageDuration;
     private readonly Counter<long> _budgetRefused;
     private readonly Counter<long> _budgetSoftLimit;
+    private readonly Counter<long> _outputChecks;
     private readonly Counter<long> _policyWouldDeny;
     private readonly Counter<long> _guardrailVerdicts;
     private readonly Counter<long> _guardrailWouldBlock;
@@ -47,6 +48,8 @@ public sealed class DecisionMetrics
         _guardrailDuration = meter.CreateHistogram<double>("gateway.guardrail.duration", "ms",
             "Time each guardrail provider took on one call.",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 150, 250, 500, 1000] });
+        _outputChecks = meter.CreateCounter<long>("gateway.output.checks", "{result}",
+            "Tool results checked before the agent saw them (P3.4), by tool, verdict (pass, modified, withheld) and whether the run was tainted.");
         _budgetSoftLimit = meter.CreateCounter<long>("gateway.budget.soft_limit", "{event}",
             "A limit passed 80% of its value (once per window), by code, tool and agent.");
     }
@@ -63,12 +66,15 @@ public sealed class DecisionMetrics
         _guardrailVerdicts.Add(1, new TagList
         {
             { "gateway.guardrail", t.Provider }, { "gateway.guardrail_verdict", verdict },
-            { "gateway.guardrail_mode", t.Mode.ToString() }, { "gateway.tool", tool.Id }
+            { "gateway.guardrail_mode", t.Mode.ToString() }, { "gateway.guardrail_phase", t.Phase.ToString().ToLowerInvariant() }, { "gateway.tool", tool.Id }
         });
         _guardrailDuration.Record(t.DurationMs, new TagList { { "gateway.guardrail", t.Provider } });
         if (t is { Mode: GuardrailMode.Shadow, Verdict: GuardrailVerdict.Block })
             _guardrailWouldBlock.Add(1, new TagList { { "gateway.guardrail", t.Provider }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });
     }
+
+    internal void Output(string tool, OutputVerdict verdict, bool tainted) =>
+        _outputChecks.Add(1, new TagList { { "gateway.tool", tool }, { "gateway.output_verdict", verdict.ToString().ToLowerInvariant() }, { "gateway.tainted", tainted } });
 
     internal void BudgetSoftLimit(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
         _budgetSoftLimit.Add(1, new TagList { { "gateway.code", code }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });

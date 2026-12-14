@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using DecisionGateway.Abstractions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -99,6 +100,69 @@ public sealed class DecisionClient(HttpClient http, PepTokenProvider pep, IOptio
         {
             logger.LogWarning(ex, "Decision service call failed");
             throw new GatewayUnavailableException("Decision service unreachable.", ex);
+        }
+    }
+}
+
+/// <summary>The decision service's output check (P3.4), for results the enforcement point has to hand back.</summary>
+public sealed class OutputCheckClient(HttpClient http, PepTokenProvider pep, IOptions<EnforcementOptions> options, ILogger<OutputCheckClient> logger)
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    /// <summary>Sends the result; throws <see cref="GatewayUnavailableException"/> when the answer can't be had.</summary>
+    public async Task<OutputCheckResponse> CheckAsync(string agentToken, string decisionId, OutputCheckRequest request, CancellationToken ct)
+    {
+        using var msg = new HttpRequestMessage(HttpMethod.Post, $"{options.Value.PdpUrl.TrimEnd('/')}/v1/decisions/{Uri.EscapeDataString(decisionId)}/output")
+        {
+            Content = JsonContent.Create(request, options: Json)
+        };
+        msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentToken);
+        msg.Headers.TryAddWithoutValidation("X-Pep-Authorization", "Bearer " + await pep.GetAsync(ct));
+        try
+        {
+            using var resp = await http.SendAsync(msg, ct);
+            if (!resp.IsSuccessStatusCode)
+                throw new GatewayUnavailableException($"Output check returned {(int)resp.StatusCode}: {await resp.Content.ReadAsStringAsync(ct)}");
+            return await resp.Content.ReadFromJsonAsync<OutputCheckResponse>(Json, ct) ?? throw new GatewayUnavailableException("Empty output check.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Output check for {DecisionId} failed", decisionId);
+            throw new GatewayUnavailableException("Decision service unreachable for the output check.", ex);
+        }
+    }
+}
+
+/// <summary>What an enforcement point does with a tool's result (P3.4): hand it over (perhaps changed) or withhold it.</summary>
+public sealed record OutputOutcome(bool Withheld, JsonNode? Content, string? Error = null, string? Message = null, OutputCheckResponse? Check = null)
+{
+    public const string TooLarge = "output_too_large", Unavailable = "output_unavailable", WithheldError = "output_withheld";
+}
+
+/// <summary>Applies output obligations: the size cap here, the rest through the output check, failing closed from tier 2.</summary>
+public sealed class OutputEnforcer(OutputCheckClient client, ILogger<OutputEnforcer> logger)
+{
+    public const int FailClosedFromTier = 2;
+
+    public async Task<OutputOutcome> ApplyAsync(EnforcementResult forwarded, ToolDescriptor tool, JsonNode? content, long bytes, string kind, CancellationToken ct)
+    {
+        var plan = forwarded.Plan!;
+        if (plan.OutputMaxBytes is { } max && bytes > max)
+            return new OutputOutcome(true, null, OutputOutcome.TooLarge, $"The tool's result ({bytes} bytes) is over this tool's limit of {max} bytes; it was withheld.");
+        if (!plan.CheckOutput) return new OutputOutcome(false, content);
+        try
+        {
+            var check = await client.CheckAsync(forwarded.AgentToken!, forwarded.Decision!.DecisionId, new OutputCheckRequest { Content = content, Kind = kind }, ct);
+            return check.Verdict == OutputVerdict.Withheld
+                ? new OutputOutcome(true, null, OutputOutcome.WithheldError, check.Reasons.FirstOrDefault()?.Message ?? "The result was withheld.", check)
+                : new OutputOutcome(false, check.Content, Check: check);
+        }
+        catch (GatewayUnavailableException ex)
+        {
+            if (tool.RiskTier >= FailClosedFromTier)
+                return new OutputOutcome(true, null, OutputOutcome.Unavailable, "The tool's result could not be checked; tier-2+ results are withheld.");
+            logger.LogWarning(ex, "Passing the {Tool} result unchecked (tier {Tier})", tool.Id, tool.RiskTier);
+            return new OutputOutcome(false, content);
         }
     }
 }

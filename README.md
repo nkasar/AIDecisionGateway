@@ -27,6 +27,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 2 | P2.8 DPoP | Agent tokens bound to a key the agent holds (RFC 9449): the STS binds tokens to the proof key and requires it for agents of risk tier 2 and up; every enforcement point checks a fresh proof per request, so a captured token or proof can't be replayed; the SDK does it automatically | Done |
 | 3 | P3.1 Guardrails (input) | Content checks on the arguments before a call: providers run in parallel within a time budget; a JSON Schema check and a secrets check (gitleaks-style rules plus entropy) built in; block, flag to policy (flagged tier-2+ calls need approval), or watch in shadow mode; every verdict audited with its provider version | Done |
 | 3 | P3.2 Content guardrails | Prompt injection (an offline DeBERTa classifier in its own service, flags only, short texts inline), PII (Presidio analyzer; blocks chosen entities sent outside), egress (recipients and URLs against shared domain lists kept in the registry); `email.send` moves from a domain argument rule to these | Done |
+| 3 | P3.4 Output guardrails | Tool results checked before the agent sees them: size cap, output schema, PII masked above the agent's clearance, text that looks like instructions marked as data; the proxies enforce, the decision service checks (ADR 0011 addendum); such a result taints the run, and the starter policy `tainted-run` asks a person before calls that change things (a minimal run ledger, ADR 0012) | Done |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -481,7 +482,46 @@ The `injection` and `pii` providers are registered only when `Gateway:Guardrails
 
 When no Cedar policy stage runs (for example tests and embedders without policies), the Guardrails stage itself asks for approval on enforced flags for tier-2 and tier-3 tools (`GUARDRAIL.FLAGGED`).
 
-In the test data, `email.send` has a schema, the secrets check, egress on `to` (list `internal`: contoso.com), PII on `subject` and `body` (card numbers, SSNs and IBANs blocked when sent outside) and injection on `subject` and `body`; this replaces its old `emailDomain` argument rule. `tickets.create` adds injection on `title` and `description`; `kb.search` runs secrets and injection in shadow mode. `output` checks are accepted in manifests but not run yet: the enforcement points will run them on results (P3.4).
+In the test data, `email.send` has a schema, the secrets check, egress on `to` (list `internal`: contoso.com), PII on `subject` and `body` (card numbers, SSNs and IBANs blocked when sent outside) and injection on `subject` and `body`; this replaces its old `emailDomain` argument rule. `tickets.create` adds injection on `title` and `description`; `kb.search` runs secrets and injection in shadow mode. `tickets.get` and `payments.pay` check their results (below).
+
+### Output guardrails (P3.4)
+
+A tool's `guardrails.output` checks its **result** before the agent sees it. They become obligations on the decision,
+which only the proxies can meet (the agent SDK's in-process check refuses such tools: `unsupported_obligation`):
+
+| Obligation | From | The enforcement point |
+|---|---|---|
+| `output.maxBytes` | `outputMaxBytes` (default 1 MiB) | withholds a larger result (`502 output_too_large`) |
+| `output.validate` | a `schema` use | sends the result to the output check |
+| `output.redact` | a `pii` use: the entities this agent isn't cleared for | sends the result to the output check |
+| `output.scan` | `injection` (or another provider) | sends the result to the output check |
+
+The HTTP proxy holds the tool's response (JSON or text; other content types are withheld), the MCP proxy the
+`CallToolResult` (text blocks and `structuredContent`; the schema checks `structuredContent`), and each posts it to
+`POST /v1/decisions/{id}/output` with the agent's token and its own (`X-Pep-Authorization`, required: an agent can't
+check its own results). The decision service runs the tool's current output checks (default `timeoutMs` 1000) and
+answers `Pass`, `Modified` or `Withheld`:
+
+- **Masking.** PII the agent isn't cleared for is replaced by `<ENTITY>`. Card numbers, government ids, bank accounts
+  and crypto addresses are Restricted; other entities Confidential; an agent without `maxClassification` counts as
+  Internal. support-copilot (Confidential) gets `<CREDIT_CARD>` but sees a phone number.
+- **Spotlighting.** Text the injection classifier flags is handed over between `<<untrusted>>` markers with a note that
+  it is data, never removed. Results are scored in overlapping windows of 256 tokens, up to 4,096 tokens.
+- **Taint.** Such a result taints the run (ADR 0012): the run, and the agent for that user for 30 minutes. Policy gets
+  `context.run = { tainted, sources }`, and the starter policy `tainted-run` asks a person to approve calls that change
+  something. Reading still works. Calls carry their run in `Gateway-Run` (the SDK sets it).
+- **Withheld.** A result that breaks the output schema (`OUTPUT.INVALID`), or that a check can't run on for a tier-2+
+  tool (`OUTPUT.UNAVAILABLE`), is withheld: the proxy answers `502 output_withheld` / `output_unavailable`, the MCP
+  proxy an error result. Below tier 2 an unchecked result passes, noted (`OUTPUT.NOT_CHECKED`). The same goes for a
+  decision service the proxy can't reach.
+- **Audit.** Each check is a record of its own (`kind: output`, `outputOf: <decisionId>`, the hash of the result, the
+  verdicts and findings, never the text). The proxy returns its id in `X-Gateway-Output-Check` (MCP:
+  `_meta["io.decisiongateway/outputCheck"]`). Metric: `gateway.output.checks` (tool, verdict, tainted).
+
+In the test data, `tickets.get` (tier 2, reads a ticket as the customer wrote it) has an output schema, PII (cards,
+SSNs, IBANs, email, phone, names) and injection at 0.999; `payments.pay` checks its receipt for bank details. Seeded
+tickets: `TCK-900` quotes a (test) card number, `TCK-901` carries an instruction planted for the agent, `TCK-902` is
+ordinary. Removing an output check or allowing larger results sends the tool back for review.
 
 ## Consent Center
 

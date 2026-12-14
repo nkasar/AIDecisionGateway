@@ -15,7 +15,7 @@ namespace DecisionGateway.IntegrationTests;
 public sealed class ConsentApiTests(GatewayStack stack)
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
-    private static readonly string[] SupportTools = ["invoices.get", "kb.search", "tickets.create"];
+    private static readonly string[] SupportTools = ["invoices.get", "kb.search", "tickets.create", "tickets.get"];
 
     private HttpClient As(string token)
     {

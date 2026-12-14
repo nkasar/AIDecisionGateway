@@ -75,6 +75,24 @@
       ]
     },
     {
+      "username": "dave",
+      "enabled": true,
+      "email": "dave@contoso.test",
+      "emailVerified": true,
+      "firstName": "Dave",
+      "lastName": "Test",
+      "groups": [
+        "/support"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dev-only-dave",
+          "temporary": false
+        }
+      ]
+    },
+    {
       "username": "carol",
       "enabled": true,
       "email": "carol@contoso.test",
@@ -135,6 +153,14 @@
       }
     },
     {
+      "name": "tickets.read",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
       "name": "tickets.write",
       "protocol": "openid-connect",
       "attributes": {
@@ -167,7 +193,8 @@
         "payments.pay",
         "email.send",
         "kb.search",
-        "tickets.write"
+        "tickets.write",
+        "tickets.read"
       ],
       "protocolMappers": [
         {
@@ -250,7 +277,8 @@
         "payments.pay",
         "email.send",
         "kb.search",
-        "tickets.write"
+        "tickets.write",
+        "tickets.read"
       ],
       "protocolMappers": [
         {
@@ -373,7 +401,8 @@
         "payments.pay",
         "email.send",
         "kb.search",
-        "tickets.write"
+        "tickets.write",
+        "tickets.read"
       ],
       "protocolMappers": [
         {

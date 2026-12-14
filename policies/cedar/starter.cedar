@@ -42,3 +42,11 @@ when { principal.autonomy == "autonomous" && resource has classification && reso
 @message("A content check flagged the arguments; calls to tier-2 and tier-3 tools need a person's approval.")
 forbid (principal, action == Action::"tool.invoke", resource)
 when { context has guardrails && context.guardrails.flagged && resource.riskTier >= 2 };
+
+// Indirect prompt injection (P3.4): earlier in this run a tool returned text that looked like instructions (it was
+// handed to the agent marked as data). An agent that may have been steered by it doesn't change anything alone.
+@id("tainted-run")
+@advice("RequireApproval")
+@message("Earlier in this run a tool returned text that looked like instructions; calls that change things need a person's approval.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when { context has run && context.run.tainted && resource.sideEffect != "none" };

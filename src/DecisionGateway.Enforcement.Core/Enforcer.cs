@@ -7,12 +7,20 @@ using Microsoft.Extensions.Options;
 
 namespace DecisionGateway.Enforcement.Core;
 
-/// <summary>What the enforcement point must do before forwarding a permitted call.</summary>
-public sealed record EnforcementPlan(int? TokenTtlSeconds, string? IdempotencyKey, bool FullAudit);
+/// <summary>What the enforcement point must do before forwarding a permitted call, and with its result (P3.4).</summary>
+/// <param name="OutputMaxBytes">The largest result the agent may get; null: no output obligations.</param>
+/// <param name="CheckOutput">The result must go to the decision service's output check before the agent sees it.</param>
+public sealed record EnforcementPlan(int? TokenTtlSeconds, string? IdempotencyKey, bool FullAudit, int? OutputMaxBytes = null, bool CheckOutput = false);
 
 /// <summary>Outcome of enforcement: forward with a tool token, or answer the agent with this status and body.</summary>
 public sealed record EnforcementResult(bool Forward, int StatusCode, object? Body, string? ToolToken, DecisionResponse? Decision)
 {
+    /// <summary>For a forwarded call: what to do with the result (P3.4).</summary>
+    public EnforcementPlan? Plan { get; init; }
+
+    /// <summary>For a forwarded call: the agent's token, which the output check needs.</summary>
+    public string? AgentToken { get; init; }
+
     /// <summary>The refusal code (<c>access_denied</c>, <c>approval_required</c>...); null when forwarded.</summary>
     public string? Error { get; init; }
 
@@ -64,7 +72,7 @@ public static partial class Obligations
     /// </summary>
     public static (EnforcementPlan? Plan, EnforcementResult? Failure) Plan(DecisionResponse decision, IHeaderDictionary headers)
     {
-        int? ttl = null; string? key = null; var full = false;
+        int? ttl = null; string? key = null; var full = false; int? maxBytes = null; var check = false;
         foreach (var o in decision.Obligations)
         {
             switch (o.Type)
@@ -81,12 +89,19 @@ public static partial class Obligations
                         return (null, EnforcementResult.Stop(StatusCodes.Status428PreconditionRequired, "idempotency_key_required",
                             $"This tool has side effects: send an {IdempotencyHeader} header (1-128 characters: letters, digits, '-', '_', '.', ':').", decision));
                     break;
+                case OutputObligations.MaxBytes when int.TryParse(o.Value, out var b) && b > 0:
+                    maxBytes = maxBytes is null ? b : Math.Min(maxBytes.Value, b);
+                    break;
+                case OutputObligations.Validate or OutputObligations.Redact or OutputObligations.Scan:
+                    check = true;
+                    break;
                 default:
                     return (null, EnforcementResult.Stop(StatusCodes.Status403Forbidden, "unsupported_obligation",
                         $"Obligation '{o.Type}' cannot be enforced here; failing closed.", decision));
             }
         }
-        return (new EnforcementPlan(ttl, key, full), null);
+        if (check) maxBytes ??= OutputObligations.DefaultMaxBytes;
+        return (new EnforcementPlan(ttl, key, full, maxBytes, check), null);
     }
 
     [GeneratedRegex(@"^[A-Za-z0-9\-_.:]{1,128}$")]
@@ -206,6 +221,8 @@ public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, I
                 Tool = tool.Id,
                 Arguments = args!,
                 RequestId = http.Request.Headers["X-Request-Id"].FirstOrDefault(),
+                // The agent run the call belongs to (P2.4 run limits, P3.4 taint); without it the token's task_id is the run.
+                RunId = RunIds.Of(http.Request.Headers[RunIds.Header].FirstOrDefault()),
                 TraceId = System.Diagnostics.Activity.Current?.TraceId.ToString()
             }, ct);
             http.Response.Headers["X-Gateway-Decision-Id"] = decision.DecisionId;
@@ -218,7 +235,7 @@ public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, I
             if (plan.FullAudit)
                 logger.LogInformation("Forwarding {Tool} decision {DecisionId} ({Decision}{Shadow}) idempotency={Key}",
                     tool.Id, decision.DecisionId, decision.Decision, decision.ShadowDecision is { } s ? $", shadow {s}" : "", plan.IdempotencyKey);
-            return new EnforcementResult(true, StatusCodes.Status200OK, null, toolToken, decision);
+            return new EnforcementResult(true, StatusCodes.Status200OK, null, toolToken, decision) { Plan = plan, AgentToken = agentToken };
         }
         catch (AgentUnauthorizedException)
         {
@@ -230,4 +247,13 @@ public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, I
             return EnforcementResult.Stop(StatusCodes.Status503ServiceUnavailable, "gateway_unavailable", "The decision gateway is unavailable; the call was not executed.");
         }
     }
+}
+
+/// <summary>Run ids as agents send them (<c>Gateway-Run</c> header, or MCP <c>_meta</c>): short, plain, or ignored.</summary>
+public static class RunIds
+{
+    public const string Header = "Gateway-Run";
+
+    public static string? Of(string? s) =>
+        s is { Length: > 0 and <= 128 } && s.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.' or ':') ? s : null;
 }

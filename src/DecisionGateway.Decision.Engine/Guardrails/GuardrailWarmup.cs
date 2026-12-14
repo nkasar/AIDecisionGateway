@@ -28,7 +28,7 @@ public sealed class GuardrailWarmup(IEnumerable<IGuardrailProvider> providers, I
         {
             var schemas = 0;
             foreach (var tool in await registry.ListToolsAsync(ct))
-                foreach (var use in tool.Guardrails?.Input.Where(u => u.Provider == GuardrailProviders.Schema) ?? [])
+                foreach (var use in (tool.Guardrails is { } g ? g.Input.Concat(g.Output) : []).Where(u => u.Provider == GuardrailProviders.Schema))
                     if (use.Settings is { } s && s.TryGetProperty("schema", out var schema))
                     {
                         try { SchemaGuardrail.Compile(schema); schemas++; }

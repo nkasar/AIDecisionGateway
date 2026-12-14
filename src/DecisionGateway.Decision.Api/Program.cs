@@ -125,6 +125,21 @@ app.MapPost("/v1/decisions", async (DecisionRequest request, HttpContext http, I
     return Results.Ok(await engine.DecideAsync(request, principal, pep, ct));
 }).RequireAuthorization("agent").WithName("Decide");
 
+// Output check (P3.4): an enforcement point hands over a tool's result before the agent sees it. Only enforcement
+// points may ask (X-Pep-Authorization), with the agent's token, for a decision made for that agent.
+app.MapPost("/v1/decisions/{id}/output", async (string id, OutputCheckRequest request, HttpContext http,
+    DecisionGateway.Decision.Engine.Guardrails.OutputGuard guard, CancellationToken ct) =>
+{
+    var (pepOk, pep) = await PepAuth.ResolveAsync(http);
+    if (!pepOk) return PepAuth.Rejected();
+    if (pep is null)
+        return Results.Json(new { error = "pep_required", error_description = $"Only an enforcement point may check a result: send {PepAuth.Header}." }, statusCode: 403);
+    var outcome = await guard.CheckAsync(id, PrincipalFactory.FromClaims(http.User)!, pep, request, ct);
+    return outcome.Response is { } response
+        ? Results.Ok(response)
+        : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
+}).RequireAuthorization("agent").WithName("CheckOutput");
+
 // Several tool calls planned by one agent turn, decided together (results in request order).
 app.MapPost("/v1/decisions:batch", async (BatchDecisionRequest batch, HttpContext http, IDecisionEngine engine, CancellationToken ct) =>
 {

@@ -14,6 +14,12 @@ public sealed class DecisionContext
     public string? ResourceObject { get; set; }
 
     public List<Obligation> Obligations { get; } = [];
+
+    /// <summary>The run ledger's view of this call's run (P3.4), read by the Policy stage; null when no ledger is configured.</summary>
+    public RunState? Run { get; set; }
+
+    /// <summary>Where this call's run is kept in the run ledger.</summary>
+    public RunKey RunKey => RunKey.Of(Principal.TenantId, Principal.Subject, Principal.Actors, Request.RunId ?? Principal.TaskId);
     public List<Reason> Escalations { get; } = [];
     public HashSet<DecisionOutcome> EscalationKinds { get; } = [];
 

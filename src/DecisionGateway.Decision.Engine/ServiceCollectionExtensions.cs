@@ -21,6 +21,10 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IGuardrailProvider, Guardrails.SecretsGuardrail>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IGuardrailProvider, Guardrails.EgressGuardrail>());
         services.AddHostedService<Guardrails.GuardrailWarmup>();
+        // Output checks (P3.4) and the run ledger they taint, read by the Policy stage.
+        services.AddSingleton<Guardrails.OutputGuard>();
+        services.AddOptions<RunLedgerOptions>().BindConfiguration(RunLedgerOptions.Section);
+        services.TryAddSingleton<IRunLedger, InMemoryRunLedger>();
         services.AddSingleton<IDecisionStage, StepUpStage>();
         services.AddSingleton<IDecisionStage, BudgetStage>();
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();

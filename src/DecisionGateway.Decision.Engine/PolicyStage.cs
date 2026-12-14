@@ -37,12 +37,22 @@ public sealed class BusinessHoursOptions
 /// never change the decision: their matches are counted and recorded as "would deny". Fails closed: no bundle, or
 /// any evaluation error, is a deny.
 /// </summary>
-public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOptions> hours, DecisionMetrics? metrics = null) : IDecisionStage
+public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOptions> hours, DecisionMetrics? metrics = null, IRunLedger? ledger = null) : IDecisionStage
 {
     public string Name => "Policy";
     public int Order => 620;
 
-    public ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct) => ValueTask.FromResult(Evaluate(ctx));
+    public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
+    {
+        // The run ledger (P3.4): was this run, or this agent for this user lately, handed text that looked like instructions?
+        // Unreadable means tainted: policy then asks a person rather than letting a possibly steered agent act.
+        if (ledger is not null)
+        {
+            try { ctx.Run = await ledger.GetAsync(ctx.RunKey, ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { ctx.Run = new RunState(true, ["unknown (run ledger unavailable)"]); }
+        }
+        return Evaluate(ctx);
+    }
 
     private StageResult Evaluate(DecisionContext ctx)
     {
@@ -115,6 +125,15 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
             ["withinBusinessHours"] = within
         };
         if (ctx.Principal.IsDelegated) context["user"] = ctx.Principal.Subject;
+        if (ctx.Run is { Tainted: true } run)
+        {
+            // Left out for clean runs, so decisions recorded before P3.4 replay unchanged.
+            context["run"] = new JsonObject
+            {
+                ["tainted"] = true,
+                ["sources"] = new JsonArray([.. run.Sources.Select(s => (JsonNode)s)])
+            };
+        }
         if (ctx.Guardrails.Count > 0)
         {
             // Only enforced flags count: shadow verdicts are watched, never acted on. Left out for tools without

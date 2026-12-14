@@ -39,16 +39,39 @@ public sealed class InjectionModel : IDisposable
         logger.LogInformation("Injection model {Model} loaded and warmed up in {Ms} ms", Name, started.ElapsedMilliseconds);
     }
 
-    /// <summary>Probability that the text is a prompt injection, or null when it has more than <paramref name="maxTokens"/> tokens.</summary>
-    public (double? Score, int Tokens) Score(string text, int maxTokens)
+    /// <summary>Most tokens a windowed text may have (8 windows of 512): beyond it the text is not scored.</summary>
+    public const int MaxWindowedTokens = 4096;
+
+    /// <summary>
+    /// Probability that the text is a prompt injection, or null when it has more than <paramref name="maxTokens"/> tokens.
+    /// With <paramref name="windows"/>, a longer text (up to <see cref="MaxWindowedTokens"/>) is scored in overlapping
+    /// windows of <paramref name="maxTokens"/> and the highest score counts: an instruction anywhere in it is found.
+    /// </summary>
+    public (double? Score, int Tokens) Score(string text, int maxTokens, bool windows = false)
     {
         var ids = _tokenizer.EncodeToIds(text);
         var tokens = ids.Count + 2;
-        if (tokens > maxTokens) return (null, tokens);
+        if (tokens <= maxTokens) return (Run(ids, 0, ids.Count), tokens);
+        if (!windows || tokens > MaxWindowedTokens) return (null, tokens);
+
+        var size = maxTokens - 2;
+        var stride = Math.Max(size - 32, size / 2);   // 32 tokens overlap, so an instruction across a boundary is seen whole
+        double top = 0;
+        for (var start = 0; start < ids.Count; start += stride)
+        {
+            top = Math.Max(top, Run(ids, start, Math.Min(size, ids.Count - start)));
+            if (start + size >= ids.Count) break;
+        }
+        return (top, tokens);
+    }
+
+    private double Run(IReadOnlyList<int> ids, int offset, int count)
+    {
+        var tokens = count + 2;
 
         var input = new long[tokens];
         input[0] = Cls;
-        for (var i = 0; i < ids.Count; i++) input[i + 1] = ids[i];
+        for (var i = 0; i < count; i++) input[i + 1] = ids[offset + i];
         input[^1] = Sep;
         var dims = new[] { 1, tokens };
         var feeds = _inputs.Select(name => NamedOnnxValue.CreateFromTensor(name, new DenseTensor<long>(name switch
@@ -62,7 +85,7 @@ public sealed class InjectionModel : IDisposable
         var max = Math.Max(logits[0], logits[1]);
         var safe = Math.Exp(logits[0] - max);
         var injection = Math.Exp(logits[1] - max);
-        return (injection / (safe + injection), tokens);
+        return injection / (safe + injection);
     }
 
     public void Dispose() => _session.Dispose();

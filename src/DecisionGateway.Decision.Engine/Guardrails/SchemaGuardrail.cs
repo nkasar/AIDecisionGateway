@@ -17,7 +17,7 @@ public sealed class SchemaGuardrail : IGuardrailProvider
 {
     public string Name => GuardrailProviders.Schema;
     public string Version => "1.0.0";
-    public GuardrailPhase Phases => GuardrailPhase.Input;
+    public GuardrailPhase Phases => GuardrailPhase.Both;
 
     /// <summary>Findings past this many are dropped: one bad call shouldn't fill the audit.</summary>
     private const int MaxFindings = 10;

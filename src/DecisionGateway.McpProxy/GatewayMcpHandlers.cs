@@ -18,6 +18,7 @@ public sealed class GatewayMcpHandlers(
     ToolTokenClient tokens,
     IHttpContextAccessor httpAccessor,
     ILogger<GatewayMcpHandlers> logger,
+    OutputEnforcer outputs,
     EnforcementMetrics? metrics = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -118,6 +119,30 @@ public sealed class GatewayMcpHandlers(
             await using var upstream = await catalog.ConnectAsync(entry.Tool.Mcp.Server, toolToken, plan.IdempotencyKey, ct);
             var upstreamArgs = args.ToDictionary(kv => kv.Key, kv => (object?)kv.Value);
             var result = await upstream.CallToolAsync(entry.Tool.Mcp.Tool, upstreamArgs, cancellationToken: ct);
+            if (plan.OutputMaxBytes is not null)
+            {
+                // Output obligations (P3.4): the agent gets the checked result, or a refusal saying why not.
+                var json = JsonSerializer.SerializeToNode(result, McpJsonUtilities.DefaultOptions);
+                var bytes = System.Text.Encoding.UTF8.GetByteCount(json?.ToJsonString() ?? "");
+                var forwarded = new EnforcementResult(true, 200, null, toolToken, decision) { Plan = plan, AgentToken = agentToken };
+                var outcome = await outputs.ApplyAsync(forwarded, entry.Tool, json, bytes, "mcp", ct);
+                if (outcome.Withheld)
+                {
+                    call.Outcome = outcome.Error!;
+                    return Refused(EnforcementResult.Stop(0, outcome.Error!, outcome.Message!, decision) with
+                    {
+                        Body = new { error = outcome.Error, message = outcome.Message, decisionId = decision.DecisionId, checkId = outcome.Check?.CheckId, reasons = outcome.Check?.Reasons }
+                    });
+                }
+                if (outcome.Check is { Verdict: not OutputVerdict.Pass })
+                    result = outcome.Content.Deserialize<CallToolResult>(McpJsonUtilities.DefaultOptions) ?? result;
+                if (outcome.Check is { } check)
+                {
+                    result.Meta ??= new System.Text.Json.Nodes.JsonObject();
+                    result.Meta["io.decisiongateway/outputCheck"] = check.CheckId;
+                    if (check.Tainted) result.Meta["io.decisiongateway/tainted"] = true;
+                }
+            }
             if (plan.FullAudit)
                 logger.LogInformation("Forwarded {Tool} decision {DecisionId} ({Decision}) idempotency={Key} upstreamError={IsError}",
                     entry.Tool.Id, decision.DecisionId, decision.Decision, plan.IdempotencyKey, result.IsError);
@@ -154,7 +179,7 @@ public sealed class GatewayMcpHandlers(
     /// <summary>Key in a tools/call's <c>_meta</c> for the agent run the call belongs to (per-run limits).</summary>
     public const string RunMetaKey = "io.decisiongateway/run";
 
-    public const string RunHeader = "Gateway-Run";
+    public const string RunHeader = RunIds.Header;
 
     /// <summary>
     /// Key in a tools/call's <c>_meta</c> (or the <c>Gateway-Confirm</c> header) asking, when the call needs step-up, for a
@@ -171,8 +196,7 @@ public sealed class GatewayMcpHandlers(
         p?.Meta?[key] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;
 
     /// <summary>A run id goes into budget keys: letters, digits and <c>-_.:</c>, at most 128 characters; anything else is ignored.</summary>
-    internal static string? RunIdOf(string? s) =>
-        s is { Length: > 0 and <= 128 } && s.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.' or ':') ? s : null;
+    internal static string? RunIdOf(string? s) => RunIds.Of(s);
 
     internal static string? ApprovalGrantOf(CallToolRequestParams? p) =>
         p?.Meta?[ApprovalMetaKey] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s) ? s : null;

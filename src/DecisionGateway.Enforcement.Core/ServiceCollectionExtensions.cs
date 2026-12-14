@@ -13,6 +13,8 @@ public static class ServiceCollectionExtensions
         services.AddHttpClient(nameof(PepTokenProvider));
         services.AddSingleton<PepTokenProvider>(); // caches its token across requests
         services.AddHttpClient<DecisionClient>();
+        services.AddHttpClient<OutputCheckClient>();
+        services.AddTransient<OutputEnforcer>();
         services.AddHttpClient<ToolTokenClient>();
         services.AddMetrics();
         services.AddSingleton<EnforcementMetrics>();

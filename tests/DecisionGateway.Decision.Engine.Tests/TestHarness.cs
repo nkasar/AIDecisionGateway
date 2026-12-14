@@ -83,6 +83,12 @@ public sealed class TestHarness
     /// <summary>Stand-ins for the injection classifier and Presidio (P3.2).</summary>
     public FakeContentServices ContentServices { get; } = new();
 
+    /// <summary>The run ledger output checks taint and the Policy stage reads (P3.4).</summary>
+    public IRunLedger Ledger { get; init; } = new InMemoryRunLedger(Microsoft.Extensions.Options.Options.Create(new RunLedgerOptions()));
+
+    /// <summary>The output check, sharing this harness's audit trail, registry, providers and ledger.</summary>
+    public DecisionGateway.Decision.Engine.Guardrails.OutputGuard Output => new(Audit, Registry, Providers(), Metrics, Ledger, Clock);
+
     private IReadOnlyList<IGuardrailProvider> Providers()
     {
         IReadOnlyList<IGuardrailProvider> providers = GuardrailProviders ??
@@ -106,7 +112,7 @@ public sealed class TestHarness
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
             new GuardrailsStage(Providers(), Metrics, policy: Policy is not null ? new PolicyDecidesGuardrailFlags() : null),
-            .. (Policy is not null ? new IDecisionStage[] { new PolicyStage(Policy, Microsoft.Extensions.Options.Options.Create(Hours), Metrics) } : []),
+            .. (Policy is not null ? new IDecisionStage[] { new PolicyStage(Policy, Microsoft.Extensions.Options.Options.Create(Hours), Metrics, Ledger) } : []),
             .. (StepUp ? new IDecisionStage[] { new StepUpStage() } : []),
             new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),
             new ApprovalStage(Approvals)

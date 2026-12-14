@@ -44,7 +44,43 @@ app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
     }
     http.Request.Headers.Authorization = "Bearer " + result.ToolToken;
     DpopGuard.StripProof(http.Request);
-    await next();
+    if (result.Plan?.OutputMaxBytes is not { } maxBytes)
+    {
+        await next();
+        return;
+    }
+
+    // Output obligations (P3.4): hold the tool's response, check it, and only then answer the agent.
+    http.Request.Headers.AcceptEncoding = "identity";
+    var agentBody = http.Response.Body;
+    var held = new HeldResponse(maxBytes);
+    http.Response.Body = held;
+    try { await next(); }
+    finally { http.Response.Body = agentBody; }
+
+    var outputs = http.RequestServices.GetRequiredService<OutputEnforcer>();
+    var (content, readable) = HeldResponse.Parse(held, http.Response.ContentType);
+    var outcome = readable || held.Length == 0
+        ? held.Length == 0 && !result.Plan.CheckOutput ? new OutputOutcome(false, null)
+          : await outputs.ApplyAsync(result, tool, content, held.Length, "http", http.RequestAborted)
+        : new OutputOutcome(true, null, OutputOutcome.WithheldError, "The tool returned content the output checks can't read (not JSON or text); it was withheld.");
+
+    http.Response.Headers.ContentLength = null;
+    http.Response.Headers.Remove("Content-Encoding");
+    if (outcome.Check is { } check) http.Response.Headers["X-Gateway-Output-Check"] = check.CheckId;
+    if (outcome.Withheld)
+    {
+        http.Response.Headers.Remove("Content-Type");
+        await Results.Json(new { error = outcome.Error, message = outcome.Message, decisionId = result.Decision!.DecisionId, checkId = outcome.Check?.CheckId,
+            reasons = outcome.Check?.Reasons }, statusCode: StatusCodes.Status502BadGateway).ExecuteAsync(http);
+        return;
+    }
+    if (held.Length == 0) return;
+    var bytes = outcome.Content is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var text) && http.Response.ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) != true
+        ? System.Text.Encoding.UTF8.GetBytes(text)
+        : System.Text.Encoding.UTF8.GetBytes(outcome.Content?.ToJsonString(OutputJson.Relaxed) ?? "null");
+    http.Response.ContentLength = bytes.Length;
+    await http.Response.Body.WriteAsync(bytes, http.RequestAborted);
 }));
 
 app.Run();

@@ -143,8 +143,12 @@ await using (var away = await Session.StartAsync("alice", "invoice-assistant", m
 // ---- Pilot 2: support-copilot acting for bob (support) -----------------------------------------
 await using (var bob = await Session.StartAsync("bob", "support-copilot"))
 {
-    Check("bob/support-copilot: tools offered", string.Join(",", bob.Tools.Select(t => t.Name).Order()), "invoices.get,kb.search,tickets.create");
+    Check("bob/support-copilot: tools offered", string.Join(",", bob.Tools.Select(t => t.Name).Order()), "invoices.get,kb.search,tickets.create,tickets.get");
     await Run(bob, "search the KB for 'reset vpn' (decided in-process)", "kb.search", new() { ["query"] = "reset vpn" }, "ok");
+    // Tool results are checked before the model sees them (P3.4): the customer's card number is masked.
+    var ticket = await Run(bob, "read ticket TCK-900 (the customer quotes a card)", "tickets.get", new() { ["ticketId"] = "TCK-900" }, "ok");
+    var body = ticket.ValueKind == JsonValueKind.Object && ticket.TryGetProperty("ticket", out var tk) ? tk.GetProperty("body").GetString() ?? "" : ticket.ToString();
+    Check("bob/support-copilot: card masked in the result", body.Contains("<CREDIT_CARD>") && !body.Contains("4111 1111") ? "masked" : "NOT masked: " + body, "masked");
     await Run(bob, "open a ticket in the support queue", "tickets.create", new() { ["queue"] = "support", ["title"] = "VPN down" }, "ok", callId: $"pilot-ticket-{runId}");
     await Run(bob, "open a ticket in the finance queue", "tickets.create", new() { ["queue"] = "finance", ["title"] = "Refund" }, GatewayToolOutcome.Denied);
     await Run(bob, "show invoice INV-77 (not his)", "invoices.get", new() { ["invoiceId"] = "INV-77" }, GatewayToolOutcome.Denied);
@@ -349,6 +353,14 @@ sealed class Session : IAsyncDisposable
             using var resp = await gateway.Http.PostAsJsonAsync($"tools/queues/{Uri.EscapeDataString(queue)}/tickets", new { title }, ct);
             return await resp.ReadToolResultAsync(ct);
         }, "tickets.create", "Opens a ticket in a queue.").ViaGatewayProxy("tickets.create");
+
+        // The ticket as the customer wrote it. The proxy checks the result first (P3.4): masked where this agent
+        // isn't cleared, instructions marked as data.
+        yield return AIFunctionFactory.Create(async (string ticketId, CancellationToken ct) =>
+        {
+            using var resp = await gateway.Http.GetAsync($"tools/tickets/{Uri.EscapeDataString(ticketId)}", ct);
+            return await resp.ReadToolResultAsync(ct);
+        }, "tickets.get", "Reads a support ticket by id.").ViaGatewayProxy("tickets.get");
 
         // A knowledge-base search that runs inside the agent: there is no proxy, so the SDK asks the
         // decision service before every call and the function only runs on a permit.

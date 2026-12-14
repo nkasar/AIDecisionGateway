@@ -25,8 +25,15 @@ public sealed record ToolGuardrails
     /// <summary>Checks on the arguments, run by the decision service before the tool is called.</summary>
     public GuardrailUse[] Input { get; init; } = [];
 
-    /// <summary>Checks on the tool's result, run by the enforcement points (P3.4; accepted and reviewed now, not yet run).</summary>
+    /// <summary>
+    /// Checks on the tool's result (P3.4). The decision turns them into output obligations; the enforcement point sends
+    /// the result to the decision service's output check before the agent sees it. <see cref="GuardrailUse.Arguments"/>
+    /// names top-level properties of the result.
+    /// </summary>
     public GuardrailUse[] Output { get; init; } = [];
+
+    /// <summary>The largest result the agent may get, in bytes, when the tool has output checks (default 1 MiB).</summary>
+    public int? OutputMaxBytes { get; init; }
 }
 
 /// <summary>One provider on one tool.</summary>
@@ -67,7 +74,7 @@ public static class GuardrailProviders
     /// <summary>The providers the gateway ships and where each can run. The registry refuses manifests that name any other.</summary>
     public static readonly IReadOnlyDictionary<string, GuardrailPhase> Known = new Dictionary<string, GuardrailPhase>(StringComparer.Ordinal)
     {
-        [Schema] = GuardrailPhase.Input,
+        [Schema] = GuardrailPhase.Both,
         [Secrets] = GuardrailPhase.Both,
         [Injection] = GuardrailPhase.Both,
         [Pii] = GuardrailPhase.Both,
@@ -77,8 +84,11 @@ public static class GuardrailProviders
     /// <summary>Default time a provider gets per call (doc 07 §8).</summary>
     public const int DefaultTimeoutMs = 150;
 
+    /// <summary>Default time an output check gets: results are longer than arguments.</summary>
+    public const int DefaultOutputTimeoutMs = 1000;
+
     /// <summary>Bounds for <see cref="GuardrailUse.TimeoutMs"/>.</summary>
-    public const int MinTimeoutMs = 10, MaxTimeoutMs = 2000;
+    public const int MinTimeoutMs = 10, MaxTimeoutMs = 5000;
 
     /// <summary>
     /// Why this manifest's guardrails are not valid, or empty. Checks provider names and phases, timeouts and argument

@@ -42,6 +42,15 @@
     { "name": "guardrails ran and found nothing: allowed",
       "context": { "guardrails": { "flagged": false, "providers": [] } }, "expect": "allow" },
 
+    { "name": "tainted run: a payment needs approval",
+      "context": { "run": { "tainted": true, "sources": ["tickets.get"] } }, "expect": "approval", "policies": ["tainted-run"] },
+    { "name": "tainted run: creating a ticket needs approval",
+      "tool": { "id": "tickets.create", "riskTier": 2, "sideEffect": "reversible", "classification": 1 },
+      "context": { "run": { "tainted": true, "sources": ["tickets.get"] } }, "expect": "approval", "policies": ["tainted-run"] },
+    { "name": "tainted run: reading is still allowed",
+      "tool": { "id": "tickets.get", "riskTier": 2, "sideEffect": "none", "classification": 2 },
+      "context": { "run": { "tainted": true, "sources": ["tickets.get"] } }, "expect": "allow" },
+
     { "name": "shadow: autonomous agent reading confidential data is allowed but reported",
       "agent": { "id": "report-bot", "autonomy": "autonomous", "riskTier": 1 },
       "tool": { "id": "invoices.get", "riskTier": 1, "sideEffect": "none", "classification": 2 },

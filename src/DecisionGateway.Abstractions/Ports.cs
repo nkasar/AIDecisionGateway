@@ -98,6 +98,14 @@ public sealed record AuditRecord
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<GuardrailTrace>? Guardrails { get; init; }
 
+    /// <summary>The agent run the call said it belongs to (P3.4: where the output check records taint).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? RunId { get; init; }
+
+    /// <summary>For an <see cref="AuditKinds.Output"/> record: the decision whose tool result was checked.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? OutputOf { get; init; }
+
     public string PrevHash { get; init; } = "";
     public string Hash { get; init; } = "";
 }
@@ -107,6 +115,9 @@ public sealed record AuditVerification(bool Valid, long RecordsChecked, long? Fi
 public static class AuditKinds
 {
     public const string Admin = "admin";
+
+    /// <summary>A tool result checked before the agent saw it (P3.4); <see cref="AuditRecord.OutputOf"/> names the decision.</summary>
+    public const string Output = "output";
     /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
     public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent";
 

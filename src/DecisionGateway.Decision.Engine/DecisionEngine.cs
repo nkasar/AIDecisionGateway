@@ -265,6 +265,39 @@ public sealed class DecisionEngine(
         if (ctx.Tool.RiskTier >= 2) ctx.Obligations.Add(new Obligation("audit.level", "full"));
         if (ctx.Tool.RiskTier >= 3) ctx.Obligations.Add(new Obligation("downstream.token.ttl", "60"));
         if (ctx.Tool.SideEffect != SideEffect.None) ctx.Obligations.Add(new Obligation("idempotency", "required"));
+        if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations) AddOutputObligations(ctx);
+    }
+
+    /// <summary>
+    /// P3.4: the tool's output guardrails become obligations the enforcement point must carry out on the result. Shadow
+    /// checks count too: the result still goes to the output check, which records them without acting.
+    /// </summary>
+    private static void AddOutputObligations(DecisionContext ctx)
+    {
+        if (ctx.Tool is not { Guardrails.Output: { Length: > 0 } uses } tool) return;
+        ctx.Obligations.Add(new Obligation(OutputObligations.MaxBytes, (tool.Guardrails.OutputMaxBytes ?? OutputObligations.DefaultMaxBytes).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        foreach (var use in uses)
+        {
+            switch (use.Provider)
+            {
+                case GuardrailProviders.Schema:
+                    ctx.Obligations.Add(new Obligation(OutputObligations.Validate, GuardrailProviders.Schema));
+                    break;
+                case GuardrailProviders.Pii:
+                    var entities = use.Settings is { ValueKind: System.Text.Json.JsonValueKind.Object } s && s.TryGetProperty("entities", out var e) && e.ValueKind == System.Text.Json.JsonValueKind.Array
+                        ? e.EnumerateArray().Where(x => x.ValueKind == System.Text.Json.JsonValueKind.String).Select(x => x.GetString()!)
+                        : PiiEntities.Default;
+                    // Only what this agent isn't cleared for is masked; the rest is still looked for and recorded.
+                    ctx.Obligations.Add(new Obligation(OutputObligations.Redact, string.Join(',', OutputObligations.RedactFor(entities, ctx.Agent?.MaxClassification))));
+                    break;
+                case GuardrailProviders.Injection:
+                    ctx.Obligations.Add(new Obligation(OutputObligations.Scan, GuardrailProviders.Injection));
+                    break;
+                default:
+                    ctx.Obligations.Add(new Obligation(OutputObligations.Scan, use.Provider));
+                    break;
+            }
+        }
     }
 
     private async Task<DecisionResponse> AuditAsync(DecisionResponse response, DecisionContext ctx, string? enforcementPoint, CancellationToken ct)
@@ -286,6 +319,7 @@ public sealed class DecisionEngine(
             DurationMs = response.DurationMs,
             TraceId = ctx.Request.TraceId ?? Activity.Current?.TraceId.ToString(),
             TaskId = ctx.Principal.TaskId,
+            RunId = ctx.Request.RunId,
             ShadowDecision = response.ShadowDecision,
             EnforcementPoint = enforcementPoint,
             ApprovalId = response.ApprovalId ?? ctx.Approval?.ApprovalId,

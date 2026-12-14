@@ -4,7 +4,8 @@
 //
 // POST /v1/injection { "texts": ["..."], "maxTokens": 64 }
 //   -> { "model": "deberta-v3-base-prompt-injection-v2@90c9989", "results": [ { "score": 0.98, "tokens": 23 } ] }
-// A text longer than maxTokens is not scored ("score": null): the gateway scans long texts after the response (P3.3).
+// A text longer than maxTokens is not scored ("score": null), unless "windows": true (tool results, P3.4): then texts
+// up to 4096 tokens are scored in overlapping windows of maxTokens and the highest score is returned.
 using DecisionGateway.Guardrails.Classifier;
 
 // The container's health check (the chiseled image has no shell or curl): ready once the model is loaded.
@@ -29,14 +30,14 @@ app.MapPost("/v1/injection", (ClassifyRequest req) =>
 {
     if (req.Texts is not { Length: > 0 and <= 64 }) return Results.BadRequest(new { error = "texts: 1 to 64 strings" });
     var maxTokens = Math.Clamp(req.MaxTokens ?? 64, 8, InjectionModel.ModelMaxTokens);
-    var results = req.Texts.Select(t => model.Score(t ?? "", maxTokens)).Select(r => new ClassifyResult(r.Score, r.Tokens)).ToArray();
+    var results = req.Texts.Select(t => model.Score(t ?? "", maxTokens, req.Windows == true)).Select(r => new ClassifyResult(r.Score, r.Tokens)).ToArray();
     return Results.Ok(new ClassifyResponse(model.Name, results));
 });
 
 await app.RunAsync();
 return 0;
 
-internal sealed record ClassifyRequest(string?[]? Texts, int? MaxTokens);
+internal sealed record ClassifyRequest(string?[]? Texts, int? MaxTokens, bool? Windows);
 internal sealed record ClassifyResponse(string Model, ClassifyResult[] Results);
 internal sealed record ClassifyResult(double? Score, int Tokens);
 

@@ -76,6 +76,9 @@ public static class Rules
         if (StepUpLoosened(StepUpPolicy.Effective(before), StepUpPolicy.Effective(after))) reasons.Add("step-up turned off, weakened or allowed an older sign-in");
         if (before.Mcp != after.Mcp) reasons.Add(before.Mcp?.Pin != after.Mcp?.Pin ? "MCP pin changed" : "MCP binding changed");
         reasons.AddRange(GuardrailsLoosened(before.Guardrails, after.Guardrails));
+        if ((after.Guardrails?.OutputMaxBytes ?? OutputObligations.DefaultMaxBytes) > (before.Guardrails?.OutputMaxBytes ?? OutputObligations.DefaultMaxBytes)
+            && after.Guardrails?.Output.Length > 0)
+            reasons.Add("larger results allowed (outputMaxBytes)");
         return [.. reasons];
     }
 

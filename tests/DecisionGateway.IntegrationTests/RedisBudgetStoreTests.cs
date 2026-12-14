@@ -91,4 +91,24 @@ public sealed class RedisBudgetStoreTests : IAsyncLifetime
         Assert.Equal([30_000L], (await _store.TryConsumeAsync([deadline], Now.AddSeconds(30), Ct)).Used);
         Assert.False((await _store.TryConsumeAsync([deadline], Now.AddSeconds(61), Ct)).Allowed);
     }
+
+    [Fact]
+    public async Task The_redis_run_ledger_keeps_taint_per_run_with_an_expiry()
+    {
+        var ledger = new RedisRunLedger(_mux, Microsoft.Extensions.Options.Options.Create(new RunLedgerOptions()));
+        var run1 = RunKey.Of("contoso", "user:bob", ["agent:support-copilot"], "ledger-run-1");
+        var run2 = RunKey.Of("contoso", "user:bob", ["agent:support-copilot"], "ledger-run-2");
+
+        Assert.Equal(RunState.Clean, await ledger.GetAsync(run1, Ct));
+        await ledger.MarkTaintedAsync(run1, "tickets.get", Ct);
+        await ledger.MarkTaintedAsync(run1, "tickets.get", Ct);
+        await ledger.MarkTaintedAsync(run1, "kb.search", Ct);
+
+        Assert.Equal(["kb.search", "tickets.get"], (await ledger.GetAsync(run1, Ct)).Sources);
+        Assert.True((await ledger.GetAsync(run2, Ct)).Tainted);            // the agent and user's window
+        Assert.False((await ledger.GetAsync(RunKey.Of("contoso", "user:alice", ["agent:support-copilot"], "ledger-run-1"), Ct)).Tainted);
+        var db = _mux.GetDatabase();
+        Assert.InRange((await db.KeyTimeToLiveAsync("dg:ledger:run:contoso:agent:support-copilot:user:bob:ledger-run-1"))!.Value, TimeSpan.FromHours(23), TimeSpan.FromHours(24));
+        Assert.InRange((await db.KeyTimeToLiveAsync("dg:ledger:window:contoso:agent:support-copilot:user:bob"))!.Value, TimeSpan.FromMinutes(29), TimeSpan.FromMinutes(30));
+    }
 }

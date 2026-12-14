@@ -338,10 +338,10 @@ public sealed class GuardrailTests
             Output = [new GuardrailUse { Provider = "secrets", Mode = GuardrailMode.Shadow }]
         }));
         Assert.Contains("unknown guardrail provider 'toxicity'", GuardrailProviders.Problems(new ToolGuardrails { Input = [new GuardrailUse { Provider = "toxicity" }] }));
-        Assert.Contains("guardrail 'schema' cannot check output", GuardrailProviders.Problems(new ToolGuardrails { Output = [new GuardrailUse { Provider = "schema" }] }));
+        Assert.Contains("guardrail 'egress' cannot check output", GuardrailProviders.Problems(new ToolGuardrails { Output = [new GuardrailUse { Provider = "egress" }] }));
         Assert.Contains("guardrail 'secrets' listed twice for input",
             GuardrailProviders.Problems(new ToolGuardrails { Input = [new GuardrailUse { Provider = "secrets" }, new GuardrailUse { Provider = "secrets" }] }));
-        Assert.Contains("guardrail 'secrets' timeout must be 10-2000 ms",
+        Assert.Contains("guardrail 'secrets' timeout must be 10-5000 ms",
             GuardrailProviders.Problems(new ToolGuardrails { Input = [new GuardrailUse { Provider = "secrets", TimeoutMs = 5 }] }));
     }
 

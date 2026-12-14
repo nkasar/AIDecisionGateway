@@ -41,7 +41,8 @@ if (durable)
     pdp.WithReference(auditDb).WaitFor(auditDb)
        .WithReference(redis).WaitFor(redis)
        .WithEnvironment("Gateway__Audit__Provider", "Postgres")
-       .WithEnvironment("Gateway__KillSwitch__Provider", "Redis");
+       .WithEnvironment("Gateway__KillSwitch__Provider", "Redis")
+       .WithEnvironment("Gateway__RunLedger__Provider", "Redis");
 }
 
 builder.Build().Run();

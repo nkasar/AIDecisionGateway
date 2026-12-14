@@ -77,15 +77,20 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
     public const double DefaultThreshold = 0.5;
     public const int DefaultMaxTokens = 64;
 
+    /// <summary>Window size for results: long enough for a paragraph, short enough to score in tens of milliseconds.</summary>
+    public const int DefaultOutputWindow = 256;
+
     public async ValueTask<GuardrailResult> EvaluateAsync(GuardrailInput input, CancellationToken ct)
     {
         var texts = input.Texts().Where(t => t.Text.Trim().Length >= 3).ToList();
         if (texts.Count == 0) return GuardrailResult.Pass;
         var threshold = input.Setting("threshold") is { ValueKind: JsonValueKind.Number } th ? th.GetDouble() : DefaultThreshold;
-        var maxTokens = input.Setting("maxTokens") is { ValueKind: JsonValueKind.Number } mt ? mt.GetInt32() : DefaultMaxTokens;
+        // Results (P3.4) are read whole, in windows; arguments longer than maxTokens wait for the after-response scan.
+        var output = input.Phase == GuardrailPhase.Output;
+        var maxTokens = input.Setting("maxTokens") is { ValueKind: JsonValueKind.Number } mt ? mt.GetInt32() : output ? DefaultOutputWindow : DefaultMaxTokens;
 
         if (http.BaseAddress is null) throw new InvalidOperationException("Gateway:Guardrails:InjectionUrl is not set.");
-        using var resp = await http.PostAsJsonAsync("v1/injection", new ClassifyRequest([.. texts.Select(t => t.Text)], maxTokens), Wire, ct);
+        using var resp = await http.PostAsJsonAsync("v1/injection", new ClassifyRequest([.. texts.Select(t => t.Text)], maxTokens, output ? true : null), Wire, ct);
         resp.EnsureSuccessStatusCode();
         var body = await resp.Content.ReadFromJsonAsync<ClassifyResponse>(Wire, ct) ?? throw new InvalidOperationException("Empty classifier response.");
         if (body.Results.Count != texts.Count) throw new InvalidOperationException("Classifier returned a different number of results.");
@@ -98,7 +103,9 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
             var (location, text) = texts[i];
             var r = body.Results[i];
             if (r.Score is not { } score)
-                findings.Add(new GuardrailFinding("injection.deferred", location, Detail: $"{r.Tokens} tokens, over {maxTokens}: not scored inline"));
+                findings.Add(output
+                    ? new GuardrailFinding("injection.unscanned", location, Detail: $"{r.Tokens} tokens: too long to scan")
+                    : new GuardrailFinding("injection.deferred", location, Detail: $"{r.Tokens} tokens, over {maxTokens}: not scored inline"));
             else if (score >= threshold)
             {
                 findings.Add(new GuardrailFinding("injection.detected", location, 0, text.Length, $"score {score:0.000}"));
@@ -111,7 +118,7 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
     }
 
     private static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web);
-    private sealed record ClassifyRequest(string[] Texts, int MaxTokens);
+    private sealed record ClassifyRequest(string[] Texts, int MaxTokens, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? Windows = null);
     private sealed record ClassifyResponse(string Model, List<ClassifyResult> Results);
     private sealed record ClassifyResult(double? Score, int Tokens);
 }
@@ -145,7 +152,7 @@ public sealed class PiiGuardrail(HttpClient http, IRegistry registry) : IGuardra
     public string Version => "1.0.0+presidio";
     public GuardrailPhase Phases => GuardrailPhase.Both;
 
-    public static readonly string[] DefaultEntities = ["EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "IBAN_CODE", "US_SSN", "IP_ADDRESS", "PERSON"];
+    public static readonly string[] DefaultEntities = PiiEntities.Default;
     public const double DefaultThreshold = 0.4;
 
     public async ValueTask<GuardrailResult> EvaluateAsync(GuardrailInput input, CancellationToken ct)

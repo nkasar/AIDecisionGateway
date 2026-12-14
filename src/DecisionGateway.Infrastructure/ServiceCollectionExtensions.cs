@@ -19,6 +19,7 @@ public static class ServiceCollectionExtensions
     /// <item><c>Gateway:Audit:Provider</c> = <c>InMemory</c> (default) | <c>Postgres</c> (needs <c>ConnectionStrings:auditdb</c>)</item>
     /// <item><c>Gateway:KillSwitch:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
     /// <item><c>Gateway:Budget:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
+    /// <item><c>Gateway:RunLedger:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
     /// <item>HybridCache always has an in-process L1; Redis becomes its L2 when <c>ConnectionStrings:redis</c> is set.</item>
     /// </list>
     /// </summary>
@@ -84,6 +85,14 @@ public static class ServiceCollectionExtensions
             if (string.IsNullOrWhiteSpace(redisConnection))
                 throw new InvalidOperationException("Gateway:Budget:Provider is Redis but ConnectionStrings:redis is not set.");
             services.AddSingleton<IBudgetStore, DecisionGateway.Infrastructure.Budgets.RedisBudgetStore>();
+        }
+
+        // ---- Run ledger (P3.4) ----  InMemory (default, registered by the engine) | Redis: taint seen by every PDP node.
+        if ((configuration["Gateway:RunLedger:Provider"] ?? "InMemory").Equals("Redis", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(redisConnection))
+                throw new InvalidOperationException("Gateway:RunLedger:Provider is Redis but ConnectionStrings:redis is not set.");
+            services.AddSingleton<IRunLedger, DecisionGateway.Infrastructure.Budgets.RedisRunLedger>();
         }
         return services;
     }

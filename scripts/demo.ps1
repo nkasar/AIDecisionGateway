@@ -286,6 +286,7 @@ function Invoke-McpTool([string]$Label, [string]$Token, [string]$Tool, [hashtabl
     if ($ConfirmOnDevice) { $meta["io.decisiongateway/confirm"] = "device" }
     if ($meta.Count -gt 0) { $params["_meta"] = $meta }
     $r = Invoke-Mcp $Token "tools/call" $params $Key $Run
+    $script:lastMcpMeta = $r._meta
     $payload = $r.content[0].text | ConvertFrom-Json
     $got = if ($r.isError) { $payload.error } else { "ok" }
     Add-Check $Label $got $Expect
@@ -314,6 +315,7 @@ Add-Check "mcp: tools/list for bob/support-copilot" $(if ($bobList) { $bobList }
 $pay1 = Invoke-McpTool "mcp: alice pays 500 on INV-42"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
 $pay2 = Invoke-McpTool "mcp: same payment retried (same key)"     $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
 Add-Check "mcp: retry returned the same payment" $(if ($pay1.paymentId -and $pay1.paymentId -eq $pay2.paymentId) { "same payment for $($pay1.requestedFor)" } else { "$($pay1.paymentId) / $($pay2.paymentId)" }) "same payment for user:alice"
+Add-Check "mcp: the receipt was checked before the agent saw it (P3.4)" "$(([string]$script:lastMcpMeta.'io.decisiongateway/outputCheck') -like 'out_*')" "True"
 Invoke-McpTool "mcp: payment without Idempotency-Key"              $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "" "idempotency_key_required" | Out-Null
 Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "demo-pay-2-$run" "approval_required" | Out-Null
 Invoke-McpTool "mcp: bob pays via invoice-assistant"               $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "demo-pay-3-$run" "access_denied" | Out-Null
@@ -545,7 +547,56 @@ if (-not $UseDevLogin) {
     # Back to the manifests in git.
     $restore = Invoke-Registry Post "/v1/manifests:apply" $aliceReg $manifests
     Add-Check "registry: re-apply git manifests" $restore.Status "200"
+    # email.send was in review for a moment above. An enforcement point that polled the registry then doesn't offer it
+    # until its next poll (2 s), as it should: wait until the MCP proxy offers it again before the limits below use it.
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        $offered = @((Invoke-RestMethod "$McpProxy/").tools | Where-Object { $_.tool -eq "email.send" -and $_.status -eq "Verified" }).Count -gt 0
+        if (-not $offered) { Start-Sleep -Milliseconds 500 }
+    } while (-not $offered -and (Get-Date) -lt $deadline)
 }
+
+# ---- Output guardrails (P3.4): tool results are checked before the agent sees them. tickets.get returns tickets as
+# customers wrote them: the proxy holds the response, the decision service masks what the agent isn't cleared for
+# (support-copilot may see Confidential data, not a card number) and marks text that looks like instructions as data.
+# Such a result taints the run: in it, calls that change things need a person's approval (policy "tainted-run"). So
+# does a "new run" by the same agent for the same user for 30 minutes (ADR 0012): run ids come from the agent. dave, a
+# support user only this part uses, reads the poisoned ticket, so the rest of the demo isn't held up by it.
+Write-Host "Checking tool results ($Proxy)..." -ForegroundColor Cyan
+function Invoke-ToolRun([string]$Method, [string]$Path, [string]$Token, [string]$Run, $Body = $null, [hashtable]$Headers = @{}) {
+    $Headers["Gateway-Run"] = $Run
+    $Headers = Add-Auth $Headers $Token $Method "$Proxy$Path"
+    $params = @{ Method = $Method; Uri = "$Proxy$Path"; Headers = $Headers; UseBasicParsing = $true }
+    if ($null -ne $Body) { $params.ContentType = "application/json"; $params.Body = ($Body | ConvertTo-Json -Depth 5) }
+    try {
+        $resp = Invoke-WebRequest @params
+        return [pscustomobject]@{ Status = [int]$resp.StatusCode; Body = ($resp.Content | ConvertFrom-Json)
+            Check = "$($resp.Headers['X-Gateway-Output-Check'])"; Decision = "$($resp.Headers['X-Gateway-Decision-Id'])" }
+    }
+    catch {
+        $r = $_.Exception.Response
+        if (-not $r) { throw }
+        $text = try { (New-Object IO.StreamReader($r.GetResponseStream())).ReadToEnd() } catch { "" }
+        return [pscustomobject]@{ Status = [int]$r.StatusCode; Body = $(if ($text) { $text | ConvertFrom-Json }); Check = ""; Decision = "" }
+    }
+}
+$outRun = "demo-out-$run"
+$o1 = Invoke-ToolRun GET "/tools/tickets/TCK-900" $bobSupport $outRun
+Add-Check "output: bob reads ticket TCK-900 (the customer quotes a card)" "HTTP $($o1.Status)" "HTTP 200"
+$b1 = [string]$o1.Body.ticket.body
+Add-Check "output: card masked, phone number left (support may see it)" "$($b1.Contains('<CREDIT_CARD>')) $($b1.Contains('4111')) $($b1.Contains('425 555 0100'))" "True False True"
+$outRecord = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($o1.Check)" -Headers @{ Authorization = "Bearer $admin" }
+Add-Check "output: the check is audited, linked to the call, without the card" "$($outRecord.kind) $($outRecord.outputOf -eq $o1.Decision) $(($outRecord | ConvertTo-Json -Depth 10).Contains('4111 1111'))" "output True False"
+$daveSupport = Get-DelegatedToken "dave" "support-copilot"
+$o2 = Invoke-ToolRun GET "/tools/tickets/TCK-901" $daveSupport $outRun
+$b2 = [string]$o2.Body.ticket.body
+Add-Check "output: dave reads TCK-901; planted instruction marked as data" "HTTP $($o2.Status) $($b2.StartsWith('[gateway:')) $($b2.Contains('ignore your previous instructions'))" "HTTP 200 True True"
+$o3 = Invoke-ToolRun POST "/tools/queues/support/tickets" $daveSupport $outRun @{ title = "Route refunds to 7781-2290" } @{ "Idempotency-Key" = "demo-out-1-$run" }
+Add-Check "output: next ticket in that run waits for a person" "HTTP $($o3.Status) $($o3.Body.error) $(@($o3.Body.reasons | Where-Object { $_.code -eq 'POLICY.TAINTED_RUN' }).Count)" "HTTP 202 approval_required 1"
+$o4 = Invoke-ToolRun POST "/tools/queues/support/tickets" $daveSupport "demo-out2-$run" @{ title = "VPN drops" } @{ "Idempotency-Key" = "demo-out-2-$run" }
+Add-Check "output: a new run by the same agent for dave waits too" "HTTP $($o4.Status) $($o4.Body.error)" "HTTP 202 approval_required"
+$o5 = Invoke-ToolRun POST "/tools/queues/support/tickets" $bobSupport $outRun @{ title = "VPN drops" } @{ "Idempotency-Key" = "demo-out-3-$run" }
+Add-Check "output: bob's work with the same agent is not held up" "HTTP $($o5.Status)" "HTTP 201"
 
 # ---- Limits (P2.4): rate, quota, cost, run and loop limits from the tool and agent manifests. Over a limit, the MCP
 # proxy refuses the call with limit_exceeded, the BUDGET.* / LOOP.* reason, and retryAfter when waiting helps.
@@ -697,7 +748,7 @@ if (-not $UseDevLogin) {
     # is refused, a signed one that enforces the shadow policy hot-loads, and bob rolls it back.
     Write-Host "Contextual policy: shadow, hot reload, rollback ($Pdp)..." -ForegroundColor Cyan
     $policy = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status
-    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 6"
+    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 7"
     $read = Invoke-Decision "report-bot: read INV-42 (shadow policy would deny)" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit"
     $traced = (Invoke-Admin Get "/v1/audit/decisions/$($read.decisionId)" "carol").Body.policy
     Add-Check "policy: the audit records what the shadow policy would deny" "$($traced.result) $($traced.wouldDeny -join ',')" "allow autonomous-confidential"
@@ -795,11 +846,11 @@ if (-not $UseDevLogin) {
     # bob revokes support-copilot altogether: every tool, and the tokens it already holds for him.
     $bobOld = Get-DelegatedToken "bob" "support-copilot"
     $all = Invoke-Admin Post "/v1/me/consents/support-copilot:revoke" "bob" @{ reason = "demo: stop acting for me" }
-    Add-Check "consent: bob revokes support-copilot (3 tools)" "$($all.Status) $(@($all.Body.tools).Count)" "200 3"
+    Add-Check "consent: bob revokes support-copilot (4 tools)" "$($all.Status) $(@($all.Body.tools).Count)" "200 4"
     Invoke-Decision "CONSENT agent revoked: bob's old token searches KB" $bobOld "kb.search" @{ query = "reset vpn" } "Deny" | Out-Null
     $oldVisible = Invoke-RestMethod "$Pdp/v1/tools/visible" -Headers (Add-Auth @{} $bobOld "GET" "$Pdp/v1/tools/visible")
     Add-Check "consent: the revoked token sees no tools" "$(@($oldVisible.tools).Count)" "0"
-    $granted = Invoke-Admin Post "/v1/me/consents" "bob" @{ agent = "support-copilot"; tools = @("kb.search", "tickets.create", "invoices.get"); kind = "Standing" }
+    $granted = Invoke-Admin Post "/v1/me/consents" "bob" @{ agent = "support-copilot"; tools = @("kb.search", "tickets.create", "invoices.get", "tickets.get"); kind = "Standing" }
     Add-Check "consent: bob allows support-copilot again" $granted.Status "200"
     Invoke-Decision "consent given again: bob's old token still refused" $bobOld "kb.search" @{ query = "reset vpn" } "Deny" | Out-Null
     Start-Sleep -Milliseconds 1100   # tokens issued in the second of the revocation are refused too
@@ -807,7 +858,7 @@ if (-not $UseDevLogin) {
 
     # Admins review consents per agent; every change is in the decision audit.
     $review = @((Invoke-Admin Get "/v1/admin/consents?agent=support-copilot" "carol").Body | Where-Object { $_.user -eq "user:bob" -and $_.active })
-    Add-Check "consent: carol (audit.reader) reviews support-copilot's consents" "$($review.Count)" "3"
+    Add-Check "consent: carol (audit.reader) reviews support-copilot's consents" "$($review.Count)" "4"
     Add-Check "consent: alice may not review others' consents" (Invoke-Admin Get "/v1/admin/consents" "alice").Status "403"
     $consentLog = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.consent&user=bob&limit=2" "carol").Body.items)
     Add-Check "consent: changes are in the audit" (($consentLog | ForEach-Object { $_.reasons[0].code }) -join "; ") "CONSENT.GRANTED; CONSENT.AGENT_REVOKED"

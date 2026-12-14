@@ -30,5 +30,8 @@ action "tool.invoke" appliesTo {
     // Content checks on the arguments (P3.1). Present only when the tool has input guardrails; "providers" lists the
     // enforced ones that flagged the call (blocks never reach policy: the Guardrails stage has denied them already).
     guardrails?: { flagged: Bool, providers: Set<String> },
+    // The run ledger (P3.4). Present only when this run (or this agent for this user, in the last 30 minutes) was
+    // handed a tool result with text that looked like instructions; "sources" names the tools that returned it.
+    run?: { tainted: Bool, sources: Set<String> },
   }
 };

@@ -154,7 +154,8 @@ public sealed class RegistryApiTests(RegistryHost host)
             new { input = new object[] { new { provider = "toxicity" } } },
             new { input = new object[] { new { provider = "schema", settings = new { schema = new { type = 12 } } } } },
             new { input = new object[] { new { provider = "schema" } } },
-            new { output = new object[] { new { provider = "schema", settings = new { schema = new { } } } } }
+            new { output = new object[] { new { provider = "egress" } } },
+            new { output = new object[] { new { provider = "schema", settings = new { schema = new { type = 12 } } } } }
         })
         {
             var resp = await Put(Alice, "/v1/tools/test.guarded", tool with { Guardrails = bad });
