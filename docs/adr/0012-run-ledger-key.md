@@ -1,6 +1,6 @@
 # 0012 — The run ledger is keyed by run id and by agent + user for 30 minutes
 
-Status: Accepted · December 2026 (a minimal ledger built in P3.4; P3.3 adds what a run has read)
+Status: Accepted · December 2026 (a minimal ledger built in P3.4; P3.3 added what a run has read: see the addenda)
 
 ## Context
 P3.3 records what a run has read: whether it saw untrusted content (`outputTrust: untrusted` tools, or instructions found by the output scan) and the highest data classification seen. Policy then asks for approval before egress or irreversible calls. Run ids come from the agent, so a manipulated agent could start a "new run" and lose the taint.
@@ -34,4 +34,20 @@ finds text that looks like instructions in a result (the source is the tool's id
 - A ledger that can't be read counts as tainted; taint that can't be written withholds the result.
 - The HTTP proxy now passes `Gateway-Run` on, as the MCP proxy did; calls without it fall back to the token's
   `task_id`, then to the window only.
+
+## Addendum (P3.3)
+
+As built, the rest of P3.3 on the same keys:
+
+- The ledger holds taint sources and the classifications seen (stored as `class:N` members of the same set; the
+  highest wins). `context.run` gains `maxClassification` and is present whenever either is known.
+- **Untrusted tools taint when the call is permitted**, by the decision service, not when the proxies return the
+  result as planned above: the SDK's in-process calls never come back to the gateway, so waiting for the result would
+  leave them untracked. A permitted call is taken to have delivered. The same goes for raising the classification
+  (Confidential and up). The output check still adds taint (injection) and classification (PII shown unmasked).
+- Agents report content read outside the gateway with `POST /v1/runs/taint` (source `agent: ...`, audited). There is
+  no way to clear taint.
+- A ledger that can't record a permitted call's taint or classification turns the decision into a deny
+  (`RUN.LEDGER_UNAVAILABLE`); calls with nothing to record don't depend on it.
+- The approval rate caused by taint is `gateway.policy.matches{gateway.policy="tainted-run"}`.
 

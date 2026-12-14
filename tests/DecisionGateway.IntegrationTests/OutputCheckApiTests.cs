@@ -76,3 +76,38 @@ public sealed class OutputCheckApiTests(GatewayStack stack)
             Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
     }
 }
+
+/// <summary>P3.3: an agent reports content it read outside the gateway; its run is tainted, and nothing clears it.</summary>
+[Trait("Category", "Integration")]
+public sealed class RunTaintApiTests(GatewayStack stack)
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task An_agents_report_taints_its_run_and_holds_a_payment()
+    {
+        var erin = await stack.DelegatedTokenAsync("erin", "invoice-assistant", mfa: true);
+        var run = "it-taint-" + Guid.NewGuid().ToString("N")[..8];
+        using var pdp = stack.PdpClient(erin);
+
+        using (var bad = await pdp.PostAsJsonAsync("/v1/runs/taint", new { source = "<b>page</b>", runId = run }, Ct))
+            Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
+
+        using (var resp = await pdp.PostAsJsonAsync("/v1/runs/taint", new { source = "web page", runId = run }, Ct))
+        {
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var body = await resp.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.True(body.GetProperty("tainted").GetBoolean());
+            Assert.Equal("agent: web page", body.GetProperty("sources")[0].GetString());
+        }
+
+        using var decide = await pdp.PostAsJsonAsync("/v1/decisions", new
+        {
+            tool = "payments.pay", runId = run,
+            arguments = new { invoiceId = "INV-42", amount = 100, currency = "USD" }
+        }, Ct);
+        var decision = (await decide.Content.ReadFromJsonAsync<DecisionResponse>(new JsonSerializerOptions(JsonSerializerDefaults.Web), Ct))!;
+        Assert.Equal(DecisionOutcome.RequireApproval, decision.Decision);
+        Assert.Contains(decision.Reasons, r => r.Code == "POLICY.TAINTED_RUN" && r.Message.Contains("agent: web page"));
+    }
+}

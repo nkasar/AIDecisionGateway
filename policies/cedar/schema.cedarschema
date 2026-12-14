@@ -15,6 +15,7 @@ entity Tool = {
   sideEffect: String,        // "none", "reversible" or "irreversible"
   owner: String,
   classification?: Long,     // data classification of what the tool reads or returns
+  externalEgress?: Bool,     // can send data outside the company (present only when true)
 };
 
 action "tool.invoke" appliesTo {
@@ -30,8 +31,10 @@ action "tool.invoke" appliesTo {
     // Content checks on the arguments (P3.1). Present only when the tool has input guardrails; "providers" lists the
     // enforced ones that flagged the call (blocks never reach policy: the Guardrails stage has denied them already).
     guardrails?: { flagged: Bool, providers: Set<String> },
-    // The run ledger (P3.4). Present only when this run (or this agent for this user, in the last 30 minutes) was
-    // handed a tool result with text that looked like instructions; "sources" names the tools that returned it.
-    run?: { tainted: Bool, sources: Set<String> },
+    // The run ledger (P3.4, P3.3), kept for the run and for this agent and user for 30 minutes. Present only when
+    // something is known. "tainted": the run was given untrusted content (a tool whose results are untrusted, a
+    // result with text that looked like instructions, or content the agent reported reading); "sources" names it.
+    // "maxClassification": the most sensitive data the run was given (recorded from confidential up).
+    run?: { tainted: Bool, sources: Set<String>, maxClassification?: Long },
   }
 };

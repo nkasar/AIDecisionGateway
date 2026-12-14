@@ -48,11 +48,11 @@ public sealed class PolicyTests
         var tools = JsonNode.Parse(Policy("manifests", "tools.json"))!.AsArray();
         tools[0]!["riskTeir"] = 2;                                         // misspelled field
         tools[1]!["riskTier"] = 7;                                         // out of range
-        tools[4]!["mcp"]!["pin"] = "md5:abc";                              // not a sha256 pin
+        tools[5]!["mcp"]!["pin"] = "md5:abc";                              // not a sha256 pin
         var errors = SchemaErrors("tools.schema.json", tools.ToJsonString());
         Assert.Contains(errors, e => e.StartsWith("/0"));
         Assert.Contains(errors, e => e.StartsWith("/1"));
-        Assert.Contains(errors, e => e.StartsWith("/4"));
+        Assert.Contains(errors, e => e.StartsWith("/5"));
     }
 
     private static (List<AgentDescriptor> Agents, List<ToolDescriptor> Tools) Manifests() =>

@@ -118,7 +118,7 @@ public sealed class TestHarness
             new ApprovalStage(Approvals)
         ],
         Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals,
-        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })));
+        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })), Ledger);
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
     public static IRegistry LoadRegistry(Func<AgentDescriptor, AgentDescriptor>? agent = null, Func<ToolDescriptor, ToolDescriptor>? tool = null)

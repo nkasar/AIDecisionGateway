@@ -15,6 +15,8 @@
       "riskTier": { "type": "integer", "minimum": 0, "maximum": 3 },
       "sideEffect": { "enum": [ "None", "Reversible", "Irreversible" ] },
       "classification": { "enum": [ "Public", "Internal", "Confidential", "Restricted" ], "description": "Data the tool reads or returns, for contextual policy (P2.7)." },
+      "outputTrust": { "enum": [ "Trusted", "Untrusted" ], "description": "Untrusted: results carry outsiders' content (inbound email, web pages, third-party documents); a permitted call taints the run (P3.3). Default Trusted." },
+      "externalEgress": { "type": "boolean", "description": "The tool can send data outside the company (P3.3 policies tainted-run and restricted-egress). Default false." },
       "status": { "enum": [ "Draft", "PendingReview", "Approved", "Suspended", "Retired" ] },
       "enforcement": { "enum": [ "Enforce", "Shadow" ] },
       "requiredScopes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]*$" } },

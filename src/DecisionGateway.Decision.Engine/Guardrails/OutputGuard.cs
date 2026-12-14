@@ -87,8 +87,17 @@ public sealed class OutputGuard(
 
         var tainted = false;
         var modified = false;
+        DataClassification? given = null;
         if (!withheld)
         {
+            // P3.3: PII the agent may see and gets (not masked) counts towards the run's classification.
+            given = traces.Where(t => t is { Mode: GuardrailMode.Enforce, Provider: GuardrailProviders.Pii, Error: null })
+                .SelectMany(t => t.Findings)
+                .Where(f => f.Kind.StartsWith("pii.", StringComparison.Ordinal) && !redact.Contains(f.Kind[4..]))
+                .Select(f => (DataClassification?)OutputObligations.ClassOf(f.Kind[4..]))
+                .Where(c => c >= DataClassification.Confidential)
+                .Max();
+
             // Mask what the agent isn't cleared for (PII), then wrap suspected instructions as data (injection).
             var masks = traces.Where(t => t is { Mode: GuardrailMode.Enforce, Provider: GuardrailProviders.Pii, Error: null })
                 .SelectMany(t => t.Findings)
@@ -117,15 +126,23 @@ public sealed class OutputGuard(
         if (shadow.Count > 0) reasons.Add(new Reason("OUTPUT.SHADOW", "Shadow checks found something (not acted on): " + string.Join(", ", shadow) + "."));
 
         var key = RunKey.Of(decision.Tenant, decision.Subject, decision.Actors, decision.RunId ?? decision.TaskId);
-        if (tainted && ledger is not null)
+        if ((tainted || given is not null) && ledger is not null)
         {
-            try { await ledger.MarkTaintedAsync(key, decision.Tool, ct); }
+            try
+            {
+                if (tainted)
+                {
+                    await ledger.MarkTaintedAsync(key, decision.Tool, ct);
+                    metrics?.RunTainted("scan", decision.Tool);
+                }
+                if (given is { } level) await ledger.RaiseClassificationAsync(key, level, ct);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 // Taint that can't be recorded must not be lost silently: withhold instead.
-                _logger.LogError(ex, "Could not record taint for {Tool} decision {DecisionId}; withholding the result", decision.Tool, decisionId);
+                _logger.LogError(ex, "Could not record {Tool} decision {DecisionId} in the run ledger; withholding the result", decision.Tool, decisionId);
                 withheld = true;
-                reasons.Add(new Reason("OUTPUT.UNAVAILABLE", "The run ledger is unavailable, so the taint this result carries could not be recorded; the result is withheld."));
+                reasons.Add(new Reason("OUTPUT.UNAVAILABLE", "The run ledger is unavailable, so what this result carries (taint or classification) could not be recorded; the result is withheld."));
             }
         }
 

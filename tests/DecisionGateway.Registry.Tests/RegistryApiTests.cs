@@ -24,7 +24,7 @@ public sealed class RegistryApiTests(RegistryHost host)
         var snap = await Json(resp);
         var invoice = Find(snap.GetProperty("agents"), "invoice-assistant");
         Assert.Equal("Approved", invoice.GetProperty("status").GetString());
-        Assert.Equal(["email.send", "invoices.get", "payments.pay"], invoice.GetProperty("tools").EnumerateArray().Select(t => t.GetString()!));
+        Assert.Equal(["email.send", "invoices.get", "mail.read", "payments.pay"], invoice.GetProperty("tools").EnumerateArray().Select(t => t.GetString()!));
         Assert.Equal("Shadow", Find(snap.GetProperty("tools"), "analytics.query").GetProperty("enforcement").GetString());
 
         using var again = new HttpRequestMessage(HttpMethod.Get, "/v1/snapshot");

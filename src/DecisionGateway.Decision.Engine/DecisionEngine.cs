@@ -18,7 +18,8 @@ public sealed class DecisionEngine(
     ILogger<DecisionEngine> logger,
     DecisionMetrics? metrics = null,
     IApprovalGateway? approvals = null,
-    ConsentLinks? consentLinks = null) : IDecisionEngine
+    ConsentLinks? consentLinks = null,
+    IRunLedger? ledger = null) : IDecisionEngine
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
@@ -97,6 +98,11 @@ public sealed class DecisionEngine(
         string? approvalId = null;
         if (shadow is null)
             (outcome, reasons, approvalId) = await ApplyApprovalAsync(ctx, decisionId, outcome, reasons, ct);
+        if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations && !await RecordRunAsync(ctx, decisionId, ct) && shadow is null)
+        {
+            outcome = DecisionOutcome.Deny;
+            reasons = [new Reason("RUN.LEDGER_UNAVAILABLE", "The run ledger is unavailable, so what this call gives the agent could not be recorded; failing closed.")];
+        }
         AddDefaultObligations(ctx, outcome);
         if (outcome == DecisionOutcome.Permit && ctx.Obligations.Count > 0)
             outcome = DecisionOutcome.PermitWithObligations;
@@ -257,6 +263,35 @@ public sealed class DecisionEngine(
                                  // A user's "no" (or no "yes" yet) is theirs, not a rollout setting: shadow mode never overrides it.
                                  r.Code.StartsWith("CONSENT.", StringComparison.Ordinal) ||
                                  r.Code is "REQUEST.TOOL_NOT_APPROVED" or "PRINCIPAL.AGENT_NOT_APPROVED");
+    }
+
+    /// <summary>
+    /// P3.3: a permitted call is taken to give the agent the tool's results (in-process calls never come back to the
+    /// gateway), so the run ledger records it now: a tool whose results are untrusted taints the run, and confidential
+    /// or restricted data raises the run's classification. False when the ledger could not record it.
+    /// </summary>
+    private async ValueTask<bool> RecordRunAsync(DecisionContext ctx, string decisionId, CancellationToken ct)
+    {
+        if (ledger is null || ctx.Tool is not { } tool) return true;
+        var seen = ctx.Run?.MaxClassification;
+        var raise = tool.Classification is { } cls && cls >= DataClassification.Confidential && (seen is null || cls > seen) ? tool.Classification : null;
+        var taint = tool.OutputTrust == OutputTrust.Untrusted;
+        if (raise is null && !taint) return true;
+        try
+        {
+            if (taint)
+            {
+                await ledger.MarkTaintedAsync(ctx.RunKey, tool.Id, ct);
+                metrics?.RunTainted("untrusted", tool.Id);
+            }
+            if (raise is { } level) await ledger.RaiseClassificationAsync(ctx.RunKey, level, ct);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogError(ex, "Could not record {Tool} in the run ledger for {DecisionId}", tool.Id, decisionId);
+            return false;
+        }
     }
 
     private static void AddDefaultObligations(DecisionContext ctx, DecisionOutcome outcome)

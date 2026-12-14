@@ -118,8 +118,11 @@ public static class AuditKinds
 
     /// <summary>A tool result checked before the agent saw it (P3.4); <see cref="AuditRecord.OutputOf"/> names the decision.</summary>
     public const string Output = "output";
+
+    /// <summary>An agent reported content it read outside the gateway, tainting its run (P3.3).</summary>
+    public const string Run = "run";
     /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
-    public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent";
+    public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent", RunTool = "gateway.run";
 
     /// <summary>The agent a record is about: the current actor, or the subject of an autonomous agent's call.</summary>
     public static string? AgentOf(AuditRecord r) =>

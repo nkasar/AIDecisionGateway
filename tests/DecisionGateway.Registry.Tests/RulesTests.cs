@@ -46,6 +46,11 @@ public sealed class RulesTests
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Enforcement = EnforcementMode.Shadow }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Approval = new ApprovalPolicy { Approvers = ["group:finance"] } }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Approval = new ApprovalPolicy { ExpiresAfterMinutes = 600 } }));
+        // P3.3: what feeds the run ledger and the information-flow policies.
+        Assert.Equal(["results marked trusted (runs are no longer tainted by them)"], Rules.ToolExpansions(Tool with { OutputTrust = OutputTrust.Untrusted }, Tool));
+        Assert.Equal(["no longer marked as sending data outside the company"], Rules.ToolExpansions(Tool with { ExternalEgress = true }, Tool));
+        Assert.Equal(["classification lowered from Confidential"], Rules.ToolExpansions(Tool with { Classification = DataClassification.Confidential }, Tool with { Classification = DataClassification.Internal }));
+        Assert.NotEmpty(Rules.ToolExpansions(Tool with { Classification = DataClassification.Confidential }, Tool));
     }
 
     [Fact]
@@ -55,6 +60,7 @@ public sealed class RulesTests
         Assert.Empty(Rules.ToolExpansions(Tool, Tool with { RequiredScopes = ["a.b", "c.d"] }));
         Assert.Empty(Rules.ToolExpansions(Tool, Tool with { Approval = new ApprovalPolicy { ExpiresAfterMinutes = 30 } }));
         Assert.Empty(Rules.ToolExpansions(Tool with { Enforcement = EnforcementMode.Shadow }, Tool));
+        Assert.Empty(Rules.ToolExpansions(Tool, Tool with { OutputTrust = OutputTrust.Untrusted, ExternalEgress = true, Classification = DataClassification.Restricted }));
         // Same rule as a new instance (arrays compare by content).
         Assert.Empty(Rules.ToolExpansions(Tool, Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 100 }] }));
     }

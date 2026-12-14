@@ -140,6 +140,17 @@ app.MapPost("/v1/decisions/{id}/output", async (string id, OutputCheckRequest re
         : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
 }).RequireAuthorization("agent").WithName("CheckOutput");
 
+// P3.3: the agent reports untrusted content it read outside the gateway (a web page it fetched itself). Taints its run;
+// nothing clears it.
+app.MapPost("/v1/runs/taint", async (RunTaintRequest request, HttpContext http,
+    DecisionGateway.Decision.Engine.RunReports reports, CancellationToken ct) =>
+{
+    var outcome = await reports.TaintAsync(PrincipalFactory.FromClaims(http.User)!, request, http.Request.Headers["Gateway-Run"].ToString(), ct);
+    return outcome.State is { } state
+        ? Results.Ok(new { tainted = state.Tainted, sources = state.Sources })
+        : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
+}).RequireAuthorization("agent").WithName("ReportRunTaint");
+
 // Several tool calls planned by one agent turn, decided together (results in request order).
 app.MapPost("/v1/decisions:batch", async (BatchDecisionRequest batch, HttpContext http, IDecisionEngine engine, CancellationToken ct) =>
 {

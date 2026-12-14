@@ -97,7 +97,7 @@ public sealed class GatewayIntegrationTests(GatewayStack stack)
         using var pdp = stack.PdpClient(alice);
 
         var visible = await pdp.GetFromJsonAsync<JsonElement>("/v1/tools/visible");
-        Assert.Equal(["email.send", "invoices.get", "payments.pay"], visible.GetProperty("tools").EnumerateArray().Select(t => t.GetString()!).Order());
+        Assert.Equal(["email.send", "invoices.get", "mail.read", "payments.pay"], visible.GetProperty("tools").EnumerateArray().Select(t => t.GetString()!).Order());
 
         using var resp = await pdp.PostAsJsonAsync("/v1/decisions:batch", new
         {

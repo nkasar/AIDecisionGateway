@@ -105,7 +105,7 @@ public sealed class EnforcementTests
         var tools = DecisionGateway.Enforcement.Core.ToolManifest.Load(Path.Combine(AppContext.BaseDirectory, "policies", "manifests", "tools.json"));
         var routes = ToolRoutes.Routes(tools);
 
-        Assert.Equal(["invoices.get", "tickets.create", "tickets.get"], routes.Select(r => r.RouteId).Order());
+        Assert.Equal(["invoices.get", "mail.read", "tickets.create", "tickets.get"], routes.Select(r => r.RouteId).Order());
         var tickets = routes.Single(r => r.RouteId == "tickets.create");
         Assert.Equal("/tools/queues/{queue}/tickets", tickets.Match.Path);
         Assert.Equal(["POST"], tickets.Match.Methods);
@@ -118,7 +118,7 @@ public sealed class EnforcementTests
         var clusters = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["invoices-api"] = "http://invoices" }).Build();
         var (built, configs, skipped) = ToolRoutes.Build(tools, clusters);
-        Assert.Equal(["invoices.get"], built.Select(r => r.RouteId));
+        Assert.Equal(["invoices.get", "mail.read"], built.Select(r => r.RouteId).Order());
         Assert.Equal(["invoices-api"], configs.Select(c => c.ClusterId));
         Assert.Equal(["tickets.create (cluster tickets-api)", "tickets.get (cluster tickets-api)"], skipped.Order());
     }

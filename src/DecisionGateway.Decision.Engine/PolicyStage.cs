@@ -69,13 +69,16 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
         var shadowNote = wouldDeny is null ? "" : $"; shadow would deny: {string.Join(", ", wouldDeny)}";
 
         var (answer, rules) = PolicyAnswers.Classify(result);
+        if (answer is not PolicyAnswers.Allow)
+            foreach (var rule in rules)
+                metrics?.PolicyMatched(rule.Id, answer is PolicyAnswers.Approval ? "approval" : "deny", tool, ctx.Agent);
         StageResult outcome = answer switch
         {
             PolicyAnswers.Allow => StageResult.Ok($"bundle {result.BundleVersion}{shadowNote}"),
             PolicyAnswers.Approval => new StageResult.EscalateResult(DecisionOutcome.RequireApproval,
-                new Reason(Code(rules[0]), string.Join(" ", rules.Select(r => r.Message ?? $"Policy '{r.Id}' needs approval.")))),
+                new Reason(Code(rules[0]), string.Join(" ", rules.Select(r => Render(r.Message, ctx) ?? $"Policy '{r.Id}' needs approval.")))),
             _ when result.Errors.Count > 0 => StageResult.Deny("POLICY.EVALUATION_ERROR", "Policy evaluation failed; failing closed: " + result.Errors[0]),
-            _ when rules.Count > 0 => StageResult.Deny(Code(rules[0]), rules[0].Message ?? $"Policy '{rules[0].Id}' forbids this call."),
+            _ when rules.Count > 0 => StageResult.Deny(Code(rules[0]), Render(rules[0].Message, ctx) ?? $"Policy '{rules[0].Id}' forbids this call."),
             _ => StageResult.Deny("POLICY.NOT_PERMITTED", "No policy permits this call.")
         };
 
@@ -89,6 +92,13 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
         };
         return outcome;
     }
+
+    /// <summary>
+    /// Fills a policy message's placeholders, so the caller and the approver see why (P3.3): <c>{run.sources}</c> lists
+    /// what tainted the run.
+    /// </summary>
+    public static string? Render(string? message, DecisionContext ctx) =>
+        message?.Replace("{run.sources}", ctx.Run is { Sources.Count: > 0 } run ? string.Join(", ", run.Sources) : "an unknown source", StringComparison.Ordinal);
 
     /// <summary><c>autonomous-irreversible</c> becomes <c>POLICY.AUTONOMOUS_IRREVERSIBLE</c>.</summary>
     public static string Code(PolicyRule rule) =>
@@ -112,6 +122,7 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
             ["owner"] = tool.Owner
         };
         if (tool.Classification is { } cls) toolAttrs["classification"] = (int)cls;
+        if (tool.ExternalEgress) toolAttrs["externalEgress"] = true;   // only when set, so older decisions replay unchanged
 
         var local = TimeZoneInfo.ConvertTime(ctx.Now, hours.Zone());
         var weekday = local.DayOfWeek == DayOfWeek.Sunday ? 7 : (int)local.DayOfWeek;
@@ -125,14 +136,16 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
             ["withinBusinessHours"] = within
         };
         if (ctx.Principal.IsDelegated) context["user"] = ctx.Principal.Subject;
-        if (ctx.Run is { Tainted: true } run)
+        if (ctx.Run is { Known: true } run)
         {
-            // Left out for clean runs, so decisions recorded before P3.4 replay unchanged.
-            context["run"] = new JsonObject
+            // Left out when nothing is known, so decisions recorded before P3.4 replay unchanged.
+            var runAttrs = new JsonObject
             {
-                ["tainted"] = true,
+                ["tainted"] = run.Tainted,
                 ["sources"] = new JsonArray([.. run.Sources.Select(s => (JsonNode)s)])
             };
+            if (run.MaxClassification is { } seen) runAttrs["maxClassification"] = (int)seen;
+            context["run"] = runAttrs;
         }
         if (ctx.Guardrails.Count > 0)
         {

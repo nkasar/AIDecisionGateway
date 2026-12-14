@@ -75,6 +75,30 @@
       ]
     },
     {
+      "username": "erin",
+      "enabled": true,
+      "email": "erin@contoso.test",
+      "emailVerified": true,
+      "firstName": "Erin",
+      "lastName": "Test",
+      "groups": [
+        "/finance"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dev-only-erin",
+          "temporary": false
+        },
+        {
+          "type": "otp",
+          "userLabel": "dev-only authenticator",
+          "secretData": "{\"value\": \"dev-only-totp-erin-not-a-secret\"}",
+          "credentialData": "{\"subType\": \"totp\", \"digits\": 6, \"counter\": 0, \"period\": 30, \"algorithm\": \"HmacSHA1\"}"
+        }
+      ]
+    },
+    {
       "username": "dave",
       "enabled": true,
       "email": "dave@contoso.test",
@@ -153,6 +177,14 @@
       }
     },
     {
+      "name": "mail.read",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true"
+      }
+    },
+    {
       "name": "tickets.read",
       "protocol": "openid-connect",
       "attributes": {
@@ -194,7 +226,8 @@
         "email.send",
         "kb.search",
         "tickets.write",
-        "tickets.read"
+        "tickets.read",
+        "mail.read"
       ],
       "protocolMappers": [
         {
@@ -278,7 +311,8 @@
         "email.send",
         "kb.search",
         "tickets.write",
-        "tickets.read"
+        "tickets.read",
+        "mail.read"
       ],
       "protocolMappers": [
         {
@@ -402,7 +436,8 @@
         "email.send",
         "kb.search",
         "tickets.write",
-        "tickets.read"
+        "tickets.read",
+        "mail.read"
       ],
       "protocolMappers": [
         {

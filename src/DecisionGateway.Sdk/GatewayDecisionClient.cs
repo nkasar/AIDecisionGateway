@@ -43,6 +43,14 @@ public sealed class GatewayDecisionClient(HttpClient http, GatewayTokenProvider 
     public async Task<IReadOnlyList<string>> VisibleToolsAsync(CancellationToken ct = default) =>
         (await SendAsync<VisibleTools>(HttpMethod.Get, "/v1/tools/visible", null, ct)).Tools;
 
+    /// <summary>
+    /// Reports untrusted content this agent read outside the gateway, such as a web page it fetched itself (P3.3): its
+    /// run is tainted, so later calls that change things or send data out need a person's approval. Taint can't be
+    /// cleared. <paramref name="source"/>: what was read, 1-64 letters, digits, spaces and <c>. - _ : /</c>.
+    /// </summary>
+    public Task ReportUntrustedContentAsync(string source, CancellationToken ct = default) =>
+        SendAsync<System.Text.Json.JsonElement>(HttpMethod.Post, "/v1/runs/taint", new RunTaintRequest(source, GatewayCall.RunId), ct);
+
     private async Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken ct)
     {
         // A decision has no side effects, so one retry with a fresh token after a 401 is safe.

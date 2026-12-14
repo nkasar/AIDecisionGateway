@@ -598,6 +598,24 @@ Add-Check "output: a new run by the same agent for dave waits too" "HTTP $($o4.S
 $o5 = Invoke-ToolRun POST "/tools/queues/support/tickets" $bobSupport $outRun @{ title = "VPN drops" } @{ "Idempotency-Key" = "demo-out-3-$run" }
 Add-Check "output: bob's work with the same agent is not held up" "HTTP $($o5.Status)" "HTTP 201"
 
+# ---- Provenance (P3.3): mail.read reads the accounts-payable inbox. Mail comes from outside the company, so the tool's
+# results are untrusted (outputTrust: Untrusted in its manifest): a permitted call taints the run whatever the mail
+# says and whether or not a check would spot it. This one reads like a routine supplier note asking for payment to a
+# new account. The payment that follows is under every amount threshold, yet it waits for a person (policy
+# "tainted-run"), who sees why. erin, a finance user only this part uses, reads the mail, so the rest isn't held up.
+Write-Host "Checking provenance: untrusted content in a run ($Proxy, $McpProxy)..." -ForegroundColor Cyan
+$erinInvoice = Get-DelegatedToken "erin" "invoice-assistant" -Mfa
+$mailRun = "demo-mail-$run"
+$m1 = Invoke-ToolRun GET "/tools/inbox/MSG-310" $erinInvoice $mailRun
+Add-Check "provenance: erin's agent reads a supplier email" "HTTP $($m1.Status) $($m1.Body.message.subject)" "HTTP 200 New bank details for INV-42"
+$mailHeld = Invoke-McpTool "provenance: then pays 300 on INV-42 (under every threshold)" $erinInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 300; currency = "USD" } "demo-prov-1-$run" "approval_required" -Run $mailRun
+$why = @($mailHeld.reasons | Where-Object { $_.code -eq "POLICY.TAINTED_RUN" })[0].message
+Add-Check "provenance: the reason names the source" "$($why -like 'Context contains untrusted content from mail.read*')" "True"
+Invoke-McpTool "provenance: an email in the same run waits too"   $erinInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Paid $run" } "demo-prov-2-$run" "approval_required" -Run $mailRun | Out-Null
+Invoke-McpTool "provenance: alice pays 300 with the same agent"   $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 300; currency = "USD" } "demo-prov-3-$run" "ok" | Out-Null
+$runAudit = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($mailHeld.decisionId)" -Headers @{ Authorization = "Bearer $admin" }
+Add-Check "provenance: audit has the run's state as policy saw it" "$($runAudit.policy.request.context.run.tainted) $($runAudit.policy.request.context.run.sources -join ',')" "True mail.read"
+
 # ---- Limits (P2.4): rate, quota, cost, run and loop limits from the tool and agent manifests. Over a limit, the MCP
 # proxy refuses the call with limit_exceeded, the BUDGET.* / LOOP.* reason, and retryAfter when waiting helps.
 # email.send: 0.05 USD a call, a loop is the same email more than 3 times a minute. invoice-assistant: 0.25 USD a run.
@@ -663,6 +681,10 @@ if (-not $UseDevLogin) {
     $again = Invoke-McpTool "approval: same grant used a second time"     $aliceInvoice "payments.pay" $payment "demo-apr-4-$run" "access_denied" $status.grant
     Add-Check "approval: grant is single use" $again.reasons[0].code "APPROVAL.GRANT_USED"
     Add-Check "approval: request is now used up" (Get-ApprovalStatus $id).status "Used"
+
+    # The approver sees why erin's small payment waits (provenance, P3.3).
+    $erinItem = @((Invoke-Approvals Get "/v1/approvals?status=Pending" "bob").Body | Where-Object { $_.id -eq $mailHeld.approvalId })[0]
+    Add-Check "approval: the approver is told the run read untrusted mail" "$(@($erinItem.reasons | Where-Object { $_.message -like '*untrusted content from mail.read*' }).Count)" "1"
 
     # ---- Confirmation on the user's device (P2.3, CIBA): alice signed in with her password only and isn't at the
     # screen. The agent asks for a confirmation; Keycloak sends it to her phone (the mock authenticator on $Phone);
@@ -748,7 +770,7 @@ if (-not $UseDevLogin) {
     # is refused, a signed one that enforces the shadow policy hot-loads, and bob rolls it back.
     Write-Host "Contextual policy: shadow, hot reload, rollback ($Pdp)..." -ForegroundColor Cyan
     $policy = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status
-    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 7"
+    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 8"
     $read = Invoke-Decision "report-bot: read INV-42 (shadow policy would deny)" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit"
     $traced = (Invoke-Admin Get "/v1/audit/decisions/$($read.decisionId)" "carol").Body.policy
     Add-Check "policy: the audit records what the shadow policy would deny" "$($traced.result) $($traced.wouldDeny -join ',')" "allow autonomous-confidential"

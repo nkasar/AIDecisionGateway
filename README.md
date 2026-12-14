@@ -28,6 +28,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 3 | P3.1 Guardrails (input) | Content checks on the arguments before a call: providers run in parallel within a time budget; a JSON Schema check and a secrets check (gitleaks-style rules plus entropy) built in; block, flag to policy (flagged tier-2+ calls need approval), or watch in shadow mode; every verdict audited with its provider version | Done |
 | 3 | P3.2 Content guardrails | Prompt injection (an offline DeBERTa classifier in its own service, flags only, short texts inline), PII (Presidio analyzer; blocks chosen entities sent outside), egress (recipients and URLs against shared domain lists kept in the registry); `email.send` moves from a domain argument rule to these | Done |
 | 3 | P3.4 Output guardrails | Tool results checked before the agent sees them: size cap, output schema, PII masked above the agent's clearance, text that looks like instructions marked as data; the proxies enforce, the decision service checks (ADR 0011 addendum); such a result taints the run, and the starter policy `tainted-run` asks a person before calls that change things (a minimal run ledger, ADR 0012) | Done |
+| 3 | P3.3 Provenance and classification flow | The run ledger also learns from tools: a permitted call to a tool marked `outputTrust: Untrusted` (new sample `mail.read`, the accounts-payable inbox) taints the run, and confidential or restricted data (the tool's classification, or PII a result shows the agent) raises the run's classification; agents report what they read outside the gateway (`POST /v1/runs/taint`, SDK `ReportUntrustedContentAsync`), never clear it. Policy gets `context.run.maxClassification` and tools' `externalEgress`: `tainted-run` now covers egress tools and names the source to the approver, `restricted-egress` blocks egress after restricted data (ADR 0012 addendum) | Done |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -522,6 +523,44 @@ In the test data, `tickets.get` (tier 2, reads a ticket as the customer wrote it
 SSNs, IBANs, email, phone, names) and injection at 0.999; `payments.pay` checks its receipt for bank details. Seeded
 tickets: `TCK-900` quotes a (test) card number, `TCK-901` carries an instruction planted for the agent, `TCK-902` is
 ordinary. Removing an output check or allowing larger results sends the tool back for review.
+
+### Provenance and classification flow (P3.3)
+
+Detection is never complete, so the gateway also tracks **where content came from**. The run ledger (ADR 0012: the
+run, and the agent for that user for 30 minutes) now records:
+
+- **Taint from untrusted tools.** A tool whose manifest says `"outputTrust": "Untrusted"` returns content written by
+  outsiders: inbound mail, web pages, third-party documents. A permitted call to it taints the run, whatever the
+  content says and whether or not a check would spot it. It is recorded when the call is permitted, not when the result
+  comes back: calls the SDK checks in process never come back to the gateway, and a permitted call is taken to have
+  delivered.
+- **Taint the agent reports.** `POST /v1/runs/taint { "source": "web page" }` (agent token; run from `runId`, else
+  `Gateway-Run`, else the token's task), or `GatewayDecisionClient.ReportUntrustedContentAsync("web page")`, for
+  content the agent read outside the gateway. Recorded as `agent: web page`, audited (`kind: run`). There is no way to
+  clear taint; it expires.
+- **Taint from the output scan** (P3.4), as before.
+- **Classification.** A permitted call to a Confidential or Restricted tool raises the run's classification to the
+  tool's, and so does PII a result shows the agent unmasked (a card number is Restricted). Public and Internal are not
+  recorded.
+
+Policy gets `context.run = { tainted, sources, maxClassification? }` whenever something is known, and tools marked
+`"externalEgress": true` (`email.send`) carry `resource.externalEgress`. The starter policies:
+
+| Policy | When | Result |
+|---|---|---|
+| `tainted-run` | the run is tainted, and the tool changes something or sends data out | approval; the message names the sources ("Context contains untrusted content from mail.read; ...") so the approver sees why |
+| `restricted-egress` | the run has been given Restricted data, and the tool sends data out | deny |
+
+Policy messages may use `{run.sources}`. A call whose taint or classification can't be recorded is denied
+(`RUN.LEDGER_UNAVAILABLE`). Marking a tool's results trusted, dropping `externalEgress` or lowering a classification
+sends the tool back for review. Metrics: `gateway.run.tainted` (how: untrusted, scan, agent) and
+`gateway.policy.matches` (policy, deny or approval: the approval load `tainted-run` causes, to tune the window and the
+labels).
+
+In the demo, erin (a finance user only this part uses) has invoice-assistant read `MSG-310`, a supplier note asking
+for payment to a new account; nothing in it looks like an injected instruction. Her payment of 300 that follows,
+under every amount threshold, waits for approval, and bob's approval inbox says why. alice's payment with the same
+agent goes through.
 
 ## Consent Center
 

@@ -22,6 +22,8 @@ public sealed class DecisionMetrics
     private readonly Counter<long> _policyWouldDeny;
     private readonly Counter<long> _guardrailVerdicts;
     private readonly Counter<long> _guardrailWouldBlock;
+    private readonly Counter<long> _policyMatches;
+    private readonly Counter<long> _runTainted;
     private readonly Histogram<double> _guardrailDuration;
 
     public DecisionMetrics(IMeterFactory meters)
@@ -52,6 +54,10 @@ public sealed class DecisionMetrics
             "Tool results checked before the agent saw them (P3.4), by tool, verdict (pass, modified, withheld) and whether the run was tainted.");
         _budgetSoftLimit = meter.CreateCounter<long>("gateway.budget.soft_limit", "{event}",
             "A limit passed 80% of its value (once per window), by code, tool and agent.");
+        _policyMatches = meter.CreateCounter<long>("gateway.policy.matches", "{decision}",
+            "Decisions an enforced forbid policy denied or held for approval, by policy, result (deny, approval), tool and agent. tainted-run here is the approval load provenance causes (P3.3).");
+        _runTainted = meter.CreateCounter<long>("gateway.run.tainted", "{event}",
+            "Runs tainted (P3.3), by how (untrusted: a tool whose results are untrusted; scan: the output check flagged a result; agent: the agent reported it) and source (the tool, or the reporting agent).");
     }
 
     internal void BudgetRefused(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
@@ -75,6 +81,13 @@ public sealed class DecisionMetrics
 
     internal void Output(string tool, OutputVerdict verdict, bool tainted) =>
         _outputChecks.Add(1, new TagList { { "gateway.tool", tool }, { "gateway.output_verdict", verdict.ToString().ToLowerInvariant() }, { "gateway.tainted", tainted } });
+
+    internal void PolicyMatched(string policy, string result, ToolDescriptor tool, AgentDescriptor? agent) =>
+        _policyMatches.Add(1, new TagList { { "gateway.policy", policy }, { "gateway.policy_result", result }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });
+
+    /// <summary>A run was tainted: <paramref name="how"/> is untrusted, scan or agent.</summary>
+    public void RunTainted(string how, string source) =>
+        _runTainted.Add(1, new TagList { { "gateway.taint", how }, { "gateway.source", source } });
 
     internal void BudgetSoftLimit(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
         _budgetSoftLimit.Add(1, new TagList { { "gateway.code", code }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });

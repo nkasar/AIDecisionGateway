@@ -30,6 +30,21 @@
     "http": { "cluster": "invoices-api", "method": "GET", "path": "/invoices/{invoiceId}", "audience": "tool:invoices-api" }
   },
   {
+    "id": "mail.read",
+    "description": "Reads a message in the accounts-payable inbox. Mail comes from outside the company: a call taints the agent's run, so later payments and emails in it need a person's approval.",
+    "owner": "group:messaging-platform",
+    "riskTier": 1,
+    "sideEffect": "None",
+    "classification": "Internal",
+    "outputTrust": "Untrusted",
+    "requiredScopes": [ "mail.read" ],
+    "requiredArguments": [ "messageId" ],
+    "argumentRules": [
+      { "argument": "messageId", "type": "string", "onViolation": "Deny" }
+    ],
+    "http": { "cluster": "invoices-api", "method": "GET", "path": "/inbox/{messageId}", "audience": "tool:invoices-api" }
+  },
+  {
     "id": "tickets.create",
     "description": "Creates a ticket in a support or finance queue.",
     "owner": "group:itsm-platform",
@@ -120,6 +135,7 @@
     "riskTier": 3,
     "sideEffect": "Irreversible",
     "classification": "Internal",
+    "externalEgress": true,
     "requiredScopes": [ "email.send" ],
     "requiredArguments": [ "to", "subject" ],
     "approval": { "approvers": [ "role:gateway.approver" ], "expiresAfterMinutes": 60 },

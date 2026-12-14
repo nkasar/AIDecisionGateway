@@ -43,10 +43,23 @@ when { principal.autonomy == "autonomous" && resource has classification && reso
 forbid (principal, action == Action::"tool.invoke", resource)
 when { context has guardrails && context.guardrails.flagged && resource.riskTier >= 2 };
 
-// Indirect prompt injection (P3.4): earlier in this run a tool returned text that looked like instructions (it was
-// handed to the agent marked as data). An agent that may have been steered by it doesn't change anything alone.
+// Indirect prompt injection (P3.4, P3.3): earlier in this run the agent was given untrusted content: a tool whose
+// results are untrusted (mail.read), a result with text that looked like instructions (marked as data), or content the
+// agent reported reading. An agent that may have been steered by it doesn't change things or send data out alone.
 @id("tainted-run")
 @advice("RequireApproval")
-@message("Earlier in this run a tool returned text that looked like instructions; calls that change things need a person's approval.")
+@message("Context contains untrusted content from {run.sources}; calls that change things or send data out need a person's approval.")
 forbid (principal, action == Action::"tool.invoke", resource)
-when { context has run && context.run.tainted && resource.sideEffect != "none" };
+when {
+  context has run && context.run.tainted &&
+  (resource.sideEffect != "none" || (resource has externalEgress && resource.externalEgress))
+};
+
+// Information flow (P3.3): once a run has been given restricted data, nothing in it may go outside the company.
+@id("restricted-egress")
+@message("This run has been given restricted data; tools that send data outside the company are blocked for it.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when {
+  context has run && context.run has maxClassification && context.run.maxClassification >= 3 &&
+  resource has externalEgress && resource.externalEgress
+};

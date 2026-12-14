@@ -106,22 +106,60 @@ public sealed record RunKey(string Tenant, string Agent, string? User, string? R
     }
 }
 
-/// <summary>What the gateway knows about an agent run (P3.4; P3.3 adds the highest classification seen).</summary>
-/// <param name="Sources">Tools whose results tainted it.</param>
-public sealed record RunState(bool Tainted, IReadOnlyList<string> Sources)
+/// <summary>What the gateway knows about an agent run (P3.4 taint; P3.3 adds the highest classification seen).</summary>
+/// <param name="Sources">What tainted it: tools whose results were untrusted or flagged, or <c>agent: ...</c> as the agent reported.</param>
+/// <param name="MaxClassification">The most sensitive data the run was given; null: none recorded (only Confidential and up is).</param>
+public sealed record RunState(bool Tainted, IReadOnlyList<string> Sources, DataClassification? MaxClassification = null)
 {
     public static readonly RunState Clean = new(false, []);
+
+    /// <summary>Anything for policy to see: taint or a recorded classification.</summary>
+    public bool Known => Tainted || MaxClassification is not null;
 }
 
 /// <summary>
-/// The run ledger: taint set by the output check, read by the Policy stage as <c>context.run</c>. Taint is never
-/// cleared by a call; it expires (run: <see cref="RunLedgerOptions.RunTtl"/>, agent and user: <see cref="RunLedgerOptions.Window"/>).
+/// The run ledger: taint and the highest data classification, read by the Policy stage as <c>context.run</c>. Nothing
+/// is cleared by a call; entries expire (run: <see cref="RunLedgerOptions.RunTtl"/>, agent and user: <see cref="RunLedgerOptions.Window"/>).
 /// </summary>
 public interface IRunLedger
 {
     ValueTask MarkTaintedAsync(RunKey key, string source, CancellationToken ct = default);
+
+    /// <summary>Records that the run was given data of this classification (the ledger keeps the highest).</summary>
+    ValueTask RaiseClassificationAsync(RunKey key, DataClassification classification, CancellationToken ct = default);
+
     ValueTask<RunState> GetAsync(RunKey key, CancellationToken ct = default);
 }
+
+/// <summary>How the ledgers store a classification beside taint sources (one set per key).</summary>
+public static class RunLedgerMembers
+{
+    public const string ClassPrefix = "class:";
+
+    public static string Class(DataClassification c) => ClassPrefix + (int)c;
+
+    /// <summary>Splits stored members into taint sources and the highest classification.</summary>
+    public static RunState ToState(IEnumerable<string> members)
+    {
+        var sources = new SortedSet<string>(StringComparer.Ordinal);
+        DataClassification? max = null;
+        foreach (var m in members)
+        {
+            if (m.StartsWith(ClassPrefix, StringComparison.Ordinal))
+            {
+                if (int.TryParse(m.AsSpan(ClassPrefix.Length), out var n) && Enum.IsDefined((DataClassification)n) && (max is null || n > (int)max))
+                    max = (DataClassification)n;
+            }
+            else sources.Add(m);
+        }
+        return sources.Count == 0 && max is null ? RunState.Clean : new RunState(sources.Count > 0, [.. sources], max);
+    }
+}
+
+/// <summary>An agent reports content it read outside the gateway (P3.3): the run is tainted. Nothing clears it.</summary>
+/// <param name="Source">What it read, such as <c>web page</c>: 1-64 letters, digits, spaces and <c>.-_:/</c>.</param>
+/// <param name="RunId">The run; default: the <c>Gateway-Run</c> header, else the token's task.</param>
+public sealed record RunTaintRequest(string Source, string? RunId = null);
 
 public sealed class RunLedgerOptions
 {

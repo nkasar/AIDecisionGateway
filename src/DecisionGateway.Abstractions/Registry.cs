@@ -11,6 +11,13 @@ public enum LifecycleStatus { Draft, PendingReview, Approved, Suspended, Retired
 [JsonConverter(typeof(JsonStringEnumConverter<SideEffect>))]
 public enum SideEffect { None, Reversible, Irreversible }
 
+/// <summary>
+/// Whether a tool's results can be trusted as instructions-free (P3.3). Untrusted: the tool returns content written
+/// by outsiders (an inbound-email reader, a web fetch, a third-party document), so a permitted call taints the run.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter<OutputTrust>))]
+public enum OutputTrust { Trusted, Untrusted }
+
 /// <summary>Shadow: decide and audit, but always let the call through (for onboarding a new tool or agent).</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<EnforcementMode>))]
 public enum EnforcementMode { Enforce, Shadow }
@@ -149,6 +156,12 @@ public sealed record ToolDescriptor
 
     /// <summary>Content checks on arguments and results (P3.1). Unset: none.</summary>
     public ToolGuardrails? Guardrails { get; init; }
+
+    /// <summary>Untrusted: the results carry outsiders' content, and a permitted call taints the run (P3.3).</summary>
+    public OutputTrust OutputTrust { get; init; } = OutputTrust.Trusted;
+
+    /// <summary>The tool can send data outside the company, such as email to any address (P3.3 policies).</summary>
+    public bool ExternalEgress { get; init; }
 }
 
 public interface IRegistry

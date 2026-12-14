@@ -76,6 +76,10 @@ public static class Rules
         if (StepUpLoosened(StepUpPolicy.Effective(before), StepUpPolicy.Effective(after))) reasons.Add("step-up turned off, weakened or allowed an older sign-in");
         if (before.Mcp != after.Mcp) reasons.Add(before.Mcp?.Pin != after.Mcp?.Pin ? "MCP pin changed" : "MCP binding changed");
         reasons.AddRange(GuardrailsLoosened(before.Guardrails, after.Guardrails));
+        // P3.3: what feeds the run ledger and the information-flow policies.
+        if (before.OutputTrust == OutputTrust.Untrusted && after.OutputTrust == OutputTrust.Trusted) reasons.Add("results marked trusted (runs are no longer tainted by them)");
+        if (before.ExternalEgress && !after.ExternalEgress) reasons.Add("no longer marked as sending data outside the company");
+        if (before.Classification is { } was && (after.Classification is not { } now || now < was)) reasons.Add($"classification lowered from {was}");
         if ((after.Guardrails?.OutputMaxBytes ?? OutputObligations.DefaultMaxBytes) > (before.Guardrails?.OutputMaxBytes ?? OutputObligations.DefaultMaxBytes)
             && after.Guardrails?.Output.Length > 0)
             reasons.Add("larger results allowed (outputMaxBytes)");

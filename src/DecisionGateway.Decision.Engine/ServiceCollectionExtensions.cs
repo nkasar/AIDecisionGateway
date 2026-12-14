@@ -25,6 +25,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<Guardrails.OutputGuard>();
         services.AddOptions<RunLedgerOptions>().BindConfiguration(RunLedgerOptions.Section);
         services.TryAddSingleton<IRunLedger, InMemoryRunLedger>();
+        services.AddSingleton<RunReports>();
         services.AddSingleton<IDecisionStage, StepUpStage>();
         services.AddSingleton<IDecisionStage, BudgetStage>();
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();
