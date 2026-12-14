@@ -222,7 +222,7 @@ public sealed class ContentGuardrailTests
     public async Task A_slow_classifier_runs_out_of_time()
     {
         var h = new TestHarness();
-        h.ContentServices.Delay = TimeSpan.FromSeconds(1); // email.send gives injection and PII 300 ms
+        h.ContentServices.Delay = TimeSpan.FromSeconds(2); // email.send gives injection and PII 1000 ms
 
         var r = await h.Engine.DecideAsync(Mail("ap@contoso.com"), Alice, Ct);
 

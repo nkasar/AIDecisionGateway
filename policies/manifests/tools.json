@@ -53,7 +53,7 @@
             "description": { "type": "string", "maxLength": 4000 }
           } } } },
         { "provider": "secrets" },
-        { "provider": "injection", "arguments": [ "title", "description" ], "timeoutMs": 300, "settings": { "threshold": 0.999 } }
+        { "provider": "injection", "arguments": [ "title", "description" ], "timeoutMs": 1000, "settings": { "threshold": 0.999 } }
       ]
     },
     "http": { "cluster": "tickets-api", "method": "POST", "path": "/queues/{queue}/tickets", "audience": "tool:tickets-api" }
@@ -135,10 +135,10 @@
           } } } },
         { "provider": "secrets" },
         { "provider": "egress", "arguments": [ "to" ], "settings": { "lists": [ "internal" ] } },
-        { "provider": "pii", "arguments": [ "subject", "body" ], "timeoutMs": 300, "settings": {
+        { "provider": "pii", "arguments": [ "subject", "body" ], "timeoutMs": 1000, "settings": {
           "entities": [ "CREDIT_CARD", "US_SSN", "IBAN_CODE" ], "block": [ "CREDIT_CARD", "US_SSN", "IBAN_CODE" ],
           "recipients": "to", "internal": "internal" } },
-        { "provider": "injection", "arguments": [ "subject", "body" ], "timeoutMs": 300, "settings": { "threshold": 0.999 } }
+        { "provider": "injection", "arguments": [ "subject", "body" ], "timeoutMs": 1000, "settings": { "threshold": 0.999 } }
       ]
     },
     "mcp": { "server": "email-mcp", "tool": "send_email", "audience": "tool:email-mcp", "pin": "sha256:2eb52e95450ced9f8eb06fd97ba8af709a2098f0985c09c36ee189c8406d1105" }
