@@ -794,7 +794,7 @@ if (-not $UseDevLogin) {
     # is refused, a signed one that enforces the shadow policy hot-loads, and bob rolls it back.
     Write-Host "Contextual policy: shadow, hot reload, rollback ($Pdp)..." -ForegroundColor Cyan
     $policy = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status
-    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 8"
+    Add-Check "policy: signed bundle active with the starter policies" "$($policy.active.version) $($policy.active.signed) $(@($policy.active.policies).Count)" "compose True 9"
     $read = Invoke-Decision "report-bot: read INV-42 (shadow policy would deny)" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit"
     $traced = (Invoke-Admin Get "/v1/audit/decisions/$($read.decisionId)" "carol").Body.policy
     Add-Check "policy: the audit records what the shadow policy would deny" "$($traced.result) $($traced.wouldDeny -join ',')" "allow autonomous-confidential"
