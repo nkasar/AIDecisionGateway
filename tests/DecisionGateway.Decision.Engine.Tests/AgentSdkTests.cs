@@ -13,7 +13,7 @@ using StepUpChallenge = DecisionGateway.Abstractions.StepUpChallenge;
 
 namespace DecisionGateway.Decision.Engine.Tests;
 
-public sealed class AgentSdkTests
+public sealed partial class AgentSdkTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 

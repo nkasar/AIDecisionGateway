@@ -185,13 +185,14 @@ Agents point any MCP client at `http://localhost:5400/mcp` with their gateway to
 
 ## Building an agent (.NET SDK)
 
-Three packages for agent code; the agent never holds a tool credential:
+Four packages for agent code; the agent never holds a tool credential:
 
 | Package | What it gives you |
 |---|---|
 | `DecisionGateway.Sdk` | `GatewayAgentClient`: the agent's gateway token, bound to a DPoP key the client holds in memory (`UseDpop`, on by default; see [DPoP](#dpop-sender-constrained-agent-tokens)) (token exchange when it acts for a user via `ISubjectTokenSource`, client credentials otherwise; cached and refreshed 60 s before expiry), `Decisions` (typed PDP client: decide, batch, `tools/visible`), `Http` (an `HttpClient` for the gateway proxy that adds the token and the call's `Idempotency-Key`), `ConnectMcpAsync()` (an MCP client on the gateway MCP proxy), and `GatewayRefusal` / `ReadToolResultAsync()` to read refusals |
 | `DecisionGateway.Sdk.ExtensionsAI` | `UseDecisionGateway()` for a `Microsoft.Extensions.AI` chat pipeline, in place of `UseFunctionInvocation()` |
 | `DecisionGateway.Sdk.SemanticKernel` | `DecisionGatewayFunctionFilter` (`IFunctionInvocationFilter` + `IAutoFunctionInvocationFilter`); `kernel.UseDecisionGateway(...)` or `builder.AddDecisionGateway(...)` |
+| `DecisionGateway.Sdk.AgentFramework` | `UseDecisionGateway()` on a Microsoft Agent Framework agent (`agent.AsBuilder()`); calls held for approval pause the run and resume in the same session. See [Microsoft Agent Framework](#microsoft-agent-framework) |
 
 ```csharp
 var gateway = new GatewayAgentClient(new GatewayAgentOptions
@@ -217,6 +218,35 @@ What `UseDecisionGateway()` does for each tool call the model makes:
 - **Step-up:** by default the model gets `step_up_required` with `acr_values` and `max_age`. Set `GatewayAgentOptions.StepUp` to a handler that signs the user in again (`Task<bool>`); when it returns true, the SDK gets a new gateway token and tries the same call once more. For a user who isn't at the screen, set `GatewayAgentOptions.ConfirmOnDevice` (how long to wait): the SDK sends the call to the user's device, waits, and runs it once with the confirmation; a declined call becomes `step_up_declined`. See [Step-up authentication](#step-up-authentication).
 - **Limits:** wrap a task in `using (GatewayCall.BeginRun())` so per-run limits apply to it (the `Gateway-Run` header). With `GatewayAgentOptions.LimitWait` set, the SDK waits out a short `retryAfter` and tries once more; it never retries a loop. See [Limits and loop detection](#limits-and-loop-detection).
 - **Idempotency:** the model's tool call id becomes the `Idempotency-Key`, so a call the model retries is recognised by the tool (the sample shows the retried payment returning the same payment id).
+
+### Microsoft Agent Framework
+
+`DecisionGateway.Sdk.AgentFramework` puts the same checks in a MAF agent (Microsoft.Agents.AI 1.28):
+
+```csharp
+AIAgent agent = new ChatClientAgent(chatClient, instructions: "Pay invoices.", name: "invoice-assistant", tools: tools)
+    .AsBuilder()
+    .UseDecisionGateway(gateway)
+    .Build();
+
+var session = await agent.CreateSessionAsync();
+var response = await agent.RunAsync("Pay INV-42", session);
+
+foreach (var held in response.GetGatewayApprovalRequests())   // calls the gateway is holding for a person
+    Save(held, await agent.SerializeSessionAsync(session));      // the run can end here; nothing ran
+
+// Later, once the approval service says the request is decided (webhook, poll, or WaitForApprovalAsync):
+var resumed = await agent.RunAsync(held.CreateResumeMessage(), restoredSession);
+```
+
+- **Every tool call** goes through the gateway as with `UseDecisionGateway()` on a chat client: in-process tools are decided first, proxy refusals become structured results, and the model's call id is the idempotency key. It is MAF function-calling middleware, so it works for a `ChatClientAgent` and agents built on one.
+- **Approval pauses the run instead of blocking it.** The model is told `pending_approval`, and `GetGatewayApprovalRequests()` returns each held call: approval id, tool, function, call id and arguments. Both the request and the session serialize, so the host can stop and resume in another process.
+- **Resuming.** `CreateResumeMessage()` names the approval only. When the agent gets that message, it asks the gateway for the decision; it never takes approval from the message.
+  - **Approved:** the call runs once with the signed grant and the original call id, so the proxy and the tool see the same call. The model then sees a call `<callId>.approved` with its real result, and carries on.
+  - **Rejected or expired:** the model gets `approval_rejected` with who decided, and the call never runs.
+  - **Still pending:** the agent throws `GatewayApprovalPendingException` without asking the model, and the request stays open.
+  - The grant is bound to the approved tool, arguments, user and agent. A resume request with changed arguments is denied (`APPROVAL.GRANT_MISMATCH`), not run.
+- `ApprovalWait`, `StepUp`, `ConfirmOnDevice` and `LimitWait` work as above. With `ApprovalWait` set, the call waits inline and there is nothing to resume.
 
 The **sample agent** (`samples/DecisionGateway.Samples.Agent`) runs the pilots this way: alice with invoice-assistant (MCP payments and email, HTTP invoices), bob with support-copilot (in-process KB search, HTTP tickets), carol with expired consent (kb.search asks for her consent and never runs), and the autonomous report-bot, plus a check that the agent cannot reach a tool API directly. A scripted `IChatClient` plays the model so it runs offline and in CI; swap in any real `IChatClient` and the gateway part stays the same. Outside compose, run it with `dotnet run --project samples/DecisionGateway.Samples.Agent` (it uses the localhost ports).
 
@@ -848,6 +878,7 @@ src/
   DecisionGateway.Sdk              for agents: gateway tokens, PDP client, proxy HTTP handler, MCP connection, refusals
   DecisionGateway.Sdk.ExtensionsAI for agents on Microsoft.Extensions.AI: UseDecisionGateway()
   DecisionGateway.Sdk.SemanticKernel for agents on Semantic Kernel: function invocation filter
+  DecisionGateway.Sdk.AgentFramework for agents on Microsoft Agent Framework: UseDecisionGateway(), approval pause and resume
   DecisionGateway.Sdk.AspNetCore   for tool APIs: accept only gateway tool tokens, read the caller
   DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience

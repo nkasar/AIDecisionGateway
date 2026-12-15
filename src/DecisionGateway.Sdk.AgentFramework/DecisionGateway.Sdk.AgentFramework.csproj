@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Microsoft Agent Framework integration for the decision gateway: UseDecisionGateway() on an agent decides every tool call, and calls held for approval pause the run and resume once a person decides.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Agents.AI" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.Sdk.ExtensionsAI\DecisionGateway.Sdk.ExtensionsAI.csproj" />
+  </ItemGroup>
+</Project>
