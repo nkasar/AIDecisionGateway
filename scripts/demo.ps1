@@ -423,7 +423,8 @@ if (-not $UseDevLogin) {
             $body = @{ tool = $Tool; arguments = $probe } | ConvertTo-Json -Depth 5
             $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers (Add-Auth @{} $Token "POST" "$Pdp/v1/decisions") -ContentType "application/json" -Body $body
             if ($r.decision -eq $Expect -and "$($r.shadowDecision)" -eq $ExpectShadow) { break }
-            Start-Sleep -Milliseconds 250
+            # Once a second: each refused probe counts towards the agent's error storm (P3.6: 50 in 5 minutes pauses it).
+            Start-Sleep -Seconds 1
         } while ($sw.Elapsed.TotalSeconds -lt 15)
         Add-Result ("{0} (after {1:N1}s)" -f $Label, $sw.Elapsed.TotalSeconds) $r $Expect $ExpectShadow
     }
