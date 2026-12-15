@@ -18,6 +18,7 @@ public static class PolicyEndpoints
     public static void MapPolicyEndpoints(this WebApplication app)
     {
         var store = app.Services.GetService<PolicyStore>();
+        var fleet = app.Services.GetService<PolicyFleet>();
         var group = app.MapGroup("/v1/admin/policy");
         group.MapGet("/", () => store is null
                 ? Results.Ok(new { enabled = false })
@@ -31,6 +32,7 @@ public static class PolicyEndpoints
             if (caller.NeedsStepUp(AdminEndpoints.OperatorPolicy(o.Value), clock.GetUtcNow()) is { } challenge)
                 return AdminEndpoints.StepUp(http, challenge, "Reloading the policy bundle");
             var outcome = store.ReloadFromSource(force: true, actor: caller.Actor);
+            if (outcome.Ok) fleet?.Reloaded(caller.Actor);
             return outcome.Ok
                 ? Results.Ok(new { changed = outcome.Changed, active = outcome.Active })
                 : Results.Problem(outcome.Error, statusCode: 422, title: "Bundle not loaded; the active bundle stays.");
@@ -43,6 +45,7 @@ public static class PolicyEndpoints
                 return AdminEndpoints.StepUp(http, challenge, "Rolling back the policy bundle");
             if (string.IsNullOrWhiteSpace(body.Reason)) return Results.Problem("Say why the bundle is rolled back (reason).", statusCode: 400);
             var outcome = store.Rollback(caller.Actor, body.Reason.Trim());
+            if (outcome.Ok) fleet?.RolledBack(outcome.Active!.Digest, caller.Actor, body.Reason.Trim());
             return outcome.Ok
                 ? Results.Ok(new { active = outcome.Active })
                 : Results.Problem(outcome.Error, statusCode: 409);

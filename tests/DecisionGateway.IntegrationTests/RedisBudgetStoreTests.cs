@@ -111,4 +111,23 @@ public sealed class RedisBudgetStoreTests : IAsyncLifetime
         Assert.InRange((await db.KeyTimeToLiveAsync("dg:ledger:run:contoso:agent:support-copilot:user:bob:ledger-run-1"))!.Value, TimeSpan.FromHours(23), TimeSpan.FromHours(24));
         Assert.InRange((await db.KeyTimeToLiveAsync("dg:ledger:window:contoso:agent:support-copilot:user:bob"))!.Value, TimeSpan.FromMinutes(29), TimeSpan.FromMinutes(30));
     }
+
+    [Fact]
+    public async Task A_DPoP_proof_works_once_across_replicas_and_on_one_node_while_Redis_is_down()
+    {
+        // P3.7: two replicas share the cache; a proof used at one is refused at the other.
+        var a = new DecisionGateway.Enforcement.Core.RedisDpopReplayCache(_mux, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<DecisionGateway.Enforcement.Core.RedisDpopReplayCache>.Instance);
+        var b = new DecisionGateway.Enforcement.Core.RedisDpopReplayCache(_mux, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<DecisionGateway.Enforcement.Core.RedisDpopReplayCache>.Instance);
+        var until = DateTimeOffset.UtcNow.AddMinutes(5);
+        Assert.True(a.TryUse("jkt1:jti-1", until));
+        Assert.False(b.TryUse("jkt1:jti-1", until));
+        Assert.True(b.TryUse("jkt1:jti-2", until));
+        Assert.True((await _mux.GetDatabase().KeyTimeToLiveAsync("dg:dpop:jkt1:jti-1")) is { } ttl && ttl <= TimeSpan.FromMinutes(5));
+
+        // Redis gone: checked on this node only, never refusing everything.
+        await using var dead = await ConnectionMultiplexer.ConnectAsync("127.0.0.1:1,abortConnect=false,connectTimeout=200,syncTimeout=200");
+        var offline = new DecisionGateway.Enforcement.Core.RedisDpopReplayCache(dead, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<DecisionGateway.Enforcement.Core.RedisDpopReplayCache>.Instance);
+        Assert.True(offline.TryUse("jkt1:jti-3", until));
+        Assert.False(offline.TryUse("jkt1:jti-3", until));
+    }
 }

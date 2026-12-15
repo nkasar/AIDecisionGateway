@@ -24,6 +24,9 @@ builder.Services.AddSingleton(sp =>
 });
 builder.Services.AddScoped<RegistryService>();
 builder.Services.AddSingleton<SnapshotCache>();
+// P3.7: snapshot requests may wait for the next change (long polling); NOTIFY wakes every replica.
+builder.Services.AddSingleton<RegistryChangeSignal>();
+builder.Services.AddHostedService<RegistryChangeListener>();
 builder.Services.ConfigureHttpJsonOptions(o =>
 {
     o.SerializerOptions.Converters.Add(new JsonStringEnumConverter());

@@ -21,6 +21,13 @@ public sealed class RegistryOptions
     /// <summary>How often to ask the registry service for changes (a 304 when nothing changed).</summary>
     public double PollSeconds { get; set; } = 2;
 
+    /// <summary>
+    /// P3.7: how long the registry may hold a snapshot request until something changes (long polling; 0 turns it
+    /// off). Changes then arrive within milliseconds; <see cref="PollSeconds"/> applies to a registry that doesn't wait.
+    /// Kept under the HTTP clients' 10 s attempt timeout (standard resilience handler).
+    /// </summary>
+    public int WaitSeconds { get; set; } = 8;
+
     /// <summary>Gateway STS token endpoint; this service authenticates with client credentials.</summary>
     public string TokenUrl { get; set; } = "http://localhost:5100/connect/token";
     public string ClientId { get; set; } = "";

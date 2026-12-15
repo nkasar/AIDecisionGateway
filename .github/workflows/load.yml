@@ -1,0 +1,65 @@
+name: load
+
+# Nightly load test against the SLOs (P3.7, docs/perf/README.md): the durable stack with 2 replicas of the decision
+# service and both proxies behind the load balancer. load-bot's tools have no rate limit, so the test runs at a fixed
+# rate instead of one agent's normal 4 calls a second. A missed p99 target or over 1% errors fails the run; the JSON
+# results are kept as an artifact so nights can be compared.
+#
+# GitHub's runners have 4 cores and share them with the whole stack, so the nightly rate (100 decisions a second) is
+# lower than the one measured on a developer machine (200). Run it by hand with a higher rate or a soak:
+#   gh workflow run load -f rate=200 -f duration=1800
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # 03:17 UTC every night
+  workflow_dispatch:
+    inputs:
+      rate:
+        description: "Decisions a second, per scenario"
+        default: "100"
+      duration:
+        description: "Seconds measured per scenario (1800 for a soak)"
+        default: "120"
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.durable.yml:docker-compose.ha.yml
+      RATE: ${{ inputs.rate || '100' }}
+      DURATION: ${{ inputs.duration || '120' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build the load test
+        run: dotnet build tests/DecisionGateway.LoadTests -c Release
+      - name: Start the stack (HA overlay)
+        run: ./scripts/ci-up.sh
+      - name: Decisions (cached, uncached) and guardrails, as load-bot
+        run: >
+          dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
+          --load-bot --scenarios decide,uncached,guardrails,visible
+          --rate "$RATE" --concurrency 16 --warmup 15 --duration "$DURATION" --out TestResults/load
+      - name: The HTTP proxy path, as report-bot (held to 4 calls a second)
+        if: success() || failure()
+        run: >
+          dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
+          --scenarios proxy --target none --warmup 5 --duration 60 --out TestResults/load
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-results
+          path: TestResults/load/*.json
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 300
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

@@ -10,3 +10,6 @@ TestResults/
 # Rust build output (engine/cedar)
 engine/cedar/target/
 engine/cedar/out/
+
+# Disaster-recovery backups (scripts/dr.ps1): database dumps and signing keys, never committed.
+backups/

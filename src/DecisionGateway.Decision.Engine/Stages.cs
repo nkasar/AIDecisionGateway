@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
 using DecisionGateway.Abstractions;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DecisionGateway.Decision.Engine;
 
@@ -56,7 +58,8 @@ public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
 /// <summary>Stage 3: the calling agent is registered, approved, cleared for the tool's tier, and used in its declared mode.</summary>
 /// <remarks>Without a policy engine it also asks for approval when an agent acting on its own calls an irreversible tool;
 /// with one, the Cedar policy <c>autonomous-irreversible</c> does that (same reason code).</remarks>
-public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = null, ITokenRevocations? revocations = null) : IDecisionStage
+public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = null, ITokenRevocations? revocations = null,
+    ILogger<PrincipalStage>? logger = null) : IDecisionStage
 {
     public string Name => "Principal";
     public int Order => 300;
@@ -79,7 +82,20 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
         ctx.Agent = agent;
         var tool = ctx.Tool!;
 
-        if (await RevokedAsync(revocations, p, ct) is { } revoked)
+        string? revoked;
+        try { revoked = await RevokedAsync(revocations, p, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // P3.7: like limits, the revocation list fails closed from tier 2 and is skipped below it.
+            if (tool.RiskTier >= 2)
+            {
+                (logger ?? NullLogger<PrincipalStage>.Instance).LogError(ex, "Revoked tokens can't be checked; failing closed for tier {Tier} tool {Tool}", tool.RiskTier, tool.Id);
+                return StageResult.Deny("CONSENT.REVOCATIONS_UNAVAILABLE", "Revoked tokens can't be checked right now; failing closed for a tier 2+ tool.");
+            }
+            (logger ?? NullLogger<PrincipalStage>.Instance).LogWarning("Revoked tokens can't be checked ({Error}); carrying on for tier {Tier} tool {Tool}", ex.Message, tool.RiskTier, tool.Id);
+            revoked = null;
+        }
+        if (revoked is not null)
             return StageResult.Deny("CONSENT.TOKEN_REVOKED", $"{p.Subject} revoked {revoked}'s access; tokens issued before the revocation are refused.");
 
         // P2.8: an agent whose tokens must be DPoP-bound is refused with a bearer token, wherever it came from.

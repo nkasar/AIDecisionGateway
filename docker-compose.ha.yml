@@ -1,0 +1,64 @@
+# Overlay: high availability (P3.7). On top of the durable overlay:
+#   docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-compose.ha.yml up --build
+# The decision service, the HTTP proxy and the MCP proxy run as two replicas each behind a load balancer (nginx) on the
+# usual ports (5200, 5300, 5400). Everything they share lives outside them: audit in PostgreSQL; kill switches,
+# revocations, budgets, the run ledger and used DPoP proofs in Redis; DPoP nonces come from one shared key.
+# A replica can stop at any time; the other one carries on (scripts/chaos.ps1 checks this).
+
+x-shared-dpop: &shared-dpop
+  Gateway__Dpop__ReplayCache: Redis
+  ConnectionStrings__redis: redis:6379
+
+services:
+  lb:
+    image: nginx:1.29-alpine
+    volumes:
+      - ./deploy/ha/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "5200:5200"   # decision service
+      - "5300:5300"   # HTTP proxy
+      - "5400:5400"   # MCP proxy
+    healthcheck:
+      test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:8088/health" ]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      - pdp
+      - proxy
+      - mcp-proxy
+    restart: unless-stopped
+
+  pdp:
+    deploy:
+      replicas: 2
+    ports: !reset []
+    environment:
+      <<: *shared-dpop
+
+  proxy:
+    deploy:
+      replicas: 2
+    ports: !reset []
+    environment:
+      <<: *shared-dpop
+      # Through the load balancer, so calls spread over both decision service replicas.
+      Gateway__Enforcement__PdpUrl: http://lb:5200
+    depends_on:
+      - redis
+
+  mcp-proxy:
+    deploy:
+      replicas: 2
+    ports: !reset []
+    environment:
+      <<: *shared-dpop
+      Gateway__Enforcement__PdpUrl: http://lb:5200
+    depends_on:
+      - redis
+
+  sample-agent:
+    environment:
+      AGENT_PDP_URL: http://lb:5200
+      AGENT_PROXY_URL: http://lb:5300
+      AGENT_MCP_URL: http://lb:5400/mcp

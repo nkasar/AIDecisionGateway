@@ -64,3 +64,89 @@ that holds the record. Then measure again with a load that is not held to 4 call
 - Concurrency above 4 calls a second for `decide` and `proxy`: the tier limit holds them there. A load-test agent at a
   higher tier, or a test-only limit, is needed for throughput tests in P3.7.
 - Linux hosts. Docker Desktop on Windows adds latency to every hop, the disk flush included.
+
+## P3.7 HA and the SLOs
+
+Measured December 14, 2026, on the same laptop (14 cores, Docker Desktop with 8 GB), with the durable stack and the HA
+overlay: two replicas each of the decision service, the HTTP proxy and the MCP proxy behind nginx. The audit is now
+written in batches (one transaction and one chain lock per batch). `load-bot` has no rate or loop limit, so the load
+is set by `--rate` (an open model: 16 workers, paced).
+
+```powershell
+dotnet run -c Release --project tests/DecisionGateway.LoadTests -- --load-bot --rate 200 --concurrency 16 --duration 60
+```
+
+### Throughput
+
+With the workers unpaced (as fast as they go), one agent got **667 decisions a second** (`decide`, p99 41 ms) and 501
+a second when every decision asks OpenFGA. The P3.0 ceiling of about 125 a second, set by one chain lock per record,
+is gone.
+
+### Latency against the SLOs
+
+| Run | Rate | `decide` p99 (target 25) | `uncached` p99 (target 75) | Notes |
+|---|---|---|---|---|
+| 60 s, first run | 200/s | **23.4** | **39.4** | `visible` p99 7.6 |
+| 60 s, after the soak (336k audit records) | 200/s | 51.6 | – | |
+| 60 s, replicas restarted | 200/s | 48.0 / 34.7 | – | two runs back to back |
+| 60 s | 100/s | 42.5 | 29.2 | |
+
+The uncached target is met in every run. The cached target was met in the first run only. The p50 stays 9–13 ms; the
+tail is what moves, and it moved between runs on an unchanged stack (restarting the replicas didn't bring it back).
+Each decision-service replica uses about 0.85 of a core at 100 decisions a second (some 8 ms of CPU per decision,
+against about 1 ms in the stages' own spans), and the laptop runs the client, the stack and other work. PostgreSQL is
+not the bottleneck: a commit takes about 1 ms (`pgbench`, one client) and its checkpoints are spread out.
+
+**Open:** where the decision service's CPU goes per decision (token and proof checks, JSON, telemetry export, GC)
+needs a profile, and the p99 needs measuring on a quiet Linux host. The nightly workflow (`.github/workflows/load.yml`,
+100 decisions a second on GitHub's runner) gives that number from now on.
+
+### Soak (30 minutes, 100 decisions a second, 180,001 decisions)
+
+- **No growth:** decision-service replicas 357 → 361 MB and 326 → 334 MB, proxies +10–15 MB, Redis and OpenFGA flat;
+  PostgreSQL grew with its cache (291 → 429 MB) as the audit table grew by 180,000 records.
+- **No errors** in 180,001 decisions.
+- **Latency:** p50 9.9 ms, p99 197 ms, max 512 ms: the SLO is **not met** over a soak on this laptop. A 10-minute
+  rerun with per-minute figures (the load test now prints them for runs of 2 minutes and more) shows no drift: p99
+  between 41 and 84 ms in every minute, from the first.
+- **Rare stalls:** 5 of 60,000 calls in one run (and 1 in another) waited 30 s and failed as "unreachable". nginx
+  logged nothing for them and the decision stream had no gap, so they most likely never reached the stack (Docker
+  Desktop's port forwarding). Unconfirmed: the nightly run on Linux will show it if it is the gateway.
+
+### Guardrails (`load.scan`: secrets, PII and injection on a short text)
+
+| Rate | Whole decision p99 | Errors |
+|---|---|---|
+| 5/s | 130.7 ms | 0 |
+| 10/s | 131.2 ms | 0 |
+| 20/s | 222.9 ms | 0 |
+
+Per provider at 10 a second, from the audit records' `guardrails[].durationMs`: injection p50 61.5 / p99 83.0 ms,
+PII 20.1 / 44.5 ms, secrets 0.2 / 1.0 ms. **Each provider is under 150 ms** at that rate. One classifier container
+and one Presidio container saturate between 10 and 20 texts a second (at 16 unpaced workers, 24 a second with a p50 of
+630 ms): scale them out for tier-2+ traffic above that. A first run with digits in the text had 10% `GUARDRAIL.PII`
+denies (long numbers read as card or account numbers); the load text now uses letters.
+
+### Disaster recovery drill
+
+`scripts/dr.ps1 drill` on the same stack: backup of the four databases, OpenFGA (JSON), Redis and both key folders,
+restore over the running stack, verify. **Passed in 163 s**: the audit chain verified with all 391,590 records of the
+backup (plus 2 written at restart), the registry event chain verified, and all 17 tables held at least the backup's
+rows. The demo then passed against the restored stack (216 of 216 checks).
+
+**Found:** a full audit-chain check reads every record, about a minute per 400,000 here. It ran past nginx's 60 s
+read timeout and was retried on the other replica; the audit admin paths now get 600 s and no retry. A chain this
+long wants checkpoints (verify from the last signed checkpoint) rather than a full scan: a follow-up.
+
+### Fixed along the way
+
+- nginx would not resend a POST when a stopped replica's address timed out (`non_idempotent`), and an upstream with
+  `resolve` could lose a pending retry when it re-resolved: one decision in 20 failed with 504 while a replica was
+  down. Replicas are now resolved per request and POSTs are retried once on a connection failure.
+- Two replicas starting together deadlocked on the audit table's DDL (retried, but noisy): the schema step now takes an
+  advisory lock. A replica crashed on shutdown (the audit sink was disposed twice): disposal is now idempotent.
+- Redis down made every decision fail with `ENGINE.STAGE_ERROR` after a 5 s backlog wait (the revocation check): the
+  check now fails closed for tier 2+ (`CONSENT.REVOCATIONS_UNAVAILABLE`) and is skipped for tiers 0–1, and Redis
+  commands fail fast.
+- The two replicas wrote two OpenFGA stores at first start (now the oldest wins) and two authorization models (still
+  the case: each replica uses the model it wrote, which are identical; harmless, but a candidate for the same fix).

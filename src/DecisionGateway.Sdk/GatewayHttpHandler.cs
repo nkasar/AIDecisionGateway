@@ -130,10 +130,34 @@ public sealed class GatewayHttpHandler(GatewayTokenProvider tokens) : Delegating
         if (GatewayCall.ConfirmOnDevice && !request.Headers.Contains(GatewayCall.ConfirmHeader))
             request.Headers.TryAddWithoutValidation(GatewayCall.ConfirmHeader, "device");
 
+        // A DPoP request may have to go again with a server nonce (P3.7): keep the body to send it twice.
+        if (GatewayTokenProvider.SentProof(request) && request.Content is not null) await request.Content.LoadIntoBufferAsync(ct);
         var response = await base.SendAsync(request, ct);
+        if (tokens.NoteNonce(request, response))
+        {
+            // Refused before anything ran (use_dpop_nonce): the same request again, with a proof that carries the nonce.
+            using var again = await CloneAsync(request, ct);
+            await tokens.AuthorizeAsync(again, ct);
+            response.Dispose();
+            response = await base.SendAsync(again, ct);
+            tokens.NoteNonce(again, response);
+        }
         // Expired or revoked token (or a step-up, where a fresh token is harmless): get a new one next
         // time. The request is not replayed here: a tool call must not run twice without the caller knowing.
         if (response.StatusCode == HttpStatusCode.Unauthorized) tokens.Invalidate();
         return response;
+    }
+
+    private static async Task<HttpRequestMessage> CloneAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        var copy = new HttpRequestMessage(request.Method, request.RequestUri) { Version = request.Version, VersionPolicy = request.VersionPolicy };
+        foreach (var (name, values) in request.Headers) copy.Headers.TryAddWithoutValidation(name, values);
+        if (request.Content is not null)
+        {
+            copy.Content = new ByteArrayContent(await request.Content.ReadAsByteArrayAsync(ct));
+            foreach (var (name, values) in request.Content.Headers) copy.Content.Headers.TryAddWithoutValidation(name, values);
+        }
+        foreach (var (key, value) in request.Options) ((IDictionary<string, object?>)copy.Options)[key] = value;
+        return copy;
     }
 }

@@ -68,6 +68,56 @@ public sealed class HttpRegistry(
     }
 
     /// <summary>Fetches the snapshot if it changed. Returns true when a new snapshot was loaded.</summary>
+    /// <summary>True when the last answer said the registry can hold requests (<c>Registry-Wait</c>).</summary>
+    public bool ServerWaits { get; private set; }
+
+    /// <summary>
+    /// Waits up to <paramref name="waitSeconds"/> for the next change (long polling, P3.7) and applies it. The request
+    /// is made outside the refresh lock, so lookups and <see cref="RefreshAsync"/> aren't held up by it.
+    /// </summary>
+    public async Task<bool> WaitForChangeAsync(int waitSeconds, CancellationToken ct)
+    {
+        if (!_loaded) return await RefreshAsync(ct);
+        for (var attempt = 1; ; attempt++)
+        {
+            var known = _index.Revision;
+            using var req = new HttpRequestMessage(HttpMethod.Get, options.Value.Url.TrimEnd('/') + "/v1/snapshot?wait=" + waitSeconds);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await tokens.GetTokenAsync(ct));
+            req.Headers.TryAddWithoutValidation("If-None-Match", Quote(known));
+            try
+            {
+                using var resp = await httpFactory.CreateClient(HttpClientName).SendAsync(req, ct);
+                ServerWaits = resp.Headers.Contains("Registry-Wait");
+                if (resp.StatusCode == HttpStatusCode.Unauthorized && attempt == 1) { tokens.Invalidate(); continue; }
+                if (resp.StatusCode == HttpStatusCode.NotModified) { Succeeded(); return false; }
+                if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"Registry service returned {(int)resp.StatusCode}.");
+                var snapshot = await resp.Content.ReadFromJsonAsync<RegistrySnapshot>(JsonFileRegistry.Json, ct)
+                               ?? throw new HttpRequestException("Registry service returned an empty snapshot.");
+                await _refreshGate.WaitAsync(ct);
+                try { return Apply(snapshot); }
+                finally { _refreshGate.Release(); }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                _lastError = ex.Message;
+                throw;
+            }
+        }
+    }
+
+    private bool Apply(RegistrySnapshot snapshot)
+    {
+        var previous = _index.Revision;
+        _index = new SnapshotIndex(snapshot.Revision, snapshot.Agents, snapshot.Tools, snapshot.DomainLists);
+        _loaded = true;
+        Succeeded();
+        if (previous == snapshot.Revision) return false;
+        logger.LogInformation("Registry snapshot {Revision} loaded: {Agents} agents, {Tools} tools",
+            snapshot.Revision, snapshot.Agents.Count, snapshot.Tools.Count);
+        Raise(snapshot.Revision);
+        return true;
+    }
+
     public async Task<bool> RefreshAsync(CancellationToken ct)
     {
         await _refreshGate.WaitAsync(ct);
@@ -85,17 +135,10 @@ public sealed class HttpRegistry(
                 if (resp.StatusCode == HttpStatusCode.NotModified) { Succeeded(); return false; }
                 if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"Registry service returned {(int)resp.StatusCode}.");
 
+                ServerWaits = resp.Headers.Contains("Registry-Wait");
                 var snapshot = await resp.Content.ReadFromJsonAsync<RegistrySnapshot>(JsonFileRegistry.Json, ct)
                                ?? throw new HttpRequestException("Registry service returned an empty snapshot.");
-                var previous = _index.Revision;
-                _index = new SnapshotIndex(snapshot.Revision, snapshot.Agents, snapshot.Tools, snapshot.DomainLists);
-                _loaded = true;
-                Succeeded();
-                if (previous == snapshot.Revision) return false;
-                logger.LogInformation("Registry snapshot {Revision} loaded: {Agents} agents, {Tools} tools",
-                    snapshot.Revision, snapshot.Agents.Count, snapshot.Tools.Count);
-                Raise(snapshot.Revision);
-                return true;
+                return Apply(snapshot);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
@@ -144,9 +187,13 @@ public sealed class HttpRegistryPoller(HttpRegistry registry, IOptions<RegistryO
         {
             try
             {
-                await registry.RefreshAsync(stoppingToken);
+                // Long polling (P3.7) once loaded and the registry supports it; otherwise a plain conditional request.
+                var waits = options.Value.WaitSeconds > 0 && registry.IsLoaded && registry.ServerWaits;
+                if (waits) await registry.WaitForChangeAsync(options.Value.WaitSeconds, stoppingToken);
+                else await registry.RefreshAsync(stoppingToken);
                 if (failures > 0) logger.LogInformation("Registry service reachable again");
                 failures = 0;
+                if (waits && registry.ServerWaits) continue;   // ask again at once: the registry holds the request
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {

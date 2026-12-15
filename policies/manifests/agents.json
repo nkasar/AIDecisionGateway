@@ -29,5 +29,15 @@
     "maxClassification": "Confidential",
     "status": "Approved",
     "tools": [ "kb.search", "invoices.get" ]
+  },
+  {
+    "id": "load-bot",
+    "description": "Load tests only (tests/DecisionGateway.LoadTests): calls load.probe and load.scan, which have no rate or loop limit, to measure the gateway above one agent's normal rate.",
+    "owner": "group:platform-sre",
+    "autonomy": "Autonomous",
+    "riskTier": 1,
+    "maxClassification": "Internal",
+    "status": "Approved",
+    "tools": [ "load.probe", "load.scan" ]
   }
 ]

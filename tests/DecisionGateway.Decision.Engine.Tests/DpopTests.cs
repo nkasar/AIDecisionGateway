@@ -154,6 +154,99 @@ public sealed class DpopTests
         Assert.Contains("algs=\"ES256\"", refused.WwwAuthenticate);
     }
 
+    // ---- Nonces (P3.7, RFC 9449 section 8) ----------------------------------------------------------
+
+    private sealed class Clock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static DpopNonces Nonces(TimeProvider clock, string? key = "dev-only-nonce-key") =>
+        new(Options.Create(new DpopNonceOptions { Required = true, Key = key, WindowSeconds = 300 }), clock);
+
+    [Fact]
+    public void Nonces_are_shared_by_replicas_and_expire_after_two_windows()
+    {
+        var clock = new Clock(new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero));
+        DpopNonces a = Nonces(clock), b = Nonces(clock);
+        var nonce = a.Current();
+        Assert.True(b.IsValid(nonce));                                     // another replica, same key
+        Assert.False(Nonces(clock, key: "other").IsValid(nonce));
+        Assert.False(Nonces(clock, key: null).IsValid(nonce));             // no key: this process only
+        clock.Now = clock.Now.AddSeconds(300);
+        Assert.NotEqual(nonce, a.Current());
+        Assert.True(a.IsValid(nonce));                                     // the previous window still works
+        clock.Now = clock.Now.AddSeconds(300);
+        Assert.False(a.IsValid(nonce));
+        Assert.False(a.IsValid(null));
+        Assert.False(a.IsValid("not-a-nonce"));
+    }
+
+    [Fact]
+    public void When_nonces_are_required_a_proof_needs_a_current_one()
+    {
+        using var key = new DpopKey();
+        var token = TokenBoundTo(key.Thumbprint);
+        var nonces = Nonces(TimeProvider.System);
+        var replay = new InMemoryDpopReplayCache();
+        DpopCheck Ask(string proof) => Dpop.Check($"DPoP {token}", [proof], "POST", Url, Now, replay, nonces.IsValid);
+
+        Assert.Equal(Dpop.UseNonce, Ask(key.CreateProof("POST", Url, token, Now)).Error);
+        Assert.Equal(Dpop.UseNonce, Ask(key.CreateProof("POST", Url, token, Now, nonce: "made-up")).Error);
+        var ok = Ask(key.CreateProof("POST", Url, token, Now, nonce: nonces.Current()));
+        Assert.True(ok.Ok, ok.Description);
+
+        var guard = new DpopGuard(replay, TimeProvider.System, nonces);
+        Assert.Equal(nonces.Current(), guard.CurrentNonce);
+        Assert.Null(new DpopGuard(replay, TimeProvider.System).CurrentNonce);
+        var refused = EnforcementResult.Unauthorized(Ask(key.CreateProof("POST", Url, token, Now)));
+        Assert.StartsWith("DPoP error=\"use_dpop_nonce\"", refused.WwwAuthenticate);
+    }
+
+    /// <summary>An MCP endpoint that wants nonces, and an STS that binds tokens.</summary>
+    private sealed class NonceServer(DpopNonces nonces) : HttpMessageHandler
+    {
+        public List<(string? Nonce, string Body)> Calls { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.RequestUri!.AbsolutePath == "/connect/token")
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"tok-1","token_type":"DPoP","expires_in":300}""", Encoding.UTF8, "application/json")
+                };
+            var proof = DpopProof.Validate(request.Headers.GetValues(Dpop.Header).Single(), "POST", request.RequestUri.ToString(), DateTimeOffset.UtcNow, "tok-1");
+            Calls.Add((proof.Nonce, await request.Content!.ReadAsStringAsync(ct)));
+            var response = nonces.IsValid(proof.Nonce)
+                ? new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                : new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized);
+            if (!nonces.IsValid(proof.Nonce))
+                response.Headers.WwwAuthenticate.ParseAdd(Dpop.Challenge(Dpop.UseNonce, "Sign the DPoP proof with the nonce in the DPoP-Nonce header."));
+            response.Headers.Add(Dpop.NonceHeader, nonces.Current());
+            return response;
+        }
+    }
+
+    [Fact]
+    public async Task The_sdk_retries_once_with_the_servers_nonce_and_then_uses_it_up_front()
+    {
+        var nonces = Nonces(TimeProvider.System);
+        var server = new NonceServer(nonces);
+        var tokens = new DecisionGateway.Sdk.GatewayTokenProvider(new HttpClient(server),
+            new DecisionGateway.Sdk.GatewayAgentOptions { StsTokenUrl = "http://sts/connect/token", ClientId = "invoice-assistant", ClientSecret = "x", UseDpop = true });
+        using var mcp = new HttpClient(new DecisionGateway.Sdk.GatewayHttpHandler(tokens) { InnerHandler = server });
+        var ct = TestContext.Current.CancellationToken;
+
+        using (var first = await mcp.PostAsync("http://mcp.test/mcp", new StringContent("""{"id":1}"""), ct))
+            Assert.Equal(System.Net.HttpStatusCode.OK, first.StatusCode);
+        Assert.Equal([(null, """{"id":1}"""), (nonces.Current(), """{"id":1}""")], server.Calls);   // refused, then the same body again
+
+        using (var second = await mcp.PostAsync("http://mcp.test/mcp", new StringContent("""{"id":2}"""), ct))
+            Assert.Equal(System.Net.HttpStatusCode.OK, second.StatusCode);
+        Assert.Equal(3, server.Calls.Count);                                                          // nonce known: no retry
+    }
+
     // ---- STS ---------------------------------------------------------------------------------------
 
     private static TokenService StsWith(params AgentDescriptor[] agents)

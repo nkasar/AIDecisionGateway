@@ -169,5 +169,34 @@
     "enforcement": "Shadow",
     "requiredScopes": [ "kb.search" ],
     "requiredArguments": [ "query" ]
+  },
+  {
+    "id": "load.probe",
+    "description": "Load tests only: a read with no side effect, decided like any tier 1 tool (grant, scope, policy, budget, audit) but with no rate or loop limit, so one agent can drive the gateway at full speed. Never forwarded to a real tool.",
+    "owner": "group:platform-sre",
+    "riskTier": 1,
+    "sideEffect": "None",
+    "classification": "Internal",
+    "requiredScopes": [ "load.probe" ],
+    "resource": { "type": "invoice", "idArgument": "invoiceId", "relation": "can_read" },
+    "limits": { "ratePerMinute": 0, "loopMaxRepeats": 0 }
+  },
+  {
+    "id": "load.scan",
+    "description": "Load tests only: like load.probe, plus the input guardrails a risky tool runs on free text (secrets, PII, prompt injection), to measure them under load. Never forwarded to a real tool.",
+    "owner": "group:platform-sre",
+    "riskTier": 1,
+    "sideEffect": "None",
+    "classification": "Internal",
+    "requiredScopes": [ "load.probe" ],
+    "requiredArguments": [ "text" ],
+    "limits": { "ratePerMinute": 0, "loopMaxRepeats": 0 },
+    "guardrails": {
+      "input": [
+        { "provider": "secrets", "arguments": [ "text" ] },
+        { "provider": "pii", "arguments": [ "text" ], "timeoutMs": 1000, "settings": { "entities": [ "CREDIT_CARD", "US_SSN", "IBAN_CODE" ], "block": [ "CREDIT_CARD", "US_SSN", "IBAN_CODE" ] } },
+        { "provider": "injection", "arguments": [ "text" ], "timeoutMs": 1000, "settings": { "threshold": 0.999 } }
+      ]
+    }
   }
 ]

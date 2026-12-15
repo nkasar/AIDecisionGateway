@@ -33,6 +33,10 @@ if (policySection.GetValue<bool>("Enabled"))
         if (string.IsNullOrWhiteSpace(o.PublicKey)) o.PublicKey = null;
     });
     builder.Services.AddPolicyStage(h => builder.Configuration.GetSection(BusinessHoursOptions.Section).Bind(h));
+    // Replicas share rollbacks and forced reloads over Redis when it is configured (P3.7).
+    builder.Services.AddSingleton(sp => new PolicyFleet(sp.GetRequiredService<PolicyStore>(), sp.GetRequiredService<ILogger<PolicyFleet>>(),
+        sp.GetService<StackExchange.Redis.IConnectionMultiplexer>()));
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<PolicyFleet>());
 }
 builder.Services.AddGatewayApprovals(builder.Configuration);
 builder.Services.AddOpenApi();
@@ -53,7 +57,8 @@ void ConfigureJwt(JwtBearerOptions o)
         o.TokenValidationParameters.NameClaimType = "sub";
 }
 // Agents' tokens may be DPoP-bound (P2.8): checked against a fresh proof on every direct call; each proof works once.
-builder.Services.AddSingleton<IDpopReplayCache>(sp => new InMemoryDpopReplayCache(sp.GetService<TimeProvider>()));
+// One cache for every replica when Gateway:Dpop:ReplayCache is Redis (P3.7).
+DecisionGateway.Enforcement.Core.ServiceCollectionExtensions.AddDpopReplayCache(builder.Services, builder.Configuration);
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(o => { ConfigureJwt(o); o.Events = DpopAuth.Events(); })
     // An enforcement point (proxy) asking for an agent sends the agent's token as Authorization and its

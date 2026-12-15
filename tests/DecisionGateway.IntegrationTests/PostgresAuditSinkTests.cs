@@ -27,6 +27,7 @@ public sealed class PostgresAuditSinkTests : IAsyncLifetime
 
     public async ValueTask DisposeAsync()
     {
+        await _sink.DisposeAsync();
         await _db.DisposeAsync();
         await _pg.DisposeAsync();
     }
@@ -44,6 +45,25 @@ public sealed class PostgresAuditSinkTests : IAsyncLifetime
         await _sink.AppendAsync(Record(3, "user:bob", ["agent:support-copilot"], "kb.search", DecisionOutcome.Permit), Ct);
         await _sink.AppendAsync(Record(4, "agent:report-bot", [], "invoices.get", DecisionOutcome.Deny), Ct);
         await _sink.AppendAsync(Record(5, "user:alice", ["agent:invoice-assistant"], "payments.pay", DecisionOutcome.PermitWithObligations, "apr_9"), Ct);
+    }
+
+    [Fact]
+    public async Task Two_replicas_appending_at_once_keep_one_linear_chain_in_batches()
+    {
+        // P3.7: each process writes its queue in batches (one lock per batch); the chain stays linear across both.
+        await using var other = new PostgresAuditSink(_db, NullLogger<PostgresAuditSink>.Instance);
+        await other.StartAsync(Ct);
+        var writes = Enumerable.Range(0, 400).Select(i =>
+            ((i % 2 == 0) ? _sink : other).AppendAsync(Record(i, "user:alice", ["agent:invoice-assistant"], "invoices.get", DecisionOutcome.Permit) with { DecisionId = $"dec_c{i}" }, Ct).AsTask());
+        var written = await Task.WhenAll(writes);
+
+        Assert.Equal(Enumerable.Range(1, 400).Select(i => (long)i), written.Select(r => r.Sequence).Order());
+        var verified = await _sink.VerifyAsync(Ct);
+        Assert.True(verified.Valid, verified.Message);
+        Assert.Equal(400, verified.RecordsChecked);
+        Assert.True(_sink.Batches + other.Batches < 400, $"{_sink.Batches} + {other.Batches} batches for 400 records");
+        // Each caller got back its own sealed record.
+        Assert.All(written, r => Assert.Equal(r.Hash, AuditHasher.Compute(r)));
     }
 
     [Fact]

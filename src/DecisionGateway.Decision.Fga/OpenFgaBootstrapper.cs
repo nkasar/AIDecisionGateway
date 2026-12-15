@@ -58,11 +58,29 @@ public sealed class OpenFgaBootstrapper(
         }
     }
 
+    private async Task<string?> OldestStoreAsync(string name, CancellationToken ct)
+    {
+        var stores = await client.ListStores(new ClientListStoresRequest { Name = name }, null, ct);
+        return stores.Stores.Where(s => s.Name == name).OrderBy(s => s.CreatedAt).ThenBy(s => s.Id, StringComparer.Ordinal).FirstOrDefault()?.Id;
+    }
+
     private async Task BootstrapAsync(OpenFgaOptions o, CancellationToken ct)
     {
-        var stores = await client.ListStores(new ClientListStoresRequest { Name = o.StoreName }, null, ct);
-        var existing = stores.Stores.FirstOrDefault(s => s.Name == o.StoreName)?.Id;
-        var storeId = existing ?? (await client.CreateStore(new ClientCreateStoreRequest { Name = o.StoreName }, null, ct)).Id;
+        var existing = await OldestStoreAsync(o.StoreName, ct);
+        var storeId = existing;
+        if (storeId is null)
+        {
+            // Replicas starting together may each create one (P3.7): all of them then use the oldest, and drop their own.
+            var created = (await client.CreateStore(new ClientCreateStoreRequest { Name = o.StoreName }, null, ct)).Id;
+            storeId = await OldestStoreAsync(o.StoreName, ct) ?? created;
+            if (storeId != created)
+            {
+                logger.LogInformation("Another replica created OpenFGA store {StoreId} first; deleting {Created}", storeId, created);
+                // Any options type with a store id will do; the SDK has none of its own for DeleteStore.
+                try { await client.DeleteStore(new ClientReadAssertionsOptions { StoreId = created }, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "Could not delete store {Created}", created); }
+            }
+        }
 
         var modelJson = await File.ReadAllTextAsync(Resolve(o.ModelPath), ct);
         var model = JsonSerializer.Deserialize<ClientWriteAuthorizationModelRequest>(modelJson)

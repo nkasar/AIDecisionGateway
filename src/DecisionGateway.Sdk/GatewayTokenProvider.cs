@@ -108,6 +108,7 @@ public sealed class GatewayTokenProvider
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private (string Token, string Scheme, DateTimeOffset RefreshAt)? _cached;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _nonces = new(StringComparer.OrdinalIgnoreCase);
 
     public GatewayTokenProvider(HttpClient http, GatewayAgentOptions options, ISubjectTokenSource? subject = null, TimeProvider? clock = null)
     {
@@ -136,8 +137,29 @@ public sealed class GatewayTokenProvider
         request.Headers.Remove(Dpop.Header);
         if (scheme == Dpop.Scheme)
             request.Headers.TryAddWithoutValidation(Dpop.Header,
-                Key!.CreateProof(request.Method.Method, request.RequestUri!.ToString(), token, _clock.GetUtcNow()));
+                Key!.CreateProof(request.Method.Method, request.RequestUri!.ToString(), token, _clock.GetUtcNow(),
+                    _nonces.GetValueOrDefault(Origin(request.RequestUri!))));
     }
+
+    /// <summary>True when the request went with a DPoP proof.</summary>
+    public static bool SentProof(HttpRequestMessage request) => request.Headers.Contains(Dpop.Header);
+
+    /// <summary>
+    /// Remembers the server's <c>DPoP-Nonce</c> (RFC 9449 section 8), signed into later proofs to that server.
+    /// Returns true when the response refused the proof for want of a fresh nonce (<c>use_dpop_nonce</c>): the server
+    /// handled nothing, so the request can be sent again once, with a new proof.
+    /// </summary>
+    public bool NoteNonce(HttpRequestMessage request, HttpResponseMessage response)
+    {
+        if (request.RequestUri is null || !response.Headers.TryGetValues(Dpop.NonceHeader, out var values)) return false;
+        var nonce = values.FirstOrDefault();
+        if (string.IsNullOrEmpty(nonce)) return false;
+        _nonces[Origin(request.RequestUri)] = nonce;
+        return response.StatusCode == System.Net.HttpStatusCode.Unauthorized
+               && response.Headers.WwwAuthenticate.ToString().Contains($"error=\"{Dpop.UseNonce}\"", StringComparison.Ordinal);
+    }
+
+    private static string Origin(Uri uri) => uri.GetLeftPart(UriPartial.Authority);
 
     private async ValueTask<(string Token, string Scheme)> GetAsync(CancellationToken ct)
     {

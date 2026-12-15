@@ -23,6 +23,10 @@ public static class Dpop
     public const string InvalidProof = "invalid_dpop_proof";
     public const string InvalidToken = "invalid_token";
 
+    /// <summary>RFC 9449 section 8: the server wants a proof with the nonce it sends in <see cref="NonceHeader"/>.</summary>
+    public const string UseNonce = "use_dpop_nonce";
+    public const string NonceHeader = "DPoP-Nonce";
+
     /// <summary>How old a proof may be, and how far ahead of our clock its <c>iat</c> may be.</summary>
     public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan ClockSkew = TimeSpan.FromSeconds(30);
@@ -63,8 +67,9 @@ public static class Dpop
     /// </summary>
     /// <param name="authorization">The Authorization header.</param>
     /// <param name="proofs">The DPoP header values.</param>
+    /// <param name="nonceValid">When set (P3.7), proofs must carry a nonce this server issued (RFC 9449 section 8).</param>
     public static DpopCheck Check(string? authorization, IReadOnlyList<string> proofs, string method, string url,
-                                  DateTimeOffset now, IDpopReplayCache replay)
+                                  DateTimeOffset now, IDpopReplayCache replay, Func<string?, bool>? nonceValid = null)
     {
         var (scheme, token) = ParseAuthorization(authorization);
         if (token is null)
@@ -86,6 +91,8 @@ public static class Dpop
         if (!proof.Valid) return DpopCheck.Fail(InvalidProof, proof.Error!, token);
         if (!string.Equals(proof.Thumbprint, jkt, StringComparison.Ordinal))
             return DpopCheck.Fail(InvalidProof, "The DPoP proof was signed with a different key than the token is bound to.", token);
+        if (nonceValid is not null && !nonceValid(proof.Nonce))
+            return DpopCheck.Fail(UseNonce, "Sign the DPoP proof with the nonce in the DPoP-Nonce header.", token);
         if (!replay.TryUse($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + MaxAge + ClockSkew))
             return DpopCheck.Fail(InvalidProof, "This DPoP proof was already used.", token);
         return new DpopCheck(true, token, Scheme, jkt);
@@ -125,7 +132,7 @@ public sealed record DpopCheck(bool Ok, string? Token, string? Scheme = null, st
 }
 
 /// <summary>A validated proof's key thumbprint (RFC 7638), <c>jti</c> and issue time; or why it is invalid.</summary>
-public sealed record DpopProofResult(bool Valid, string? Thumbprint = null, string? Jti = null, DateTimeOffset? IssuedAt = null, string? Error = null)
+public sealed record DpopProofResult(bool Valid, string? Thumbprint = null, string? Jti = null, DateTimeOffset? IssuedAt = null, string? Error = null, string? Nonce = null)
 {
     public static DpopProofResult Invalid(string error) => new(false, Error: error);
 }
@@ -175,7 +182,7 @@ public static class DpopProof
             if (accessToken is not null && Str(p, "ath") != Dpop.AccessTokenHash(accessToken))
                 return DpopProofResult.Invalid("The DPoP proof's ath does not match the access token.");
 
-            return new DpopProofResult(true, Thumbprint(Dpop.Base64Url(xb), Dpop.Base64Url(yb)), jti, iat);
+            return new DpopProofResult(true, Thumbprint(Dpop.Base64Url(xb), Dpop.Base64Url(yb)), jti, iat, Nonce: Str(p, "nonce"));
         }
         catch (Exception e) when (e is FormatException or JsonException or CryptographicException or ArgumentException)
         {
@@ -218,7 +225,8 @@ public sealed class DpopKey : IDisposable
     public string Thumbprint { get; }
 
     /// <summary>A proof for one request; pass the access token for every request but the token request itself.</summary>
-    public string CreateProof(string method, string url, string? accessToken = null, DateTimeOffset? now = null)
+    /// <param name="nonce">The server's latest <c>DPoP-Nonce</c>, if it sent one.</param>
+    public string CreateProof(string method, string url, string? accessToken = null, DateTimeOffset? now = null, string? nonce = null)
     {
         var header = $"{{\"typ\":\"{Dpop.ProofType}\",\"alg\":\"{Dpop.Algorithm}\",\"jwk\":{_jwk}}}";
         var claims = new Dictionary<string, object>
@@ -229,6 +237,7 @@ public sealed class DpopKey : IDisposable
             ["iat"] = (now ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds()
         };
         if (accessToken is not null) claims["ath"] = Dpop.AccessTokenHash(accessToken);
+        if (nonce is not null) claims["nonce"] = nonce;
         var signingInput = Dpop.Base64Url(Encoding.UTF8.GetBytes(header)) + "." + Dpop.Base64Url(JsonSerializer.SerializeToUtf8Bytes(claims));
         var signature = _key.SignData(Encoding.ASCII.GetBytes(signingInput), HashAlgorithmName.SHA256);
         return signingInput + "." + Dpop.Base64Url(signature);

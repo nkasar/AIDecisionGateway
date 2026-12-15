@@ -111,6 +111,29 @@ public sealed class ConsentTests
         Assert.Equal(DecisionOutcome.Permit, otherUser.Decision);
     }
 
+    private sealed class UnreachableRevocations : ITokenRevocations
+    {
+        public ValueTask RevokeAsync(string user, string agent, DateTimeOffset before, CancellationToken ct = default) => throw new TimeoutException("redis is down");
+        public ValueTask<DateTimeOffset?> RevokedBeforeAsync(string user, string agent, CancellationToken ct = default) => throw new TimeoutException("redis is down");
+    }
+
+    [Fact]
+    public async Task Without_the_revocation_list_tier_2_tools_fail_closed_and_lower_tiers_carry_on()
+    {
+        // P3.7 (found by scripts/chaos.ps1): Redis down used to fail every delegated call with ENGINE.STAGE_ERROR.
+        var h = new TestHarness { Revocations = new UnreachableRevocations() };
+        var bob = Delegated("bob", "support-copilot", "kb.search", "tickets.write");
+
+        var search = await h.Engine.DecideAsync(Search, bob, Ct);                                                    // tier 0
+        var ticket = await h.Engine.DecideAsync(Call("tickets.create", new { queue = "support", title = "VPN down" }), bob, Ct);  // tier 2
+
+        Assert.Equal(DecisionOutcome.Permit, search.Decision);
+        Assert.Equal(DecisionOutcome.Deny, ticket.Decision);
+        Assert.Equal("CONSENT.REVOCATIONS_UNAVAILABLE", Assert.Single(ticket.Reasons).Code);
+        var visible = await new ToolVisibility(h.Registry, h.KillSwitch, h.Fga, TimeProvider.System, h.Revocations).VisibleToolsAsync(bob, Ct);
+        Assert.Contains("kb.search", visible);                                                                      // listing goes on
+    }
+
     [Fact]
     public async Task Revoked_tokens_are_forgotten_once_they_would_have_expired()
     {

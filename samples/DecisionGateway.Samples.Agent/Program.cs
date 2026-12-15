@@ -180,6 +180,7 @@ await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
         DecisionGateway.Abstractions.Dpop.ThumbprintOf(token) == key.Thumbprint ? "bound" : "not bound", "bound");
 
     using var thief = new HttpClient();
+    string? nonce = null;   // the MCP proxy's DPoP-Nonce (P3.7), from its last answer
     async Task<string> CallMcp(string scheme, string? proof)
     {
         using var req = new HttpRequestMessage(HttpMethod.Post, settings.McpUrl)
@@ -195,6 +196,7 @@ await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
         req.Headers.Authorization = new(scheme, token);
         if (proof is not null) req.Headers.Add("DPoP", proof);
         using var resp = await thief.SendAsync(req);
+        if (resp.Headers.TryGetValues(DecisionGateway.Abstractions.Dpop.NonceHeader, out var n)) nonce = n.First();
         var error = System.Text.RegularExpressions.Regex.Match(resp.Headers.WwwAuthenticate.ToString(), "error=\"([^\"]+)\"").Groups[1].Value;
         return $"{(int)resp.StatusCode}{(error.Length > 0 ? " " + error : "")}";
     }
@@ -203,7 +205,9 @@ await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
     using (var thiefKey = new DecisionGateway.Abstractions.DpopKey())
         Check("DPoP: stolen token with the thief's own key is refused",
             await CallMcp("DPoP", thiefKey.CreateProof("POST", settings.McpUrl, token)), "401 invalid_dpop_proof");
-    var captured = key.CreateProof("POST", settings.McpUrl, token);
+    // A proof signed without the proxy's current nonce (say, prepared in advance) is refused (P3.7).
+    Check("DPoP: a proof without the proxy's nonce is refused", await CallMcp("DPoP", key.CreateProof("POST", settings.McpUrl, token)), "401 use_dpop_nonce");
+    var captured = key.CreateProof("POST", settings.McpUrl, token, nonce: nonce);
     Check("DPoP: the agent's own request with its proof", await CallMcp("DPoP", captured), "200");
     Check("DPoP: the same proof replayed is refused", await CallMcp("DPoP", captured), "401 invalid_dpop_proof");
 }

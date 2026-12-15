@@ -41,6 +41,7 @@
   { "user": "group:finance#member", "relation": "viewer",   "object": "invoice:INV-42" },
   { "user": "group:support#member", "relation": "viewer",   "object": "invoice:INV-42" },
   { "user": "agent:report-bot",     "relation": "viewer",   "object": "invoice:INV-42" },
+  { "user": "agent:load-bot",       "relation": "viewer",   "object": "invoice:INV-42" },
   { "user": "group:finance#member", "relation": "approver", "object": "invoice:INV-77", "condition": { "name": "amount_within_limit", "context": { "limit": 50000 } } },
   { "user": "group:finance#member", "relation": "viewer",   "object": "invoice:INV-77" },
 

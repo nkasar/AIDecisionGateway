@@ -90,19 +90,29 @@ $script:DpopKeys = @{}
 function ConvertTo-Base64Url([byte[]]$Bytes) { [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
 # ECDsa.Create, not ECDsaCng: CI runs this script with PowerShell 7 on Linux.
 function New-DpopKey { [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256) }
-function New-DpopProof($Key, [string]$Method, [string]$Url, [string]$Token) {
+function New-DpopProof($Key, [string]$Method, [string]$Url, [string]$Token, [string]$Nonce = "") {
     $q = $Key.ExportParameters($false).Q
     $header = [ordered]@{ typ = "dpop+jwt"; alg = "ES256"; jwk = [ordered]@{ kty = "EC"; crv = "P-256"; x = (ConvertTo-Base64Url $q.X); y = (ConvertTo-Base64Url $q.Y) } }
     $claims = [ordered]@{ jti = [guid]::NewGuid().ToString("N"); htm = $Method.ToUpperInvariant(); htu = $Url; iat = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
     if ($Token) { $claims.ath = ConvertTo-Base64Url ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($Token))) }
+    if ($Nonce) { $claims.nonce = $Nonce }
     $utf8 = [Text.Encoding]::UTF8
     $signed = "$(ConvertTo-Base64Url $utf8.GetBytes(($header | ConvertTo-Json -Compress -Depth 4))).$(ConvertTo-Base64Url $utf8.GetBytes(($claims | ConvertTo-Json -Compress)))"
     "$signed.$(ConvertTo-Base64Url $Key.SignData($utf8.GetBytes($signed), [Security.Cryptography.HashAlgorithmName]::SHA256))"
 }
 # Authorization for one request: "DPoP <token>" plus a proof for this method and URL when the token is bound, else Bearer.
+# DPoP nonces (P3.7, RFC 9449 section 8): a server that wants them sends DPoP-Nonce on every response; sign the latest.
+$script:DpopNonces = @{}
+function Get-Origin([string]$Url) { ([Uri]$Url).GetLeftPart([UriPartial]::Authority) }
+function Save-DpopNonce([string]$Url, $Response) {
+    if (-not $Response) { return }
+    $n = try { "$($Response.Headers['DPoP-Nonce'])" } catch { "" }
+    if (-not $n) { $n = try { (($Response.Headers.GetValues('DPoP-Nonce')) | Select-Object -First 1) } catch { "" } }   # PowerShell 7 errors
+    if ($n) { $script:DpopNonces[(Get-Origin $Url)] = "$n" }
+}
 function Add-Auth([hashtable]$Headers, [string]$Token, [string]$Method, [string]$Url) {
     $key = $script:DpopKeys[$Token]
-    if ($key) { $Headers["Authorization"] = "DPoP $Token"; $Headers["DPoP"] = New-DpopProof $key $Method $Url $Token }
+    if ($key) { $Headers["Authorization"] = "DPoP $Token"; $Headers["DPoP"] = New-DpopProof $key $Method $Url $Token $script:DpopNonces[(Get-Origin $Url)] }
     else { $Headers["Authorization"] = "Bearer $Token" }
     return $Headers
 }
@@ -267,12 +277,22 @@ Invoke-Tool "proxy: tool with no HTTP route"             POST "/tools/payments" 
 $script:rpcId = 100
 function Invoke-Mcp([string]$Token, [string]$Method, $Params, [string]$Key, [string]$Run = "") {
     $script:rpcId++
-    $headers = Add-Auth @{ Accept = "application/json, text/event-stream" } $Token "POST" "$McpProxy/mcp"
-    if ($Key) { $headers["Idempotency-Key"] = $Key }
-    # The agent run a call belongs to, for per-run limits (P2.4); without it the token's task_id is the run.
-    if ($Run) { $headers["Gateway-Run"] = $Run }
     $body = @{ jsonrpc = "2.0"; id = $script:rpcId; method = $Method; params = $Params } | ConvertTo-Json -Depth 8 -Compress
-    $resp = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $headers -ContentType "application/json" -Body $body
+    for ($attempt = 1; ; $attempt++) {
+        $headers = Add-Auth @{ Accept = "application/json, text/event-stream" } $Token "POST" "$McpProxy/mcp"
+        if ($Key) { $headers["Idempotency-Key"] = $Key }
+        # The agent run a call belongs to, for per-run limits (P2.4); without it the token's task_id is the run.
+        if ($Run) { $headers["Gateway-Run"] = $Run }
+        try { $resp = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $headers -ContentType "application/json" -Body $body; Save-DpopNonce $McpProxy $resp; break }
+        catch {
+            # No nonce yet, or an old one: the proxy refused before doing anything, so send it again once with its nonce.
+            $r = $_.Exception.Response
+            $challenge = if ($r) { try { "$($r.Headers['WWW-Authenticate'])" } catch { "" } } else { "" }
+            if ($r -and -not $challenge) { $challenge = "$($r.Headers.WwwAuthenticate)" }
+            if ($attempt -eq 1 -and $challenge -like '*error="use_dpop_nonce"*') { Save-DpopNonce $McpProxy $r; continue }
+            throw
+        }
+    }
     $data = ($resp.Content -split "`n" | Where-Object { $_ -like "data: *" } | Select-Object -First 1)
     if ($data) { $data = $data.Substring(6) } else { $data = $resp.Content }
     return ($data | ConvertFrom-Json).result
@@ -332,10 +352,11 @@ Add-Check "dpop: MCP metadata advertises DPoP" "$($prm.dpop_signing_alg_values_s
 function Send-McpInitialize([hashtable]$Headers) {
     $Headers["Accept"] = "application/json, text/event-stream"
     $body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"replay","version":"1"}}}'
-    try { $r = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $Headers -ContentType "application/json" -Body $body; return "$([int]$r.StatusCode)" }
+    try { $r = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $Headers -ContentType "application/json" -Body $body; Save-DpopNonce $McpProxy $r; return "$([int]$r.StatusCode)" }
     catch {
         $resp = $_.Exception.Response
         if (-not $resp) { throw }
+        Save-DpopNonce $McpProxy $resp
         $challenge = try { "$($resp.Headers['WWW-Authenticate'])" } catch { "" }
         if (-not $challenge) { $challenge = "$($resp.Headers.WwwAuthenticate)" }   # PowerShell 7
         $err = if ($challenge -match 'error="([^"]+)"') { " $($Matches[1])" } else { "" }
@@ -347,7 +368,10 @@ Add-Check "dpop: captured token sent as Bearer"        (Send-McpInitialize @{ Au
 Add-Check "dpop: captured token without a proof"       (Send-McpInitialize @{ Authorization = "DPoP $captured" }) "401 invalid_dpop_proof"
 $thiefKey = New-DpopKey
 Add-Check "dpop: captured token with the thief's key"  (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = (New-DpopProof $thiefKey "POST" "$McpProxy/mcp" $captured) }) "401 invalid_dpop_proof"
-$proof = New-DpopProof $script:DpopKeys[$captured] "POST" "$McpProxy/mcp" $captured
+# Nonces (P3.7): a proof the agent signed earlier, without the proxy's current nonce, is refused; the client signs a new one.
+Add-Check "dpop: a proof without the proxy's nonce"    (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = (New-DpopProof $script:DpopKeys[$captured] "POST" "$McpProxy/mcp" $captured) }) "401 use_dpop_nonce"
+Add-Check "dpop: a proof with a made-up nonce"         (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = (New-DpopProof $script:DpopKeys[$captured] "POST" "$McpProxy/mcp" $captured "made-up") }) "401 use_dpop_nonce"
+$proof = New-DpopProof $script:DpopKeys[$captured] "POST" "$McpProxy/mcp" $captured $script:DpopNonces[(Get-Origin $McpProxy)]
 Add-Check "dpop: the agent's own request and proof"    (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = $proof }) "200"
 Add-Check "dpop: the same proof captured and replayed" (Send-McpInitialize @{ Authorization = "DPoP $captured"; DPoP = $proof }) "401 invalid_dpop_proof"
 # The STS binds tokens: agents of risk tier 2 and up (invoice-assistant) must send a proof; report-bot (tier 1) may not.
@@ -788,17 +812,24 @@ if (-not $UseDevLogin) {
             try { & docker cp --quiet $From $To 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) { throw "docker cp $From $To failed" } }
             finally { $ErrorActionPreference = $eap }
         }
-        $pdpId = "$running".Trim()
+        # One container, or several replicas behind a load balancer (the HA overlay, P3.7): each has its own bundle file.
+        $pdpIds = @("$running" -split "\s+" | Where-Object { $_ })
         foreach ($f in "bundle.json", "bundle.json.sig", "demo/enforce-autonomous-confidential.json", "demo/enforce-autonomous-confidential.json.sig") {
-            Copy-Container "${pdpId}:/app/policy/$f" (Join-Path $work (Split-Path $f -Leaf))
+            Copy-Container "$($pdpIds[0]):/app/policy/$f" (Join-Path $work (Split-Path $f -Leaf))
         }
         function Set-Bundle([string]$Json, [string]$Sig) {
-            Copy-Container $Sig "${pdpId}:/app/policy/bundle.json.sig"
-            Copy-Container $Json "${pdpId}:/app/policy/bundle.json"
+            foreach ($id in $pdpIds) {
+                Copy-Container $Sig "${id}:/app/policy/bundle.json.sig"
+                Copy-Container $Json "${id}:/app/policy/bundle.json"
+            }
         }
+        # Until every replica answers so: through the load balancer, 3 answers in a row per replica.
         function Wait-Policy([scriptblock]$Done) {
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            do { $s = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status; if (& $Done $s) { break }; Start-Sleep -Milliseconds 500 } while ($sw.Elapsed.TotalSeconds -lt 20)
+            $sw = [Diagnostics.Stopwatch]::StartNew(); $inRow = 0
+            do {
+                $s = (Invoke-Admin Get "/v1/admin/policy" "carol").Body.status
+                if (& $Done $s) { $inRow++; if ($inRow -ge 3 * $pdpIds.Count) { break } } else { $inRow = 0; Start-Sleep -Milliseconds 500 }
+            } while ($sw.Elapsed.TotalSeconds -lt 20)
             return $s
         }
         $enforceJson = Join-Path $work "enforce-autonomous-confidential.json"
@@ -821,9 +852,12 @@ if (-not $UseDevLogin) {
         Add-Check "policy: rollback needs a recent MFA sign-in" "$($weakRollback.Status) $($weakRollback.Body.code)" "401 insufficient_user_authentication"
         $rolledBack = Invoke-Admin Post "/v1/admin/policy/rollback" "bob" @{ reason = "nightly report blocked" } -Mfa
         Add-Check "policy: bob rolls back to the previous bundle" "$($rolledBack.Status) $($rolledBack.Body.active.version)" "200 compose"
+        $s = Wait-Policy { param($s) $s.active.version -eq "compose" }   # every replica (P3.7: the rollback reaches them all)
         Invoke-Decision "policy rolled back: report-bot reads INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
-        $changes = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.policy&limit=2" "carol").Body.items)
-        Add-Check "policy: bundle changes are in the audit" (($changes | ForEach-Object { "$($_.reasons[0].code) $($_.subject)" }) -join "; ") "POLICY.BUNDLE_ROLLED_BACK user:bob; POLICY.BUNDLE_ACTIVATED system:policy-reloader"
+        # Each replica records its own change.
+        $changes = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.policy&limit=$(2 * $pdpIds.Count)" "carol").Body.items | ForEach-Object { "$($_.reasons[0].code) $($_.subject)" })
+        Add-Check "policy: bundle changes are in the audit" (($changes | Select-Object -Unique) -join "; ") "POLICY.BUNDLE_ROLLED_BACK user:bob; POLICY.BUNDLE_ACTIVATED system:policy-reloader"
+        Add-Check "policy: every replica rolled back" "$(@($changes | Where-Object { $_ -like 'POLICY.BUNDLE_ROLLED_BACK*' }).Count)" "$($pdpIds.Count)"
 
         # Put the image's bundle file back (the same version is active, so nothing changes).
         Set-Bundle (Join-Path $work "bundle.json") (Join-Path $work "bundle.json.sig")

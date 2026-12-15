@@ -14,19 +14,34 @@ public static class RegistryEndpoints
 {
     private static readonly string[] AgentActions = ["submit", "approve", "suspend", "reactivate", "retire"];
 
+    /// <summary>The longest a snapshot request may wait for a change.</summary>
+    public const int MaxWaitSeconds = 30;
+
     public static void MapRegistryEndpoints(this IEndpointRouteBuilder app)
     {
         var v1 = app.MapGroup("/v1");
 
         // ---- Snapshot for gateway services (ETag / If-None-Match) ----
-        v1.MapGet("/snapshot", async (HttpContext http, SnapshotCache cache, RegistryService registry, CancellationToken ct) =>
+        // ?wait=N (P3.7, at most 30 s): with If-None-Match, hold the request until the snapshot changes or N seconds
+        // pass (then 304). Clients ask again at once, so a change reaches every gateway service within milliseconds.
+        v1.MapGet("/snapshot", async (HttpContext http, SnapshotCache cache, RegistryService registry, RegistryChangeSignal changes,
+            TimeProvider clock, int? wait, CancellationToken ct) =>
         {
-            var snapshot = await cache.GetAsync(registry, ct);
-            var etag = $"\"{snapshot.Revision}\"";
-            http.Response.Headers.ETag = etag;
-            if (http.Request.Headers.IfNoneMatch.Any(v => v is not null && v.Split(',').Select(x => x.Trim()).Contains(etag)))
-                return Results.StatusCode(StatusCodes.Status304NotModified);
-            return Results.Ok(snapshot);
+            var deadline = clock.GetUtcNow() + TimeSpan.FromSeconds(Math.Clamp(wait ?? 0, 0, MaxWaitSeconds));
+            http.Response.Headers["Registry-Wait"] = MaxWaitSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            while (true)
+            {
+                var next = changes.Next;   // taken before reading, so a change in between still wakes us
+                var snapshot = await cache.GetAsync(registry, ct);
+                var etag = $"\"{snapshot.Revision}\"";
+                var unchanged = http.Request.Headers.IfNoneMatch.Any(v => v is not null && v.Split(',').Select(x => x.Trim()).Contains(etag));
+                if (!unchanged) { http.Response.Headers.ETag = etag; return Results.Ok(snapshot); }
+                var now = clock.GetUtcNow();
+                var until = cache.NextExpiry is { } expiry && expiry < deadline ? expiry : deadline;
+                if (until <= now) { http.Response.Headers.ETag = etag; return Results.StatusCode(StatusCodes.Status304NotModified); }
+                try { await next.WaitAsync(until - now, clock, ct); }
+                catch (TimeoutException) { }
+            }
         }).RequireAuthorization(RegistryAuth.Read);
 
         // ---- Agents ----

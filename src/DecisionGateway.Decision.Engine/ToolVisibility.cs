@@ -23,7 +23,9 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
             if (await registry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct) is not { Status: LifecycleStatus.Approved }) return [];
         var agent = (await registry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated) return [];
-        if (await PrincipalStage.RevokedAsync(revocations, p, ct) is not null) return [];
+        // Revocations unreadable (P3.7): list as usual; each call is still decided, and tier 2+ calls fail closed.
+        try { if (await PrincipalStage.RevokedAsync(revocations, p, ct) is not null) return []; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { }
 
         var candidates = new List<ToolDescriptor>();
         foreach (var tool in await registry.ListToolsAsync(ct))

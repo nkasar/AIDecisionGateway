@@ -35,7 +35,7 @@ public sealed class DecisionMetrics
             "Shadow-mode calls let through that enforcement would have stopped (\"would deny\"), by the outcome enforcement would have returned.");
         _duration = meter.CreateHistogram<double>("gateway.decision.duration", "ms",
             "Time to decide, including audit.",
-            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000] });
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100, 250, 500, 1000] });
         _stageDuration = meter.CreateHistogram<double>("gateway.decision.stage.duration", "ms",
             "Time spent in each decision stage.",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100] });

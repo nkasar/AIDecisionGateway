@@ -70,6 +70,13 @@ builder.Services.AddMcpServer(o => o.ServerInfo = new() { Name = "decision-gatew
     .WithCallToolHandler((r, ct) => r.Services!.GetRequiredService<GatewayMcpHandlers>().CallToolAsync(r, ct));
 
 var app = builder.Build();
+// DPoP nonces (P3.7, RFC 9449 section 8), when required: every response carries the nonce for the next proof.
+app.Use((http, next) =>
+{
+    if (http.RequestServices.GetRequiredService<DpopGuard>().CurrentNonce is { } nonce)
+        http.Response.OnStarting(() => { http.Response.Headers[Dpop.NonceHeader] = nonce; return Task.CompletedTask; });
+    return next(http);
+});
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapDefaultEndpoints();

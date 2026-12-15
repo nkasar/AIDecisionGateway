@@ -1,0 +1,256 @@
+<#
+.SYNOPSIS
+  Chaos checks for the HA stack (P3.7): stops one dependency at a time and checks that the gateway fails open or closed
+  as designed, then recovers once the dependency is back. Works in Windows PowerShell 5.1 and PowerShell 7.
+
+.DESCRIPTION
+  What each outage should do (tier = the tool's risk tier):
+    a decision service, HTTP proxy or MCP proxy replica   the other replica answers; nothing is refused
+    OpenFGA                                                relationship checks fail closed (FGA.UNAVAILABLE), every tier
+    Redis                                                  kill switch: last known state; revoked tokens and limits fail
+                                                           closed from tier 2 (CONSENT.REVOCATIONS_UNAVAILABLE,
+                                                           BUDGET.UNAVAILABLE); tier 0-1 calls carry on
+    the injection classifier (a guardrail provider)        tier 0-1 calls carry on; tier 2+ fail closed (GUARDRAIL.UNAVAILABLE)
+    PostgreSQL                                             with the durable overlay it is also OpenFGA's datastore, so
+                                                           relationship checks fail closed (FGA.UNAVAILABLE); audit
+                                                           failures alone fail closed from tier 2 (AUDIT.UNAVAILABLE)
+    the registry service                                   every service keeps its last snapshot; nothing changes
+    the approval service                                   calls that need a person aren't run (APPROVAL.UNAVAILABLE);
+                                                           the rest carry on
+    the policy bundle (replaced with a broken file)        the last good bundle stays active; nothing changes
+
+.EXAMPLE
+  docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-compose.ha.yml up --build -d --wait
+  ./scripts/demo.ps1
+  ./scripts/chaos.ps1
+
+.NOTES
+  Uses the throwaway development clients and Keycloak users that scripts/demo.ps1 uses. Stops and starts containers of
+  the compose project in this folder only, and starts every one it stopped, also when a check fails.
+#>
+param(
+    [string]$Sts = "http://localhost:5100",
+    [string]$Pdp = "http://localhost:5200",
+    [string]$Proxy = "http://localhost:5300",
+    [string]$McpProxy = "http://localhost:5400",
+    [string]$Keycloak = "http://localhost:8081/realms/gateway",
+    [string[]]$ComposeFiles = @("docker-compose.yml", "docker-compose.durable.yml", "docker-compose.ha.yml"),
+    # Only these outages, by compose service name (pdp, proxy, mcp-proxy, openfga, redis, guardrails-ml, postgres,
+    # registry, approvals) or "policy"; all of them when empty.
+    [string[]]$Only = @()
+)
+$ErrorActionPreference = "Stop"
+$Only = @($Only | ForEach-Object { "$_" -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })   # -Only a,b from -File too
+$root = Join-Path $PSScriptRoot ".."
+$compose = @("compose") + ($ComposeFiles | ForEach-Object { @("-f", (Join-Path $root $_)) })
+$Secrets = @{
+    "invoice-assistant" = "dev-only-invoice-assistant-secret"
+    "support-copilot"   = "dev-only-support-copilot-secret"
+    "report-bot"        = "dev-only-report-bot-secret"
+}
+$Results = New-Object System.Collections.Generic.List[object]
+function Add-Check([string]$Label, [string]$Got, [string]$Want) {
+    $Results.Add([pscustomobject]@{ Scenario = $Label; Got = $Got; Expected = $Want; OK = $(if ($Got -eq $Want) { "yes" } else { "NO" }) })
+}
+
+# ---- Tokens and DPoP (as in scripts/demo.ps1) ------------------------------------------------------------------------
+$script:DpopKeys = @{}
+$script:Nonces = @{}
+function ConvertTo-Base64Url([byte[]]$Bytes) { [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+function New-DpopKey { [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256) }
+function New-DpopProof($Key, [string]$Method, [string]$Url, [string]$Token, [string]$Nonce = "") {
+    $q = $Key.ExportParameters($false).Q
+    $header = [ordered]@{ typ = "dpop+jwt"; alg = "ES256"; jwk = [ordered]@{ kty = "EC"; crv = "P-256"; x = (ConvertTo-Base64Url $q.X); y = (ConvertTo-Base64Url $q.Y) } }
+    $claims = [ordered]@{ jti = [guid]::NewGuid().ToString("N"); htm = $Method; htu = $Url; iat = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+    if ($Token) { $claims.ath = ConvertTo-Base64Url ([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($Token))) }
+    if ($Nonce) { $claims.nonce = $Nonce }
+    $utf8 = [Text.Encoding]::UTF8
+    $signed = "$(ConvertTo-Base64Url $utf8.GetBytes(($header | ConvertTo-Json -Compress -Depth 4))).$(ConvertTo-Base64Url $utf8.GetBytes(($claims | ConvertTo-Json -Compress)))"
+    "$signed.$(ConvertTo-Base64Url $Key.SignData($utf8.GetBytes($signed), [Security.Cryptography.HashAlgorithmName]::SHA256))"
+}
+function Get-Origin([string]$Url) { ([Uri]$Url).GetLeftPart([UriPartial]::Authority) }
+function Add-Auth([hashtable]$Headers, [string]$Token, [string]$Method, [string]$Url) {
+    $key = $script:DpopKeys[$Token]
+    if ($key) { $Headers["Authorization"] = "DPoP $Token"; $Headers["DPoP"] = New-DpopProof $key $Method $Url $Token $script:Nonces[(Get-Origin $Url)] }
+    else { $Headers["Authorization"] = "Bearer $Token" }
+    return $Headers
+}
+function Request-Token([hashtable]$Body) {
+    $key = New-DpopKey
+    $r = Invoke-RestMethod -Method Post "$Sts/connect/token" -Headers @{ DPoP = (New-DpopProof $key "POST" "$Sts/connect/token" "") } -ContentType "application/x-www-form-urlencoded" -Body $Body
+    if ($r.token_type -eq "DPoP") { $script:DpopKeys[$r.access_token] = $key }
+    $r.access_token
+}
+function Get-DelegatedToken([string]$User, [string]$Agent) {
+    $user = (Invoke-RestMethod -Method Post "$Keycloak/protocol/openid-connect/token" -ContentType "application/x-www-form-urlencoded" `
+        -Body @{ grant_type = "password"; client_id = "demo-cli"; username = $User; password = "dev-only-$User" }).access_token
+    Request-Token @{ grant_type = "urn:ietf:params:oauth:grant-type:token-exchange"; client_id = $Agent; client_secret = $Secrets[$Agent]
+                     subject_token = $user; subject_token_type = "urn:ietf:params:oauth:token-type:access_token" }
+}
+function Get-AgentToken([string]$Agent) { Request-Token @{ grant_type = "client_credentials"; client_id = $Agent; client_secret = $Secrets[$Agent] } }
+
+# ---- Calls ------------------------------------------------------------------------------------------------------------
+# A decision: "<Decision> <last reason code>" (the one that settled it), or "HTTP <status>" when the call itself failed.
+function Get-Decision([string]$Token, [string]$Tool, [hashtable]$Arguments, [string]$RunId = "") {
+    $request = @{ tool = $Tool; arguments = $Arguments }
+    if ($RunId) { $request.runId = $RunId }
+    $body = $request | ConvertTo-Json -Depth 5
+    try {
+        $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers (Add-Auth @{} $Token "POST" "$Pdp/v1/decisions") -ContentType "application/json" -Body $body -TimeoutSec 30
+        $code = if ($r.decision -like "Permit*") { "" } else { " $(@($r.reasons)[-1].code)" }
+        return "$($r.decision -replace 'WithObligations', '')$code"
+    } catch {
+        $status = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "unreachable" }
+        return "HTTP $status"
+    }
+}
+function Get-ProxyStatus([string]$Token, [string]$Path) {
+    try { return "$([int](Invoke-WebRequest -UseBasicParsing "$Proxy$Path" -Headers (Add-Auth @{} $Token "GET" "$Proxy$Path") -TimeoutSec 30).StatusCode)" }
+    catch { if ($_.Exception.Response) { return "$([int]$_.Exception.Response.StatusCode)" } else { return "unreachable" } }
+}
+function Get-McpStatus([string]$Token) {
+    $body = '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+    for ($attempt = 1; ; $attempt++) {
+        $headers = Add-Auth @{ Accept = "application/json, text/event-stream" } $Token "POST" "$McpProxy/mcp"
+        try {
+            $r = Invoke-WebRequest -UseBasicParsing -Method Post "$McpProxy/mcp" -Headers $headers -ContentType "application/json" -Body $body -TimeoutSec 30
+            $n = "$($r.Headers['DPoP-Nonce'])"; if ($n) { $script:Nonces[(Get-Origin $McpProxy)] = $n }
+            return "$([int]$r.StatusCode)"
+        } catch {
+            $resp = $_.Exception.Response
+            if (-not $resp) { return "unreachable" }
+            $n = try { "$($resp.Headers['DPoP-Nonce'])" } catch { "" }
+            if (-not $n) { $n = try { @($resp.Headers.GetValues('DPoP-Nonce'))[0] } catch { "" } }
+            if ($n) { $script:Nonces[(Get-Origin $McpProxy)] = "$n" }
+            if ($attempt -eq 1 -and $n -and [int]$resp.StatusCode -eq 401) { continue }   # use_dpop_nonce: once more with it
+            return "$([int]$resp.StatusCode)"
+        }
+    }
+}
+# The same call N times: "all <answer>", or the answers that differed.
+function Repeat([int]$Times, [scriptblock]$Call) {
+    $answers = @(1..$Times | ForEach-Object { & $Call })
+    $distinct = @($answers | Select-Object -Unique)
+    if ($distinct.Count -eq 1) { "all $($distinct[0])" } else { ($answers | Group-Object | ForEach-Object { "$($_.Count)x $($_.Name)" }) -join ", " }
+}
+function Wait-For([scriptblock]$Done, [int]$Seconds = 60) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $Seconds) { if (& $Done) { return $true }; Start-Sleep -Milliseconds 500 }
+    return $false
+}
+
+# ---- Containers --------------------------------------------------------------------------------------------------------
+$script:Stopped = New-Object System.Collections.Generic.List[string]
+function Invoke-Docker([string[]]$Arguments) {
+    $eap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { $out = & docker @Arguments 2>&1; if ($LASTEXITCODE -ne 0) { throw "docker $($Arguments -join ' ') failed: $out" }; return $out }
+    finally { $ErrorActionPreference = $eap }
+}
+function Get-Containers([string]$Service) { @((Invoke-Docker ($compose + @("ps", "-q", $Service))) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+function Stop-One([string]$Id) { Invoke-Docker @("stop", "-t", "5", $Id) | Out-Null; $script:Stopped.Add($Id) }
+function Start-One([string]$Id) { Invoke-Docker @("start", $Id) | Out-Null; $script:Stopped.Remove($Id) | Out-Null }
+# Stops a service's containers (or the first one only), runs the checks, and always starts them again.
+function With-Outage([string]$Name, [string]$Service, [scriptblock]$During, [scriptblock]$Recovered, [switch]$OneReplica) {
+    if ($Only.Count -gt 0 -and $Only -notcontains $Service) { return }
+    Write-Host "Outage: $Name" -ForegroundColor Cyan
+    $ids = Get-Containers $Service
+    if ($OneReplica) { $ids = @($ids[0]) }
+    if ($ids.Count -eq 0) { Add-Check "$Name`: service is running" "no container" "running"; return }
+    try {
+        foreach ($id in $ids) { Stop-One $id }
+        & $During
+    } finally {
+        foreach ($id in $ids) { Start-One $id }
+    }
+    Add-Check "$Name`: recovered after restart" $(if (Wait-For $Recovered 120) { "yes" } else { "no" }) "yes"
+}
+
+# ---- Run ---------------------------------------------------------------------------------------------------------------
+Write-Host "Signing in (bob and dave with support-copilot, report-bot)..." -ForegroundColor Cyan
+$bob = Get-DelegatedToken "bob" "support-copilot"     # support-copilot is tier 2: DPoP-bound
+$dave = Get-DelegatedToken "dave" "support-copilot"   # only for the approval check (his runs are left tainted)
+$bot = Get-AgentToken "report-bot"
+$run = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+# Different arguments every call, so the same call repeated isn't taken for an agent stuck in a loop (LOOP.REPEATED).
+$script:n = 0
+function Kb { $script:n++; @{ query = "printer $script:n" } }                                # kb.search: tier 0, injection guardrail
+function Ticket { $script:n++; @{ queue = "support"; title = "Chaos check $run-$script:n" } }  # tickets.create: tier 2, injection guardrail
+$healthy = { (Get-Decision $bob "kb.search" (Kb)) -eq "Permit" -and (Get-Decision $bob "tickets.create" (Ticket)) -eq "Permit" }
+
+Add-Check "baseline: kb.search (tier 0)" (Get-Decision $bob "kb.search" (Kb)) "Permit"
+Add-Check "baseline: tickets.create (tier 2)" (Get-Decision $bob "tickets.create" (Ticket)) "Permit"
+Add-Check "baseline: report-bot GET INV-42 through the proxy" (Get-ProxyStatus $bot "/tools/invoices/INV-42") "200"
+Add-Check "baseline: MCP tools/list" (Get-McpStatus $bob) "200"
+
+With-Outage "one decision service replica" "pdp" -OneReplica -During {
+    Add-Check "pdp replica down: 20 decisions" (Repeat 20 { Get-Decision $bob "kb.search" (Kb) }) "all Permit"
+} -Recovered { (@(Get-Containers "pdp")).Count -ge 2 -and (Get-Decision $bob "kb.search" (Kb)) -eq "Permit" }
+
+With-Outage "one HTTP proxy replica" "proxy" -OneReplica -During {
+    # Paced: report-bot's calls count against its limits (a 429 here is the limit, not the outage).
+    Add-Check "proxy replica down: 6 tool calls" (Repeat 6 { Start-Sleep -Milliseconds 300; Get-ProxyStatus $bot "/tools/invoices/INV-42" }) "all 200"
+} -Recovered { (Get-ProxyStatus $bot "/tools/invoices/INV-42") -eq "200" }
+
+With-Outage "one MCP proxy replica" "mcp-proxy" -OneReplica -During {
+    Add-Check "mcp-proxy replica down: 10 MCP requests" (Repeat 10 { Get-McpStatus $bob }) "all 200"
+} -Recovered { (Get-McpStatus $bob) -eq "200" }
+
+With-Outage "OpenFGA" "openfga" -During {
+    # An invoice nobody has asked about, so no cached answer: the relationship check can't run.
+    Add-Check "openfga down: report-bot reads an unseen invoice (tier 1)" (Get-Decision $bot "invoices.get" @{ invoiceId = "INV-C$run" }) "Deny FGA.UNAVAILABLE"
+} -Recovered { (Get-Decision $bot "invoices.get" @{ invoiceId = "INV-42" }) -eq "Permit" }
+
+With-Outage "Redis" "redis" -During {
+    Add-Check "redis down: kb.search (tier 0) carries on" (Get-Decision $bob "kb.search" (Kb)) "Permit"
+    Add-Check "redis down: tickets.create (tier 2) fails closed" (Get-Decision $bob "tickets.create" (Ticket)) "Deny CONSENT.REVOCATIONS_UNAVAILABLE"
+} -Recovered $healthy
+
+With-Outage "the injection classifier" "guardrails-ml" -During {
+    Add-Check "classifier down: kb.search (tier 0) carries on" (Get-Decision $bob "kb.search" (Kb)) "Permit"
+    Add-Check "classifier down: tickets.create (tier 2) fails closed" (Get-Decision $bob "tickets.create" (Ticket)) "Deny GUARDRAIL.UNAVAILABLE"
+} -Recovered $healthy
+
+With-Outage "PostgreSQL" "postgres" -During {
+    Add-Check "postgres down: tickets.create (tier 2) fails closed" (Get-Decision $bob "tickets.create" (Ticket)) "Deny FGA.UNAVAILABLE"
+} -Recovered $healthy
+
+With-Outage "the registry service" "registry" -During {
+    Add-Check "registry down: kb.search (last snapshot)" (Get-Decision $bob "kb.search" (Kb)) "Permit"
+    Add-Check "registry down: tickets.create (last snapshot)" (Get-Decision $bob "tickets.create" (Ticket)) "Permit"
+    Add-Check "registry down: report-bot GET INV-42 through the proxy" (Get-ProxyStatus $bot "/tools/invoices/INV-42") "200"
+} -Recovered $healthy
+
+# A run that read untrusted content (P3.3): in it, a ticket needs a person's approval (policy "tainted-run"). The taint
+# also holds dave's other runs with support-copilot for a while (P3.4), so bob's calls stay the clean probe.
+$taintedRun = "chaos-run-$run"
+Invoke-RestMethod -Method Post "$Pdp/v1/runs/taint" -Headers (Add-Auth @{} $dave "POST" "$Pdp/v1/runs/taint") -ContentType "application/json" `
+    -Body (@{ source = "chaos web page"; runId = $taintedRun } | ConvertTo-Json) | Out-Null
+Add-Check "baseline: a ticket in a tainted run waits for a person" (Get-Decision $dave "tickets.create" (Ticket) $taintedRun) "RequireApproval APPROVAL.REQUESTED"
+With-Outage "the approval service" "approvals" -During {
+    # Not run either way (RequireApproval is never forwarded); the agent is told no request could be opened.
+    Add-Check "approvals down: a call that needs a person isn't run" (Get-Decision $dave "tickets.create" (Ticket) $taintedRun) "RequireApproval APPROVAL.UNAVAILABLE"
+    Add-Check "approvals down: other calls carry on" (Get-Decision $bob "tickets.create" (Ticket)) "Permit"
+} -Recovered { (Get-Decision $dave "tickets.create" (Ticket) $taintedRun) -eq "RequireApproval APPROVAL.REQUESTED" }
+
+if ($Only.Count -eq 0 -or $Only -contains "policy") {
+Write-Host "Outage: the policy bundle (a broken file on every replica)" -ForegroundColor Cyan
+$pdps = Get-Containers "pdp"
+$work = Join-Path ([IO.Path]::GetTempPath()) "dg-chaos-$run"
+New-Item -ItemType Directory -Force $work | Out-Null
+try {
+    Invoke-Docker @("cp", "--quiet", "$($pdps[0]):/app/policy/bundle.json", (Join-Path $work "bundle.json")) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $work "broken.json"), "{ this is not a bundle")
+    foreach ($id in $pdps) { Invoke-Docker @("cp", "--quiet", (Join-Path $work "broken.json"), "${id}:/app/policy/bundle.json") | Out-Null }
+    Start-Sleep -Seconds 5   # two polls
+    Add-Check "broken bundle: decisions unchanged (last good bundle)" (Repeat 6 { Get-Decision $bob "kb.search" (Kb) }) "all Permit"
+} finally {
+    foreach ($id in $pdps) { Invoke-Docker @("cp", "--quiet", (Join-Path $work "bundle.json"), "${id}:/app/policy/bundle.json") | Out-Null }
+    Remove-Item -Recurse -Force $work
+}
+}
+
+if ($script:Stopped.Count -gt 0) { Write-Host "Still stopped: $($script:Stopped -join ', ')" -ForegroundColor Red }
+$Results | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Write-Host
+$failed = @($Results | Where-Object { $_.OK -ne "yes" })
+if ($failed.Count -gt 0) { Write-Host "$($failed.Count) check(s) did not match." -ForegroundColor Red; exit 1 }
+Write-Host "All $($Results.Count) chaos checks behaved as designed." -ForegroundColor Green

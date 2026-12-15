@@ -376,6 +376,9 @@ services:
       Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
       Gateway__Enforcement__ClientId: gateway-mcp-proxy
       Gateway__Enforcement__ClientSecret: dev-only-gateway-mcp-proxy-secret   # throwaway test value
+      # DPoP nonces (P3.7): a proof must carry the proxy's current nonce; the key is shared by every replica.
+      Gateway__Dpop__Nonce__Required: "true"
+      Gateway__Dpop__Nonce__Key: dev-only-dpop-nonce-key   # throwaway test value
       Gateway__Registry__Provider: Http
       Gateway__Registry__Url: http://registry:8080
       Gateway__Registry__TokenUrl: http://sts:8080/connect/token

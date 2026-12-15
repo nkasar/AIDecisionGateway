@@ -68,7 +68,7 @@ public sealed record ChainVerification(bool Valid, long Events, long? BrokenAt, 
 /// (registry writes are rare, and serialising them keeps the change log's hash chain linear), appends to the
 /// change log, and validates the resulting registry as a whole before committing.
 /// </summary>
-public sealed partial class RegistryService(RegistryDbContext db, TimeProvider clock, IOptions<RegistryServiceOptions> options, PolicyModel model)
+public sealed partial class RegistryService(RegistryDbContext db, TimeProvider clock, IOptions<RegistryServiceOptions> options, PolicyModel model, RegistryChangeSignal? changes = null)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -452,6 +452,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
             await tx.CommitAsync(ct);
             return k;
         });
+        changes?.Pulse();   // wake snapshot requests waiting here (other replicas hear the NOTIFY)
         db.ChangeTracker.Clear();
         return await read(key, ct);
     }

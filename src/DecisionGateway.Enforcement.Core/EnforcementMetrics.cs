@@ -23,7 +23,8 @@ public sealed class EnforcementMetrics
             "Tool calls seen by an enforcement point, by result: forwarded, or the refusal code.");
         _overhead = meter.CreateHistogram<double>("gateway.enforcement.overhead", "ms",
             "Time the enforcement point spent before forwarding or refusing (decision, obligations, tool token).",
-            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [1, 2, 5, 10, 15, 25, 50, 100, 250, 500] });
+            // Fine below 30 ms, so a p99 near the 25 ms target can be read from the buckets (P3.7).
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100, 150, 250, 500] });
     }
 
     /// <param name="pep">Which enforcement point: <c>http</c> or <c>mcp</c>.</param>

@@ -34,6 +34,9 @@ public static class ServiceCollectionExtensions
             {
                 var options = ConfigurationOptions.Parse(redisConnection);
                 options.AbortOnConnectFail = false; // keep starting; kill switch falls back to last known state
+                // P3.7: while Redis is down, fail at once (each caller fails open or closed per tier) instead of
+                // queuing commands for up to 5 s, which would hold every decision.
+                options.BacklogPolicy = BacklogPolicy.FailFast;
                 return ConnectionMultiplexer.Connect(options);
             });
             // Redis as HybridCache L2, sharing the one multiplexer.

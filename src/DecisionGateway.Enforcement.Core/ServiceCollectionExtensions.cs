@@ -18,10 +18,41 @@ public static class ServiceCollectionExtensions
         services.AddHttpClient<ToolTokenClient>();
         services.AddMetrics();
         services.AddSingleton<EnforcementMetrics>();
-        services.TryAddSingleton<DecisionGateway.Abstractions.IDpopReplayCache>(sp =>
-            new DecisionGateway.Abstractions.InMemoryDpopReplayCache(sp.GetRequiredService<TimeProvider>()));
+        services.AddDpopReplayCache(configuration);
+        services.Configure<DpopNonceOptions>(configuration.GetSection(DpopNonceOptions.Section));
+        services.AddSingleton<DpopNonces>();
         services.AddSingleton<DpopGuard>();
         services.AddTransient<Enforcer>();
         return services;
+    }
+
+    /// <summary>
+    /// The DPoP replay cache (P3.7): in this process (default), or <c>Gateway:Dpop:ReplayCache</c> = <c>Redis</c>
+    /// (<c>ConnectionStrings:redis</c>), shared by every replica, so a proof works once across all of them.
+    /// </summary>
+    public static IServiceCollection AddDpopReplayCache(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.TryAddSingleton(TimeProvider.System);
+        if ((configuration["Gateway:Dpop:ReplayCache"] ?? "InMemory").Equals("Redis", StringComparison.OrdinalIgnoreCase))
+        {
+            var connection = configuration.GetConnectionString("redis");
+            if (string.IsNullOrWhiteSpace(connection))
+                throw new InvalidOperationException("Gateway:Dpop:ReplayCache is Redis but ConnectionStrings:redis is not set.");
+            services.TryAddSingleton<DecisionGateway.Abstractions.IDpopReplayCache>(sp =>
+            {
+                var options = StackExchange.Redis.ConfigurationOptions.Parse(connection);
+                options.AbortOnConnectFail = false;   // start without Redis: proofs are checked on this node until it is back
+                options.BacklogPolicy = StackExchange.Redis.BacklogPolicy.FailFast;   // and don't hold requests while it is down
+                return new RedisDpopReplayCache(StackExchange.Redis.ConnectionMultiplexer.Connect(options),
+                    sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RedisDpopReplayCache>>());
+            });
+        }
+        else
+        {
+            services.TryAddSingleton<DecisionGateway.Abstractions.IDpopReplayCache>(sp =>
+                new DecisionGateway.Abstractions.InMemoryDpopReplayCache(sp.GetRequiredService<TimeProvider>()));
+        }
+        return services;
+
     }
 }

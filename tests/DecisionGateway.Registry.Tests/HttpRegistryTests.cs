@@ -17,6 +17,8 @@ public sealed class HttpRegistryTests
         public bool Down { get; set; }
         public Task Gate { get; set; } = Task.CompletedTask;
         public List<string?> IfNoneMatch { get; } = [];
+        public List<string> Paths { get; } = [];
+        public bool Waits { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -24,8 +26,12 @@ public sealed class HttpRegistryTests
             if (Down) throw new HttpRequestException("connection refused");
             var inm = request.Headers.IfNoneMatch.FirstOrDefault()?.Tag;
             IfNoneMatch.Add(inm);
-            if (inm == $"\"{Snapshot.Revision}\"") return new HttpResponseMessage(HttpStatusCode.NotModified);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(Snapshot, options: JsonFileRegistry.Json) };
+            Paths.Add(request.RequestUri!.PathAndQuery);
+            var resp = inm == $"\"{Snapshot.Revision}\""
+                ? new HttpResponseMessage(HttpStatusCode.NotModified)
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(Snapshot, options: JsonFileRegistry.Json) };
+            if (Waits) resp.Headers.Add("Registry-Wait", "30");
+            return resp;
         }
     }
 
@@ -71,6 +77,32 @@ public sealed class HttpRegistryTests
         Assert.True(await registry.RefreshAsync(Ct));
         Assert.Equal(LifecycleStatus.Suspended, (await registry.GetAgentAsync("report-bot", Ct))!.Status);
         Assert.Equal(["r1", "r2"], changes);
+    }
+
+    [Fact]
+    public async Task Waits_for_changes_when_the_registry_can_hold_requests()
+    {
+        // P3.7: long polling. The first load notices the registry can wait; later requests ask it to.
+        var (registry, service) = Create();
+        service.Waits = true;
+        var changes = new List<string>();
+        registry.Changed += changes.Add;
+        Assert.True(await registry.RefreshAsync(Ct));
+        Assert.True(registry.ServerWaits);
+
+        // A slow answer (a held request) doesn't block lookups.
+        var release = new TaskCompletionSource();
+        service.Gate = release.Task;
+        service.Snapshot = Snap("r2", LifecycleStatus.Suspended);
+        var waiting = registry.WaitForChangeAsync(8, Ct);
+        Assert.Equal(LifecycleStatus.Approved, (await registry.GetAgentAsync("report-bot", Ct))!.Status);
+        release.SetResult();
+        Assert.True(await waiting);
+        Assert.Equal("/v1/snapshot?wait=8", service.Paths[^1]);
+        Assert.Equal("\"r1\"", service.IfNoneMatch[^1]);
+        Assert.Equal(LifecycleStatus.Suspended, (await registry.GetAgentAsync("report-bot", Ct))!.Status);
+        Assert.Equal(["r1", "r2"], changes);
+        Assert.False(await registry.WaitForChangeAsync(8, Ct));   // 304
     }
 
     [Fact]

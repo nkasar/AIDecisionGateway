@@ -126,13 +126,29 @@ public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink
 }
 
 /// <summary>
-/// Durable audit store in PostgreSQL. A transaction-scoped advisory lock serializes appends,
-/// so the hash chain stays linear even with several decision-service replicas.
-/// The record is stored as exact JSON text so it can be re-hashed byte for byte.
+/// Durable audit store in PostgreSQL. Appends are queued in order and written in batches by one writer per process
+/// (P3.7): one transaction and one transaction-scoped advisory lock per batch, so the hash chain stays linear across
+/// several decision-service replicas without one round trip to the lock per record. <see cref="AppendAsync"/> still
+/// returns only once its record is committed ("no audit, no permit" is unchanged); under load, concurrent decisions
+/// share a commit. The record is stored as exact JSON text so it can be re-hashed byte for byte.
 /// </summary>
-public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAuditSink> logger) : IAuditSink, IHostedService
+public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAuditSink> logger, int maxBatch = 256) : IAuditSink, IHostedService, IAsyncDisposable
 {
     private const long ChainLockKey = 0x4447_4155_4449_54; // "DGAUDIT"
+    private const long SchemaLockKey = 0x4447_4155_4453_43; // "DGAUDSC"
+
+    private sealed record Pending(AuditRecord Record, TaskCompletionSource<AuditRecord> Done);
+
+    private readonly System.Threading.Channels.Channel<Pending> _queue =
+        System.Threading.Channels.Channel.CreateUnbounded<Pending>(new() { SingleReader = true });
+    private readonly CancellationTokenSource _stopping = new();
+    private Task? _writer;
+    private readonly Lock _startGate = new();
+
+    /// <summary>Batches committed and records written, for tests and the batch-size metric.</summary>
+    public long Batches => Interlocked.Read(ref _batches);
+    private long _batches;
+    private int _disposed;
 
     public async Task StartAsync(CancellationToken ct)
     {
@@ -140,7 +156,15 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
         {
             try
             {
-                await using var cmd = db.CreateCommand("""
+                // Replicas that start together would deadlock on the DDL below: one at a time.
+                await using var conn = await db.OpenConnectionAsync(ct);
+                await using var tx = await conn.BeginTransactionAsync(ct);
+                await using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@k)", conn, tx))
+                {
+                    lockCmd.Parameters.AddWithValue("k", SchemaLockKey);
+                    await lockCmd.ExecuteNonQueryAsync(ct);
+                }
+                await using var cmd = new NpgsqlCommand("""
                     CREATE TABLE IF NOT EXISTS decision_audit (
                         seq          bigint PRIMARY KEY,
                         decision_id  text NOT NULL UNIQUE,
@@ -165,10 +189,11 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
                     CREATE INDEX IF NOT EXISTS ix_decision_audit_tool ON decision_audit (tool, seq);
                     CREATE INDEX IF NOT EXISTS ix_decision_audit_decision ON decision_audit (decision, seq);
                     CREATE INDEX IF NOT EXISTS ix_decision_audit_approval ON decision_audit (approval_id) WHERE approval_id IS NOT NULL;
-                    """);
+                    """, conn, tx);
                 await cmd.ExecuteNonQueryAsync(ct);
+                await tx.CommitAsync(ct);
                 logger.LogInformation("PostgreSQL audit store ready");
-                return;
+                break;
             }
             catch (NpgsqlException ex) when (attempt < 15)
             {
@@ -176,11 +201,64 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
                 await Task.Delay(TimeSpan.FromSeconds(2), ct);
             }
         }
+        EnsureWriter();
     }
 
-    public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
+    private void EnsureWriter()
+    {
+        if (_writer is not null) return;
+        lock (_startGate) _writer ??= Task.Run(() => WriteLoopAsync(_stopping.Token), CancellationToken.None);
+    }
+
+    public async Task StopAsync(CancellationToken ct)
+    {
+        _queue.Writer.TryComplete();
+        if (_writer is not null) await Task.WhenAny(_writer, Task.Delay(Timeout.Infinite, ct));
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        // The container can dispose it twice (as the audit sink and as a hosted service).
+        if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+        _queue.Writer.TryComplete();
+        if (_writer is not null) await Task.WhenAny(_writer, Task.Delay(TimeSpan.FromSeconds(5)));
+        _stopping.Cancel();
+        _stopping.Dispose();
+    }
 
     public async ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default)
+    {
+        EnsureWriter();
+        var pending = new Pending(record, new TaskCompletionSource<AuditRecord>(TaskCreationOptions.RunContinuationsAsynchronously));
+        if (!_queue.Writer.TryWrite(pending)) throw new InvalidOperationException("The audit store is shutting down.");
+        // The caller may stop waiting; the record is still written in order.
+        return await pending.Done.Task.WaitAsync(ct);
+    }
+
+    private async Task WriteLoopAsync(CancellationToken stopping)
+    {
+        var batch = new List<Pending>(maxBatch);
+        while (await _queue.Reader.WaitToReadAsync(CancellationToken.None))
+        {
+            batch.Clear();
+            while (batch.Count < maxBatch && _queue.Reader.TryRead(out var p)) batch.Add(p);
+            if (batch.Count == 0) continue;
+            try
+            {
+                var written = await WriteBatchAsync(batch, stopping);
+                Interlocked.Increment(ref _batches);
+                for (var i = 0; i < batch.Count; i++) batch[i].Done.TrySetResult(written[i]);
+            }
+            catch (Exception ex)
+            {
+                // Nothing in the batch was committed: every caller fails (its decision fails closed).
+                logger.LogError(ex, "Audit batch of {Count} records failed", batch.Count);
+                foreach (var p in batch) p.Done.TrySetException(ex);
+            }
+        }
+    }
+
+    private async Task<AuditRecord[]> WriteBatchAsync(List<Pending> batch, CancellationToken ct)
     {
         await using var conn = await db.OpenConnectionAsync(ct);
         await using var tx = await conn.BeginTransactionAsync(ct);
@@ -199,29 +277,34 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
             if (await reader.ReadAsync(ct)) { seq = reader.GetInt64(0); prev = reader.GetString(1); }
         }
 
-        var sealedRecord = AuditHasher.Seal(record, seq + 1, prev);
-        await using (var insert = new NpgsqlCommand("""
-            INSERT INTO decision_audit (seq, decision_id, ts, tenant, subject, tool, decision, prev_hash, hash, payload, agent, approval_id)
-            VALUES (@seq, @id, @ts, @tenant, @subject, @tool, @decision, @prev, @hash, @payload, @agent, @approval)
-            """, conn, tx))
+        var written = new AuditRecord[batch.Count];
+        await using var insert = new NpgsqlBatch(conn, tx);
+        for (var i = 0; i < batch.Count; i++)
         {
-            insert.Parameters.AddWithValue("seq", sealedRecord.Sequence);
-            insert.Parameters.AddWithValue("id", sealedRecord.DecisionId);
-            insert.Parameters.AddWithValue("ts", sealedRecord.Timestamp.UtcDateTime);
-            insert.Parameters.AddWithValue("tenant", sealedRecord.Tenant);
-            insert.Parameters.AddWithValue("subject", sealedRecord.Subject);
-            insert.Parameters.AddWithValue("tool", sealedRecord.Tool);
-            insert.Parameters.AddWithValue("decision", sealedRecord.Decision.ToString());
-            insert.Parameters.AddWithValue("prev", sealedRecord.PrevHash);
-            insert.Parameters.AddWithValue("hash", sealedRecord.Hash);
-            insert.Parameters.AddWithValue("payload", AuditHasher.Serialize(sealedRecord));
-            insert.Parameters.AddWithValue("agent", AuditKinds.AgentOf(sealedRecord) ?? "");
-            insert.Parameters.AddWithValue("approval", (object?)sealedRecord.ApprovalId ?? DBNull.Value);
-            await insert.ExecuteNonQueryAsync(ct);
+            var sealedRecord = AuditHasher.Seal(batch[i].Record, ++seq, prev);
+            prev = sealedRecord.Hash;
+            written[i] = sealedRecord;
+            var cmd = new NpgsqlBatchCommand("""
+                INSERT INTO decision_audit (seq, decision_id, ts, tenant, subject, tool, decision, prev_hash, hash, payload, agent, approval_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                """);
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Sequence });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.DecisionId });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Timestamp.UtcDateTime });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Tenant });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Subject });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Tool });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Decision.ToString() });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.PrevHash });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Hash });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = AuditHasher.Serialize(sealedRecord) });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = AuditKinds.AgentOf(sealedRecord) ?? "" });
+            cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)sealedRecord.ApprovalId ?? DBNull.Value });
+            insert.BatchCommands.Add(cmd);
         }
-
+        await insert.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);
-        return sealedRecord;
+        return written;
     }
 
     public async ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default)

@@ -49,6 +49,40 @@ public sealed class RegistryApiTests(RegistryHost host)
     }
 
     [Fact]
+    public async Task A_snapshot_request_can_wait_for_the_next_change()
+    {
+        // P3.7: long polling. Nothing changes: 304 after the wait. A change: the waiting request answers at once.
+        var svc = host.Service();
+        using var first = await svc.GetAsync("/v1/snapshot", Ct);
+        var etag = first.Headers.ETag!.Tag;
+        Assert.True(first.Headers.Contains("Registry-Wait"));
+
+        using (var idle = new HttpRequestMessage(HttpMethod.Get, "/v1/snapshot?wait=1"))
+        {
+            idle.Headers.TryAddWithoutValidation("If-None-Match", etag);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var resp = await svc.SendAsync(idle, Ct);
+            Assert.Equal(HttpStatusCode.NotModified, resp.StatusCode);
+            Assert.InRange(sw.Elapsed.TotalSeconds, 0.8, 5);
+        }
+
+        using var waiting = new HttpRequestMessage(HttpMethod.Get, "/v1/snapshot?wait=20");
+        waiting.Headers.TryAddWithoutValidation("If-None-Match", etag);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var pending = svc.SendAsync(waiting, Ct);
+        await Task.Delay(300, Ct);
+        Assert.False(pending.IsCompleted);
+        Assert.Equal("Suspended", await Status(await Bob.PostAsJsonAsync("/v1/agents/report-bot:suspend", new { reason = "long-poll test" }, Ct)));
+        using (var changed = await pending)
+        {
+            Assert.Equal(HttpStatusCode.OK, changed.StatusCode);
+            Assert.NotEqual(etag, changed.Headers.ETag!.Tag);
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"answered after {watch.Elapsed}");
+        }
+        Assert.Equal("Approved", await Status(await Bob.PostAsJsonAsync("/v1/agents/report-bot:reactivate", new { reason = "long-poll test done" }, Ct)));
+    }
+
+    [Fact]
     public async Task Access_is_requested_approved_by_someone_else_and_revoked()
     {
         var request = await Bob.PostAsJsonAsync("/v1/grants", new { agentId = "support-copilot", toolId = "analytics.query", reason = "weekly report" }, Ct);

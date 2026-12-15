@@ -27,6 +27,9 @@ public sealed class SnapshotCache(TimeProvider clock)
         finally { _gate.Release(); }
     }
 
+    /// <summary>When the cached snapshot stops being valid (a grant expires) even without a change; null: never.</summary>
+    public DateTimeOffset? NextExpiry => _entry?.NextExpiry;
+
     private RegistrySnapshot? Fresh(Entry? e, long revision) =>
         e is not null && e.Revision == revision && (e.NextExpiry is null || clock.GetUtcNow() < e.NextExpiry) ? e.Snapshot : null;
 }

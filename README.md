@@ -29,6 +29,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 3 | P3.2 Content guardrails | Prompt injection (an offline DeBERTa classifier in its own service, flags only, short texts inline), PII (Presidio analyzer; blocks chosen entities sent outside), egress (recipients and URLs against shared domain lists kept in the registry); `email.send` moves from a domain argument rule to these | Done |
 | 3 | P3.4 Output guardrails | Tool results checked before the agent sees them: size cap, output schema, PII masked above the agent's clearance, text that looks like instructions marked as data; the proxies enforce, the decision service checks (ADR 0011 addendum); such a result taints the run, and the starter policy `tainted-run` asks a person before calls that change things (a minimal run ledger, ADR 0012) | Done |
 | 3 | P3.3 Provenance and classification flow | The run ledger also learns from tools: a permitted call to a tool marked `outputTrust: Untrusted` (new sample `mail.read`, the accounts-payable inbox) taints the run, and confidential or restricted data (the tool's classification, or PII a result shows the agent) raises the run's classification; agents report what they read outside the gateway (`POST /v1/runs/taint`, SDK `ReportUntrustedContentAsync`), never clear it. Policy gets `context.run.maxClassification` and tools' `externalEgress`: `tainted-run` now covers egress tools and names the source to the approver, `restricted-egress` blocks egress after restricted data (ADR 0012 addendum) | Done |
+| 3 | P3.7 HA, resilience and SLOs | Two replicas of the decision service and both proxies behind a load balancer (`docker-compose.ha.yml`), with shared state: DPoP replay cache in Redis, DPoP nonces at the MCP proxy (RFC 9449 §8), kill switch and policy rollouts announced to every replica, registry changes pushed (PostgreSQL `NOTIFY`, long polling). Audit written in batches (one lock per batch), which lifts the ~125 decisions a second ceiling. Chaos checks for each dependency, a load-test agent without limits (667 decisions a second), the SLOs measured (uncached and guardrail p99 met; cached p99 met once, 35–52 ms in later runs on a laptop: see docs/perf), a nightly load workflow, and disaster-recovery scripts with a rehearsed restore | Built (cached-p99 SLO open) |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -607,6 +608,50 @@ docker compose -f docker-compose.yml -f docker-compose.durable.yml down      # a
 
 This also keeps OpenFGA data in PostgreSQL (the registry and, since P2.5, the audit always do), stores the kill switch and the limit counters in Redis, and uses Redis as the second-level cache.
 
+## High availability (P3.7)
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-compose.ha.yml up --build -d --wait
+./scripts/demo.ps1          # finds the replicas itself
+./scripts/chaos.ps1
+```
+
+The HA overlay runs **two replicas** each of the decision service, the HTTP proxy and the MCP proxy behind an nginx
+load balancer (`deploy/ha/nginx.conf`) on the usual ports (5200, 5300, 5400). nginx looks the replicas up in Docker's
+DNS on every request, and a request that can't reach one replica goes to the other, POSTs included: a decision that
+never reached a replica was never made, and calls that change things carry an idempotency key.
+
+What the replicas share:
+
+| State | How |
+|---|---|
+| Audit chain | PostgreSQL. Records are written in batches through one in-process queue per replica: one transaction and one chain lock per batch, so the chain stays linear across replicas, and a decision is answered only once its record is committed. |
+| DPoP replay cache | Redis (`SET NX` per proof, `Gateway__Dpop__ReplayCache: Redis`). If Redis is down, each node falls back to its own memory: a proof could then be replayed once on the other replica within its 60 s window. |
+| DPoP nonces (MCP proxy) | Stateless: an HMAC of the 5-minute window with a key the replicas share (`Gateway__Dpop__Nonce__Key`). Every response carries `DPoP-Nonce`; a proof without a current nonce gets `401 use_dpop_nonce`, and the SDK and the demo retry once with it. |
+| Limits, run ledger, kill switch | Redis. A kill switch change is announced on a Redis channel, so every replica applies it at once instead of within its 1 s snapshot. |
+| Registry | Each service keeps its snapshot; the registry answers `GET /v1/snapshot?wait=8` when something changes (PostgreSQL `LISTEN/NOTIFY`) instead of every 2 s, and the client falls back to polling. |
+| Policy bundle | Each replica loads the signed bundle itself. A reload or rollback on one replica is announced on a Redis channel and applied by the others. |
+| OpenFGA store | Created once: replicas that start together find the oldest store with the name, and a replica that lost the race deletes its own. |
+
+**Chaos checks** (`scripts/chaos.ps1`, also in CI) stop one thing at a time and check each tier fails as documented:
+
+| Stopped | Tier 0-1 calls | Tier 2+ calls |
+|---|---|---|
+| One replica of the decision service, HTTP proxy or MCP proxy | carry on | carry on |
+| OpenFGA | `FGA.UNAVAILABLE` (an unseen relationship) | `FGA.UNAVAILABLE` |
+| Redis | carry on | denied: `CONSENT.REVOCATIONS_UNAVAILABLE` (revoked tokens can't be checked) |
+| The injection classifier | carry on (noted) | denied: `GUARDRAIL.UNAVAILABLE` |
+| PostgreSQL (OpenFGA's datastore in durable mode) | `FGA.UNAVAILABLE` | `FGA.UNAVAILABLE` |
+| The registry | carry on with the last snapshot | carry on with the last snapshot |
+| The approval service | carry on | a call that needs a person stays `RequireApproval` (`APPROVAL.UNAVAILABLE`) and isn't run |
+| The policy bundle (a broken file on every replica) | last good bundle | last good bundle |
+
+Run one outage with `-Only redis` (service names, or `policy`).
+
+**Disaster recovery:** `scripts/dr.ps1 backup|restore|verify|drill` backs up the four databases, OpenFGA, Redis and the
+signing keys, restores them, and checks the audit and registry chains and every table's row count. The runbook,
+including key rotation, is [docs/runbooks/disaster-recovery.md](docs/runbooks/disaster-recovery.md).
+
 ## Storage and caching options
 
 | Setting (env var form) | Values | Default |
@@ -617,11 +662,13 @@ This also keeps OpenFGA data in PostgreSQL (the registry and, since P2.5, the au
 | `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 | unset |
 | `Gateway__OpenFga__CacheSeconds` | TTL for cached FGA results | `30` |
 | `Gateway__KillSwitch__CacheSeconds` | How long a node reuses its Redis kill-switch snapshot | `1` |
+| `Gateway__Dpop__ReplayCache` | `InMemory` (single node) · `Redis` (shared by replicas, needs `ConnectionStrings__redis`) | `InMemory` (`Redis` in the HA overlay) |
+| `Gateway__Dpop__Nonce__Required` / `__Key` | Require `DPoP-Nonce` at the MCP proxy; the key replicas share | `false` (`true` in compose) |
 
 What is cached, and what never is:
 - **Cached:** FGA results for tier 0–1 tools whose checks carry no time-dependent context, keyed by store, model and check. A new model starts a fresh cache. Flush with `POST /v1/admin/cache/flush`.
 - **Never cached:** consent checks (they depend on the current time), checks with amount conditions, all tier 2–3 checks (run at higher consistency), and errors.
-- The agent/tool registry is a frozen in-memory snapshot on every service, replaced when the registry service reports a new revision (polled every 2 s), so lookups never wait on the network.
+- The agent/tool registry is a frozen in-memory snapshot on every service, replaced when the registry service reports a new revision (it holds the request until something changes, or polls every 2 s if it can't), so lookups never wait on the network.
 - The kill switch keeps a 1-second snapshot per node. If Redis goes down, it uses the last known state.
 
 ## Run without containers (Aspire)
@@ -679,7 +726,7 @@ docker run --rm -v ${PWD}/ui/registry-admin:/app -w /app node:22-alpine sh -c "n
 
 ### Load test
 
-`tests/DecisionGateway.LoadTests` drives the running stack as report-bot through the SDK, with a DPoP proof on every request. It reports p50, p90, p95, p99 and max per scenario against p99 targets (default: `decide` under 25 ms, Phase 1's target):
+`tests/DecisionGateway.LoadTests` drives the running stack as report-bot through the SDK, with a DPoP proof on every request. It reports p50, p90, p95, p99 and max per scenario against p99 targets (default: `decide` under 25 ms, `uncached` under 75 ms, `guardrails` under 150 ms):
 
 ```powershell
 docker compose up -d --wait
@@ -690,11 +737,21 @@ dotnet run -c Release --project tests/DecisionGateway.LoadTests -- --duration 30
 |---|---|
 | `decide` | one permitted decision |
 | `proxy` | the HTTP proxy's enforcement path (proof, decision, refusal; the tool isn't called) |
+| `uncached` | one decision whose relationship check asks OpenFGA (a different invoice each time, so a Deny) |
+| `guardrails` | one decision whose input guardrails (secrets, PII, injection) scan text (`--load-bot` only) |
 | `visible` | `tools/visible` (no limits, as fast as the workers go) |
 
-The gateway's own limits stay on. Tool calls are paced under invoices.get's rate limit (300 a minute for one agent), never repeat their arguments (loop detection), and rate-limited scenarios run a minute apart. So it measures latency at a realistic load for one agent, not the gateway's maximum throughput. A p99 needs about 1,000 samples, which means 300 s at 4 calls a second. Results are written as JSON to `TestResults/load`. `--help` lists the options. The server-side share of each call is the `gateway.enforcement.overhead` histogram in the Aspire dashboard.
+The gateway's own limits stay on. Tool calls are paced under invoices.get's rate limit (300 a minute for one agent), never repeat their arguments (loop detection), and rate-limited scenarios run a minute apart. So it measures latency at a realistic load for one agent, not the gateway's maximum throughput.
 
-The Phase 2 baseline (P3.0) is in [docs/perf](docs/perf/README.md): `decide` p99 26 ms on compose and 42 ms on the durable stack, most of it the PostgreSQL audit append. The guardrail spikes (prompt-injection classifier, Presidio) are in [spikes/guardrails](spikes/guardrails/README.md).
+For throughput, `--load-bot` acts as **load-bot**, a dev-only agent whose tools (`load.probe`, `load.scan`) are decided like any tier 1 read but have no rate or loop limit; `--rate` then sets the load:
+
+```powershell
+dotnet run -c Release --project tests/DecisionGateway.LoadTests -- --load-bot --rate 200 --concurrency 16 --duration 60
+```
+
+The nightly workflow `.github/workflows/load.yml` runs it against the HA stack and keeps the results; run it by hand with `gh workflow run load -f rate=200 -f duration=1800` for a soak. A p99 needs about 1,000 samples, which means 300 s at 4 calls a second. Results are written as JSON to `TestResults/load`. `--help` lists the options. The server-side share of each call is the `gateway.enforcement.overhead` histogram in the Aspire dashboard.
+
+The Phase 2 baseline (P3.0) and the P3.7 results are in [docs/perf](docs/perf/README.md): throughput went from about 125 decisions a second (one chain lock per record) to 667; at 200 a second with two replicas the `decide` p99 was 23–52 ms across runs on a laptop, so the 25 ms target is not yet met reliably. The guardrail spikes (prompt-injection classifier, Presidio) are in [spikes/guardrails](spikes/guardrails/README.md).
 
 ## Claude Code skills
 
@@ -708,13 +765,14 @@ The Phase 2 baseline (P3.0) is in [docs/perf](docs/perf/README.md): `decide` p99
 
 The first two use the [GitHub CLI](https://cli.github.com) (`gh auth login` once).
 
-## Test data: 3 agents, 6 tools
+## Test data
 
 | Agent | Mode | Tier | Tools granted |
 |---|---|---|---|
 | `invoice-assistant` | delegated | 3 | invoices.get, payments.pay, email.send |
 | `support-copilot` | delegated | 2 | kb.search, tickets.create, invoices.get |
 | `report-bot` | autonomous | 1 | kb.search, invoices.get |
+| `load-bot` | autonomous | 1 | load.probe, load.scan (load tests only: no rate or loop limit) |
 
 | Tool | Tier | Rules |
 |---|---|---|
@@ -820,7 +878,7 @@ docs/adr/   architecture decisions (Phase 2: MCP only, Cedar, approvals, CIBA...
 - **Policies see the call, not its arguments.** Argument rules in tool manifests are still declarative JSON, standing in for CEL. Cedar policies get the agent, the tool and the time, not argument values or prompt provenance. Bundles are signed with a key (cosign's format), not keyless Sigstore; the decision service polls a file rather than pulling from an OCI registry; and CI replays a committed sample of decisions, not the live audit.
 - **Consent is per tool, not per scope or resource.** A consent covers one agent using one tool for one user; it can't yet be narrowed to an amount, a recipient or an invoice (argument rules and FGA resource rights still apply). Revoking an agent refuses its tokens by issue time (`iat`) rather than a `jti` deny-list, so the STS doesn't have to record every token; a token issued in the same second as the revocation is refused too. Consents live only in OpenFGA; their history is the audit chain, so an OpenFGA store lost without a backup loses them.
 - **Bootstrapping happens at startup.** The PDP writes the FGA model and seed tuples itself and syncs agent grants from the registry (at startup and on every change). In production the model ships through policy CI/CD.
-- **The registry is polled, not pushed.** Changes take up to one poll (2 s) plus an FGA sync to apply; use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.
-- **DPoP covers agent tokens only.** ES256 only; no `DPoP-Nonce`, so proofs rely on a 60 s window and the replay cache, which is in memory per node (a proof could be replayed once on another replica). Tool tokens (60 s, one tool) and the tokens of enforcement points and admin scripts are not bound, and an A2A subject token's key isn't proven when it is exchanged. Who must use DPoP follows the agent's risk tier, not its grants. HTTP is plain inside the compose network (no mTLS).
-- **Telemetry is local and open.** The Aspire dashboard runs without sign-in and keeps data in memory; production would export OTLP to a collector or Azure Monitor. The p99 latency target (under 25 ms with a warm cache) has a histogram (`gateway.enforcement.overhead`) but no load test yet.
+- **Registry changes arrive by long polling.** A change reaches the services within about a second, plus an FGA sync; if the registry can't hold requests they poll every 2 s. Use the kill switch for an immediate stop. `reviewBy` is stored but no recertification job enforces it yet, and the Aspire AppHost still uses the file registry.
+- **DPoP covers agent tokens only.** ES256 only. `DPoP-Nonce` is required at the MCP proxy only; the HTTP proxy and the decision service rely on the 60 s window and the replay cache (shared in Redis in the HA overlay, per node otherwise). Tool tokens (60 s, one tool) and the tokens of enforcement points and admin scripts are not bound, and an A2A subject token's key isn't proven when it is exchanged. Who must use DPoP follows the agent's risk tier, not its grants. HTTP is plain inside the compose network (no mTLS).
+- **Telemetry is local and open.** The Aspire dashboard runs without sign-in and keeps data in memory; production would export OTLP to a collector or Azure Monitor. The latency SLOs are measured by the load test (docs/perf) rather than alerted on; `gateway.enforcement.overhead` and `gateway.decision.duration` have buckets fine enough below 30 ms to read a p99 from.
 - **The sample agent's model is scripted.** No real LLM is wired in yet; any `IChatClient` drops in. Its users sign in through Keycloak's dev-only password grant, not device code or PKCE. In-process checks (`EnforcedInProcess`) are only as strong as the agent process: use them for tools that live inside the agent, and put real tools behind a proxy.

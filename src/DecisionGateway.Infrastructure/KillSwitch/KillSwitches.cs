@@ -55,11 +55,15 @@ public sealed class InMemoryKillSwitch : IKillSwitch
 
 /// <summary>
 /// Cluster-wide kill switch stored in one Redis hash. Each node keeps a snapshot for
-/// <see cref="KillSwitchOptions.CacheSeconds"/> and falls back to the last known state if Redis is down.
+/// <see cref="KillSwitchOptions.CacheSeconds"/> and falls back to the last known state if Redis is down. A change made on
+/// one node is announced on <see cref="Channel"/> (P3.7), so the other nodes drop their snapshot at once rather than
+/// up to a second later.
 /// </summary>
 public sealed class RedisKillSwitch(IConnectionMultiplexer redis, IOptions<KillSwitchOptions> options, ILogger<RedisKillSwitch> logger) : IKillSwitch
 {
     private const string HashKey = "dg:killswitch";
+    public const string Channel = "dg:killswitch:changed";
+    private int _subscribed;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private volatile Snapshot _snapshot = new(new Dictionary<string, KillSwitchEntry>(), DateTimeOffset.MinValue);
@@ -78,20 +82,44 @@ public sealed class RedisKillSwitch(IConnectionMultiplexer redis, IOptions<KillS
     {
         await redis.GetDatabase().HashSetAsync(HashKey, KillSwitchKeys.Field(entry.Scope, entry.Target), JsonSerializer.Serialize(entry, Json));
         await RefreshAsync();
+        await AnnounceAsync();
     }
 
     public async ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, CancellationToken ct = default)
     {
         var removed = await redis.GetDatabase().HashDeleteAsync(HashKey, KillSwitchKeys.Field(scope, target));
         await RefreshAsync();
+        await AnnounceAsync();
         return removed;
     }
 
     public async ValueTask<IReadOnlyList<KillSwitchEntry>> ListAsync(CancellationToken ct = default) =>
         (await RefreshAsync()).Entries.Values.OrderBy(e => e.ActivatedAt).ToList();
 
+    private async Task AnnounceAsync()
+    {
+        try { await redis.GetSubscriber().PublishAsync(RedisChannel.Literal(Channel), "1"); }
+        catch (Exception ex) when (ex is RedisException or TimeoutException)
+        {
+            logger.LogWarning("Could not announce a kill switch change ({Error}); other nodes see it within {Seconds} s", ex.Message, options.Value.CacheSeconds);
+        }
+    }
+
+    private void Subscribe()
+    {
+        if (Interlocked.Exchange(ref _subscribed, 1) == 1) return;
+        _ = redis.GetSubscriber().SubscribeAsync(RedisChannel.Literal(Channel),
+                (_, _) => _snapshot = _snapshot with { LoadedAt = DateTimeOffset.MinValue })
+            .ContinueWith(t =>
+            {
+                Interlocked.Exchange(ref _subscribed, 0);   // try again on the next lookup
+                logger.LogWarning("Not subscribed to kill switch changes ({Error})", t.Exception?.GetBaseException().Message);
+            }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+    }
+
     private async Task<Snapshot> GetSnapshotAsync()
     {
+        Subscribe();
         var snap = _snapshot;
         if (DateTimeOffset.UtcNow - snap.LoadedAt < TimeSpan.FromSeconds(options.Value.CacheSeconds)) return snap;
         try
