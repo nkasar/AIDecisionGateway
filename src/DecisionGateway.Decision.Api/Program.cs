@@ -92,6 +92,7 @@ builder.Services.AddAuthorizationBuilder()
     .AddPolicy("admin", p => p.RequireAuthenticatedUser().RequireAssertion(c =>
         c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("gateway.admin"))))
     .AddAdminPolicies();
+builder.Services.AddAuthorizationBuilder().AddAuditFeedPolicy();
 
 var app = builder.Build();
 
@@ -198,6 +199,7 @@ app.MapGet("/v1/registry/revision", (IRegistryChangeFeed f) => Results.Ok(new { 
 // ---- Audit search, decision detail and kill switch (P2.5) ----
 app.MapAdminEndpoints();
 app.MapRiskEndpoints();
+app.MapAuditFeedEndpoints();
 app.MapPolicyEndpoints();
 app.MapConsentEndpoints();
 app.AuditPolicyChanges();

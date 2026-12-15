@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <Description>Exports the decision audit, the approval log and the registry change log to a SIEM as signed JSON batches (P3.6).</Description>
+    <ContainerRepository>decision-gateway/siem-export</ContainerRepository>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
+  </ItemGroup>
+</Project>

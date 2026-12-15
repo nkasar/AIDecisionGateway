@@ -29,7 +29,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 3 | P3.2 Content guardrails | Prompt injection (an offline DeBERTa classifier in its own service, flags only, short texts inline), PII (Presidio analyzer; blocks chosen entities sent outside), egress (recipients and URLs against shared domain lists kept in the registry); `email.send` moves from a domain argument rule to these | Done |
 | 3 | P3.4 Output guardrails | Tool results checked before the agent sees them: size cap, output schema, PII masked above the agent's clearance, text that looks like instructions marked as data; the proxies enforce, the decision service checks (ADR 0011 addendum); such a result taints the run, and the starter policy `tainted-run` asks a person before calls that change things (a minimal run ledger, ADR 0012) | Done |
 | 3 | P3.3 Provenance and classification flow | The run ledger also learns from tools: a permitted call to a tool marked `outputTrust: Untrusted` (new sample `mail.read`, the accounts-payable inbox) taints the run, and confidential or restricted data (the tool's classification, or PII a result shows the agent) raises the run's classification; agents report what they read outside the gateway (`POST /v1/runs/taint`, SDK `ReportUntrustedContentAsync`), never clear it. Policy gets `context.run.maxClassification` and tools' `externalEgress`: `tainted-run` now covers egress tools and names the source to the approver, `restricted-egress` blocks egress after restricted data (ADR 0012 addendum) | Done |
-| 3 | P3.6 Risk and anomaly | Each agent's usual behaviour (tools, hours, calls a minute, amounts) learned from 14 days of audit; every call gets a risk score (0–100) from six signals, audited and given to policy (`context.risk`), and the starter policy `high-risk` asks a person before a call that changes things scores 70 or more; an error storm (50 refusals or failed tool calls in 5 minutes) pauses the agent for that user, audited and emailed to its owner; owners are also emailed at 80% of a limit; proxies report failed tool calls | Built (SIEM export not yet) |
+| 3 | P3.6 Risk and anomaly | Each agent's usual behaviour (tools, hours, calls a minute, amounts) learned from 14 days of audit; every call gets a risk score (0–100) from six signals, audited and given to policy (`context.risk`), and the starter policy `high-risk` asks a person before a call that changes things scores 70 or more; an error storm (50 refusals or failed tool calls in 5 minutes) pauses the agent for that user, audited and emailed to its owner; owners are also emailed at 80% of a limit; proxies report failed tool calls. SIEM export: the decision audit, approval log and registry change log, in order, as ES256-signed JSON batches to a webhook, resuming from its last position; a mock SIEM checks signatures, gaps and hash chains | Built (baseline in the portal not yet) |
 | 3 | P3.7 HA, resilience and SLOs | Two replicas of the decision service and both proxies behind a load balancer (`docker-compose.ha.yml`), with shared state: DPoP replay cache in Redis, DPoP nonces at the MCP proxy (RFC 9449 §8), kill switch and policy rollouts announced to every replica, registry changes pushed (PostgreSQL `NOTIFY`, long polling). Audit written in batches (one lock per batch), which lifts the ~125 decisions a second ceiling. Chaos checks for each dependency, a load-test agent without limits (667 decisions a second), the SLOs measured (uncached and guardrail p99 met; cached p99 met once, 35–52 ms in later runs on a laptop: see docs/perf), a nightly load workflow, and disaster-recovery scripts with a rehearsed restore | Built (cached-p99 SLO open) |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
@@ -422,6 +422,31 @@ compose sends them to Mailpit (http://localhost:8025). Each has the headers `X-G
 
 All of these are settings under `Gateway:Risk` (`Points`, `OffHoursShare`, `BurstFactor`, `AmountArguments`,
 `StormThreshold`, `PauseFor`, `Enabled`, ...).
+
+### SIEM export
+
+`siem-export` sends three logs to a SIEM webhook, each as its own stream, oldest first:
+
+| Stream | Read from | Token (STS client `siem-export`) | Position |
+|---|---|---|---|
+| `decisions` | decision service `GET /v1/audit/feed?after=` | audience `decision-gateway`, scope `audit.export` | audit sequence |
+| `approvals` | approval service `GET /v1/events?order=asc&after=` | audience `approvals`, scope `approvals.read` | event revision |
+| `registry` | registry `GET /v1/events?order=asc&after=` | audience `registry`, scope `registry.read` | event revision |
+
+Each batch (up to 200 records) is a compact JWS (`application/jose`, `typ` `siem-batch+jws`, ES256) whose payload is
+`{iss, stream, batch, after, last, count, exportedAt, records: [{position, data}]}`, `data` being the record exactly as
+the source keeps it, with its `prevHash` and `hash`. The exporter's public key is at
+`/.well-known/jwks.json`; its signing key and each stream's position are kept in volumes. A stream moves on only when
+the SIEM answers 2xx; until then the same records are sent again with backoff (up to 30 s apart). So an outage of the
+SIEM, of a source or of the exporter delays the export and loses nothing. A batch can arrive twice (after a crash
+between the SIEM's answer and saving the position): the SIEM drops records at or below the position it has.
+`GET http://localhost:5910/status` shows each stream's position, batches and last error; metrics
+`gateway.siem.batches`, `gateway.siem.records`, `gateway.siem.failures`.
+
+The mock SIEM (`mock-siem`, development only) checks each batch against the JWKS and keeps, per stream, the position,
+duplicates, gaps (`after` beyond what it has) and breaks in the source's hash chain: `GET http://localhost:5920/stats`.
+`POST /outage?seconds=30` makes it answer 503 for a while. The demo checks that every decision reached it with no gap
+or rejected batch; `scripts/chaos.ps1` checks a SIEM outage and a stopped exporter. CEF output is not built.
 
 ## Step-up authentication
 
@@ -930,6 +955,7 @@ src/
   DecisionGateway.Sdk.SemanticKernel for agents on Semantic Kernel: function invocation filter
   DecisionGateway.Sdk.AgentFramework for agents on Microsoft Agent Framework: UseDecisionGateway(), approval pause and resume
   DecisionGateway.Sdk.AspNetCore   for tool APIs: accept only gateway tool tokens, read the caller
+  DecisionGateway.SiemExport       exports the decision audit, approval log and registry log to a SIEM, signed (P3.6)
   DecisionGateway.Sts              Gateway STS (client credentials, RFC 8693, tool tokens, trusted IdPs) + Dockerfile
   DecisionGateway.ServiceDefaults  OpenTelemetry, health checks, HTTP resilience
   DecisionGateway.AppHost          Aspire orchestration

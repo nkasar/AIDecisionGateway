@@ -157,6 +157,52 @@ services:
       - "5800:8080"   # the users' "phones"
     restart: unless-stopped
 
+  # SIEM export (P3.6): the decision audit, approval log and registry change log, in order, as signed JSON batches
+  # (ES256 JWS) to a SIEM webhook. Positions are kept in a volume, so an outage of the SIEM or of this service loses
+  # nothing. GET http://localhost:5910/status shows each stream; the SIEM checks signatures against /.well-known/jwks.json.
+  siem-export:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.SiemExport/Dockerfile
+    image: decision-gateway/siem-export:dev
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: siem-export
+      SiemExport__WebhookUrl: http://mock-siem:8080/ingest
+      SiemExport__TokenUrl: http://sts:8080/connect/token
+      SiemExport__ClientId: siem-export
+      SiemExport__ClientSecret: dev-only-siem-export-secret   # throwaway test value
+      SiemExport__DecisionsUrl: http://pdp:8080
+      SiemExport__ApprovalsUrl: http://approvals:8080
+      SiemExport__RegistryUrl: http://registry:8080
+      SiemExport__KeysPath: /keys
+      SiemExport__StatePath: /state
+    volumes:
+      - siem-keys:/keys     # the batch signing key the SIEM trusts
+      - siem-state:/state   # where each stream got to
+    ports:
+      - "5910:8080"
+    depends_on:
+      - sts
+      - pdp
+      - approvals
+      - registry
+      - mock-siem
+    restart: unless-stopped
+
+  # DEVELOPMENT ONLY: plays the SIEM. Checks each batch's signature, and that nothing is missing, repeated or out of
+  # its source's hash chain: GET http://localhost:5920/stats. POST /outage?seconds=30 makes it answer 503 for a while.
+  mock-siem:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.MockSiem/Dockerfile
+    image: decision-gateway/mock-siem:dev
+    environment:
+      MockSiem__JwksUrl: http://siem-export:8080/.well-known/jwks.json
+    ports:
+      - "5920:8080"
+    restart: unless-stopped
+
   # Catches every email the stack sends (development only): web UI on http://localhost:8025.
   mailpit:
     image: axllent/mailpit:v1.29
@@ -477,4 +523,6 @@ networks:
 volumes:
   sts-keys:
   approval-keys:
+  siem-keys:
+  siem-state:
   pgdata:

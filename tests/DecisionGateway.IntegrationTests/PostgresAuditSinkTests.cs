@@ -67,6 +67,17 @@ public sealed class PostgresAuditSinkTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_feed_reads_oldest_first_from_a_sequence_for_the_siem_export()
+    {
+        await FillAsync();
+        var page = await _sink.AfterAsync(2, 2, Ct);
+        Assert.Equal(["dec_3", "dec_4"], page.Select(r => r.DecisionId));
+        Assert.Equal(page[0].Hash, page[1].PrevHash); // the SIEM can follow the chain across records
+        Assert.Equal(["dec_5"], (await _sink.AfterAsync(4, 10, Ct)).Select(r => r.DecisionId));
+        Assert.Empty(await _sink.AfterAsync(5, 10, Ct));
+    }
+
+    [Fact]
     public async Task Search_filters_and_pages_like_the_in_memory_store()
     {
         await FillAsync();

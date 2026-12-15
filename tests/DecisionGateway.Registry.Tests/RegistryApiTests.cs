@@ -163,6 +163,18 @@ public sealed class RegistryApiTests(RegistryHost host)
     }
 
     [Fact]
+    public async Task The_siem_export_reads_the_change_log_oldest_first_from_a_revision()
+    {
+        Assert.Equal(HttpStatusCode.Created, (await Alice.PostAsJsonAsync("/v1/tools", Tool("test.siem", 0), Ct)).StatusCode);
+        var svc = host.Service(); // registry.read, as the SIEM exporter has
+        var all = (await Json(await svc.GetAsync("/v1/events?order=asc&limit=1000", Ct))).EnumerateArray().Select(e => e.GetProperty("revision").GetInt64()).ToList();
+        Assert.True(all.Count >= 2);
+        Assert.Equal(all.Order(), all);
+        var rest = (await Json(await svc.GetAsync($"/v1/events?order=asc&after={all[0]}&limit=1000", Ct))).EnumerateArray().Select(e => e.GetProperty("revision").GetInt64());
+        Assert.Equal(all.Skip(1), rest);
+    }
+
+    [Fact]
     public async Task Tool_enforcement_can_be_tightened_freely_but_relaxing_needs_review()
     {
         var tool = Tool("test.enforce", 0);

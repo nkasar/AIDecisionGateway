@@ -51,6 +51,13 @@ public interface IAuditStatistics
     Task<IReadOnlyList<AgentBaseline>> BaselinesAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default);
 }
 
+/// <summary>The decision audit in the order it was written, for export (P3.6, SIEM).</summary>
+public interface IAuditFeed
+{
+    /// <summary>Up to <paramref name="limit"/> records with a sequence above <paramref name="after"/>, oldest first.</summary>
+    Task<IReadOnlyList<AuditRecord>> AfterAsync(long after, int limit, CancellationToken ct = default);
+}
+
 /// <summary>An agent's calls for one subject stopped for a while after an error storm.</summary>
 public sealed record RiskPause(string Agent, string Subject, string Reason, DateTimeOffset Since, DateTimeOffset Until);
 

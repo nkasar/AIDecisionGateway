@@ -60,12 +60,14 @@ public static class ServiceCollectionExtensions
             services.AddSingleton<IAuditSink>(sp => sp.GetRequiredService<PostgresAuditSink>());
             services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<PostgresAuditSink>());
             services.AddSingleton<IAuditStatistics, PostgresAuditStatistics>();
+            services.AddSingleton<IAuditFeed>(sp => sp.GetRequiredService<PostgresAuditSink>());
         }
         else
         {
             services.AddSingleton(_ => new InMemoryAuditSink(configuration.GetValue("Gateway:Audit:InMemoryCapacity", 10_000)));
             services.AddSingleton<IAuditSink>(sp => sp.GetRequiredService<InMemoryAuditSink>());
             services.AddSingleton<IAuditStatistics>(sp => sp.GetRequiredService<InMemoryAuditSink>());
+            services.AddSingleton<IAuditFeed>(sp => sp.GetRequiredService<InMemoryAuditSink>());
         }
 
         // ---- Kill switch ----

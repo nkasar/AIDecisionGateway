@@ -253,6 +253,27 @@ public sealed class ApprovalApiTests(ApprovalsHost host)
         Assert.True(chain.GetProperty("events").GetInt64() >= 5);
     }
 
+    [Fact]
+    public async Task The_siem_export_reads_the_log_oldest_first_and_can_do_nothing_else()
+    {
+        await using var app = host.CreateApp("approvaldb_siem");
+        var service = host.Service(app: app);
+        await OpenAsync(Draft(), service);
+        await OpenAsync(Draft(amount: 200), service);
+
+        var siem = host.Service("approvals.read", app);
+        var all = await siem.GetFromJsonAsync<JsonElement[]>("/v1/events?order=asc", Ct);
+        var revisions = all!.Select(e => e.GetProperty("revision").GetInt64()).ToList();
+        Assert.True(revisions.Count >= 2);
+        Assert.Equal(revisions.Order(), revisions);
+        var rest = await siem.GetFromJsonAsync<JsonElement[]>($"/v1/events?order=asc&after={revisions[0]}", Ct);
+        Assert.Equal(revisions.Skip(1), rest!.Select(e => e.GetProperty("revision").GetInt64()));
+
+        // approvals.read opens nothing and sees no inbox.
+        Assert.Equal(HttpStatusCode.Forbidden, (await siem.PostAsJsonAsync("/v1/approvals", Draft(), Json, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await siem.GetAsync("/v1/approvals", Ct)).StatusCode); // the inbox takes people only
+    }
+
     private HttpApprovalGateway Gateway(WebApplicationFactory<Program> app, TimeProvider? clock = null) => new(
         new AppClients(app), new FixedToken(host.ServiceToken()),
         Options.Create(new ApprovalsOptions { Url = "http://localhost" }), clock ?? TimeProvider.System);

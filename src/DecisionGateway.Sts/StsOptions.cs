@@ -39,7 +39,13 @@ public sealed class StsOptions
     /// Audiences of internal gateway services and the scopes a token for each may carry, e.g.
     /// <c>registry</c> to <c>[registry.read]</c>. Clients list the ones they may ask for in <see cref="StsClient.ServiceAudiences"/>.
     /// </summary>
-    public Dictionary<string, List<string>> ServiceAudiences { get; set; } = new() { ["registry"] = ["registry.read"], ["approvals"] = ["approvals.write"] };
+    public Dictionary<string, List<string>> ServiceAudiences { get; set; } = new()
+    {
+        ["registry"] = ["registry.read"],
+        ["approvals"] = ["approvals.write", "approvals.read"],
+        // The decision audit feed (SIEM export, P3.6). Agents get this audience too, but never this scope.
+        ["decision-gateway"] = ["audit.export"]
+    };
 
     public List<StsUser> Users { get; set; } = [];
     public List<StsClient> Clients { get; set; } = [];

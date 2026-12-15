@@ -19,7 +19,7 @@ namespace DecisionGateway.Approvals.Api;
 public static class ApprovalsAuth
 {
     public const string UserScheme = "user", ServiceScheme = "service";
-    public const string Inbox = "approvals.inbox", Service = "approvals.service";
+    public const string Inbox = "approvals.inbox", Service = "approvals.service", EventsRead = "approvals.events";
     public const string ApproverRole = "gateway.approver";
 
     public static IServiceCollection AddApprovalsAuth(this IServiceCollection services, IConfiguration configuration)
@@ -54,7 +54,11 @@ public static class ApprovalsAuth
         services.AddAuthorizationBuilder()
             .AddPolicy(Inbox, p => p.AddAuthenticationSchemes(UserScheme).RequireAuthenticatedUser().RequireRole(ApproverRole))
             .AddPolicy(Service, p => p.AddAuthenticationSchemes(ServiceScheme).RequireAuthenticatedUser()
-                .RequireAssertion(c => c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("approvals.write"))));
+                .RequireAssertion(c => c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("approvals.write"))))
+            // The log: approvers, or a service with approvals.read (the SIEM export, P3.6), which can't decide anything.
+            .AddPolicy(EventsRead, p => p.AddAuthenticationSchemes(UserScheme, ServiceScheme).RequireAuthenticatedUser()
+                .RequireAssertion(c => c.User.IsInRole(ApproverRole)
+                    || c.User.FindAll("scope").Any(s => s.Value.Split(' ').Contains("approvals.read"))));
         return services;
     }
 

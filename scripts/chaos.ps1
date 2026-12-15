@@ -18,6 +18,8 @@
     the approval service                                   calls that need a person aren't run (APPROVAL.UNAVAILABLE);
                                                            the rest carry on
     the policy bundle (replaced with a broken file)        the last good bundle stays active; nothing changes
+    the SIEM (answers 503) or the SIEM exporter (stopped)  decisions carry on; once it is back, the export catches up
+                                                           with nothing missing (P3.6)
 
 .EXAMPLE
   docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-compose.ha.yml up --build -d --wait
@@ -34,9 +36,10 @@ param(
     [string]$Proxy = "http://localhost:5300",
     [string]$McpProxy = "http://localhost:5400",
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
+    [string]$MockSiem = "http://localhost:5920",
     [string[]]$ComposeFiles = @("docker-compose.yml", "docker-compose.durable.yml", "docker-compose.ha.yml"),
     # Only these outages, by compose service name (pdp, proxy, mcp-proxy, openfga, redis, guardrails-ml, postgres,
-    # registry, approvals) or "policy"; all of them when empty.
+    # registry, approvals, mock-siem, siem-export) or "policy"; all of them when empty.
     [string[]]$Only = @()
 )
 $ErrorActionPreference = "Stop"
@@ -247,6 +250,28 @@ try {
     foreach ($id in $pdps) { Invoke-Docker @("cp", "--quiet", (Join-Path $work "bundle.json"), "${id}:/app/policy/bundle.json") | Out-Null }
     Remove-Item -Recurse -Force $work
 }
+}
+
+# ---- SIEM export (P3.6): an outage of the SIEM or of the exporter delays the export and loses nothing ---------------
+# The admin client's token without DPoP (as scripts/demo.ps1 does), for the audit's record count.
+$siemAdmin = (Invoke-RestMethod -Method Post "$Sts/connect/token" -ContentType "application/x-www-form-urlencoded" `
+    -Body @{ grant_type = "client_credentials"; client_id = "gateway-admin"; client_secret = "dev-only-gateway-admin-secret" }).access_token
+function Get-AuditCount { (Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers @{ Authorization = "Bearer $siemAdmin" }).recordsChecked }
+function Get-SiemDecisions { @((Invoke-RestMethod "$MockSiem/stats").streams | Where-Object { $_.stream -eq "decisions" })[0] }
+function Test-SiemCaughtUp { $want = Get-AuditCount; $s = Get-SiemDecisions; [bool]($s -and $s.position -ge $want) }
+function Get-SiemProblems { $st = Invoke-RestMethod "$MockSiem/stats"; "$($st.rejected) rejected, $((@($st.streams | ForEach-Object { @($_.gaps).Count + @($_.chainBreaks).Count }) | Measure-Object -Sum).Sum) gaps or chain breaks" }
+if ($Only.Count -eq 0 -or $Only -contains "mock-siem") {
+    Write-Host "Outage: the SIEM (answers 503 for 20 s)" -ForegroundColor Cyan
+    Invoke-RestMethod -Method Post "$MockSiem/outage?seconds=20" | Out-Null
+    Add-Check "siem down: decisions carry on" (Repeat 10 { Get-Decision $bob "kb.search" (Kb) }) "all Permit"
+    Add-Check "siem down: the export catches up afterwards" $(if (Wait-For { Test-SiemCaughtUp } 120) { "yes" } else { "no" }) "yes"
+    Add-Check "siem down: nothing missing or broken" (Get-SiemProblems) "0 rejected, 0 gaps or chain breaks"
+}
+With-Outage "siem exporter down" "siem-export" {
+    Add-Check "siem exporter down: decisions carry on" (Repeat 10 { Get-Decision $bob "kb.search" (Kb) }) "all Permit"
+} { Test-SiemCaughtUp }
+if ($Only.Count -eq 0 -or $Only -contains "siem-export") {
+    Add-Check "siem exporter down: resumed with nothing missing" (Get-SiemProblems) "0 rejected, 0 gaps or chain breaks"
 }
 
 if ($script:Stopped.Count -gt 0) { Write-Host "Still stopped: $($script:Stopped -join ', ')" -ForegroundColor Red }

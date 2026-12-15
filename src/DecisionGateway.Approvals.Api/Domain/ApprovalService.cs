@@ -346,11 +346,17 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         return stale.Count;
     }, ct);
 
-    public async Task<IReadOnlyList<EventRow>> EventsAsync(string? approvalId, int limit, CancellationToken ct)
+    /// <summary>
+    /// The log, newest first; or, with <paramref name="ascending"/>, oldest first from just after <paramref name="after"/>
+    /// (how the SIEM export reads it: writes hold one lock, so revisions commit in order).
+    /// </summary>
+    public async Task<IReadOnlyList<EventRow>> EventsAsync(string? approvalId, int limit, CancellationToken ct, long? after = null, bool ascending = false)
     {
         var q = db.Events.AsNoTracking();
         if (approvalId is not null) q = q.Where(e => e.ApprovalId == approvalId);
-        return await q.OrderByDescending(e => e.Revision).Take(Math.Clamp(limit, 1, 1000)).ToListAsync(ct);
+        if (after is not null) q = q.Where(e => e.Revision > after);
+        q = ascending ? q.OrderBy(e => e.Revision) : q.OrderByDescending(e => e.Revision);
+        return await q.Take(Math.Clamp(limit, 1, 1000)).ToListAsync(ct);
     }
 
     public async Task<ChainVerification> VerifyChainAsync(CancellationToken ct)

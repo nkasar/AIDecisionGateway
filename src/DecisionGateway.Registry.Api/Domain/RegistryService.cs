@@ -132,13 +132,15 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         return await q.OrderByDescending(g => g.RequestedAt).Take(500).ToListAsync(ct);
     }
 
-    public async Task<IReadOnlyList<EventRow>> EventsAsync(long? after, string? entityType, string? entityId, int limit, CancellationToken ct)
+    /// <summary>The change log, newest first; oldest first with <paramref name="ascending"/> (the SIEM export, P3.6).</summary>
+    public async Task<IReadOnlyList<EventRow>> EventsAsync(long? after, string? entityType, string? entityId, int limit, CancellationToken ct, bool ascending = false)
     {
         var q = db.Events.AsNoTracking();
         if (after is not null) q = q.Where(e => e.Revision > after);
         if (entityType is not null) q = q.Where(e => e.EntityType == entityType);
         if (entityId is not null) q = q.Where(e => e.EntityId == entityId);
-        return await q.OrderByDescending(e => e.Revision).Take(Math.Clamp(limit, 1, 1000)).ToListAsync(ct);
+        q = ascending ? q.OrderBy(e => e.Revision) : q.OrderByDescending(e => e.Revision);
+        return await q.Take(Math.Clamp(limit, 1, 1000)).ToListAsync(ct);
     }
 
     public async Task<ChainVerification> VerifyChainAsync(CancellationToken ct)

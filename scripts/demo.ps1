@@ -23,6 +23,7 @@ param(
     [string]$Registry = "http://localhost:5500",
     [string]$Approvals = "http://localhost:5700",
     [string]$Phone = "http://localhost:5800",
+    [string]$MockSiem = "http://localhost:5920",
     [switch]$UseDevLogin
 )
 $ErrorActionPreference = "Stop"
@@ -921,10 +922,21 @@ if (-not $UseDevLogin) {
     Add-Check "consent: changes are in the audit" (($consentLog | ForEach-Object { $_.reasons[0].code }) -join "; ") "CONSENT.GRANTED; CONSENT.AGENT_REVOKED"
 }
 
-$Results | Format-Table -AutoSize -Wrap
-
 $verify = Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers $adminHeaders
 Write-Host ("Audit chain: valid={0}, records={1} ({2})" -f $verify.valid, $verify.recordsChecked, $verify.message) -ForegroundColor Cyan
+
+# ---- SIEM export (P3.6): every decision, approval event and registry change reaches the SIEM, signed, in order ----
+function Get-SiemStream([string]$Name) { @((Invoke-RestMethod "$MockSiem/stats").streams | Where-Object { $_.stream -eq $Name })[0] }
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $deadline -and -not ((Get-SiemStream "decisions").position -ge $verify.recordsChecked)) { Start-Sleep -Seconds 1 }
+$siem = Invoke-RestMethod "$MockSiem/stats"
+$decisions = Get-SiemStream "decisions"
+Add-Check "siem: every decision so far reached the SIEM" "$([bool]($decisions.position -ge $verify.recordsChecked))" "True"
+Add-Check "siem: approval and registry logs reached it too" (($siem.streams | Where-Object { $_.records -gt 0 } | ForEach-Object { $_.stream }) -join ", ") "approvals, decisions, registry"
+Add-Check "siem: no batch failed its signature check" "$($siem.rejected)" "0"
+Add-Check "siem: no gaps, and every hash chain intact" "$((@($siem.streams | ForEach-Object { @($_.gaps).Count + @($_.chainBreaks).Count }) | Measure-Object -Sum).Sum)" "0"
+
+$Results | Format-Table -AutoSize -Wrap
 
 $failed = @($Results | Where-Object { $_.OK -ne "yes" }).Count
 if ($failed -gt 0) {

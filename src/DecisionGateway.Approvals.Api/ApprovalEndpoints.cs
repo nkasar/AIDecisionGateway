@@ -44,8 +44,9 @@ public static class ApprovalEndpoints
         v1.MapPost("/{id}:reject", (string id, NoteBody? body, ClaimsPrincipal user, ApprovalService s, CancellationToken ct) =>
             s.DecideAsync(id, false, user.Approver(), body?.Note, ct)).RequireAuthorization(ApprovalsAuth.Inbox);
 
-        app.MapGet("/v1/events", (string? approvalId, int? limit, ApprovalService s, CancellationToken ct) =>
-            s.EventsAsync(approvalId, limit ?? 100, ct)).RequireAuthorization(ApprovalsAuth.Inbox);
+        app.MapGet("/v1/events", (string? approvalId, int? limit, long? after, string? order, ApprovalService s, CancellationToken ct) =>
+                s.EventsAsync(approvalId, limit ?? 100, ct, after, string.Equals(order, "asc", StringComparison.OrdinalIgnoreCase)))
+            .RequireAuthorization(ApprovalsAuth.EventsRead);
         app.MapGet("/v1/events:verify", (ApprovalService s, CancellationToken ct) => s.VerifyChainAsync(ct))
             .RequireAuthorization(ApprovalsAuth.Inbox);
         app.MapGet("/v1/me", (ClaimsPrincipal user) => user.Approver()).RequireAuthorization(ApprovalsAuth.Inbox);

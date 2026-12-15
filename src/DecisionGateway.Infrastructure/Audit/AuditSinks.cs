@@ -60,8 +60,13 @@ public static class AuditHasher
 }
 
 /// <summary>Development / test audit store. Bounded, lost on restart.</summary>
-public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAuditStatistics
+public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAuditStatistics, IAuditFeed
 {
+    public Task<IReadOnlyList<AuditRecord>> AfterAsync(long after, int limit, CancellationToken ct = default)
+    {
+        lock (_gate) return Task.FromResult<IReadOnlyList<AuditRecord>>(_records.Where(r => r.Sequence > after).Take(limit).ToList());
+    }
+
     private readonly Lock _gate = new();
     private readonly LinkedList<AuditRecord> _records = new();
     private readonly Dictionary<string, AuditRecord> _byId = new();
@@ -139,7 +144,7 @@ public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAudi
 /// returns only once its record is committed ("no audit, no permit" is unchanged); under load, concurrent decisions
 /// share a commit. The record is stored as exact JSON text so it can be re-hashed byte for byte.
 /// </summary>
-public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAuditSink> logger, int maxBatch = 256) : IAuditSink, IHostedService, IAsyncDisposable
+public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAuditSink> logger, int maxBatch = 256) : IAuditSink, IAuditFeed, IHostedService, IAsyncDisposable
 {
     private const long ChainLockKey = 0x4447_4155_4449_54; // "DGAUDIT"
     private const long SchemaLockKey = 0x4447_4155_4453_43; // "DGAUDSC"
@@ -324,6 +329,18 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
         await using var cmd = db.CreateCommand("SELECT payload FROM decision_audit WHERE decision_id = @id");
         cmd.Parameters.AddWithValue("id", decisionId);
         return await cmd.ExecuteScalarAsync(ct) is string json ? AuditHasher.Deserialize(json) : null;
+    }
+
+    public async Task<IReadOnlyList<AuditRecord>> AfterAsync(long after, int limit, CancellationToken ct = default)
+    {
+        // Batches commit under one advisory lock in sequence order, so a reader never sees a later record before an earlier one.
+        await using var cmd = db.CreateCommand("SELECT payload FROM decision_audit WHERE seq > @after ORDER BY seq LIMIT @n");
+        cmd.Parameters.AddWithValue("after", after);
+        cmd.Parameters.AddWithValue("n", limit);
+        var list = new List<AuditRecord>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) list.Add(AuditHasher.Deserialize(reader.GetString(0)));
+        return list;
     }
 
     public async ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default)
