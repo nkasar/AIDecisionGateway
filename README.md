@@ -744,7 +744,7 @@ docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build -d
 docker compose -f docker-compose.yml -f docker-compose.durable.yml down      # add -v to delete the data volume
 ```
 
-This also keeps OpenFGA data in PostgreSQL (the registry and, since P2.5, the audit always do), stores the kill switch and the limit counters in Redis, and uses Redis as the second-level cache.
+This also keeps OpenFGA data in PostgreSQL (the registry and, since P2.5, the audit always do), stores the kill switch and the limit counters in Redis, and uses Redis as the second-level cache. OpenFGA answers are the exception: each replica keeps them in its own memory, because only it knows when it has caught up with a grant change (an answer another replica cached could predate a revocation).
 
 ## High availability (P3.7)
 
@@ -797,7 +797,7 @@ including key rotation, is [docs/runbooks/disaster-recovery.md](docs/runbooks/di
 | `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` (`Postgres` in compose) |
 | `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`) | `InMemory` |
 | `Gateway__Budget__Provider` | `InMemory` (single node) · `Redis` (shared counters, needs `ConnectionStrings__redis`) | `InMemory` |
-| `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 | unset |
+| `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 (not for OpenFGA answers, which stay in each replica) | unset |
 | `Gateway__OpenFga__CacheSeconds` | TTL for cached FGA results | `30` |
 | `Gateway__KillSwitch__CacheSeconds` | How long a node reuses its Redis kill-switch snapshot | `1` |
 | `Gateway__Dpop__ReplayCache` | `InMemory` (single node) · `Redis` (shared by replicas, needs `ConnectionStrings__redis`) | `InMemory` (`Redis` in the HA overlay) |

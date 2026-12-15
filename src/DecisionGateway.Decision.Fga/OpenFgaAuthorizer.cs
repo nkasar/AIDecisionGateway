@@ -23,14 +23,8 @@ public sealed class OpenFgaOptions
     public string? StoreId { get; set; }
     public string? AuthorizationModelId { get; set; }
 
-    /// <summary>How long cacheable (tier 0-1) check results are kept.</summary>
+    /// <summary>How long cacheable (tier 0-1) check results are kept, in each replica's memory.</summary>
     public int CacheSeconds { get; set; } = 30;
-
-    /// <summary>
-    /// After a registry change, flush the check cache again this many seconds later, for answers other replicas fetched
-    /// before the change and stored after the first flush.
-    /// </summary>
-    public int SecondFlushSeconds { get; set; } = 3;
 
     /// <summary>Make the store's <c>allowed_agent</c> grants match the agent manifests at startup.</summary>
     public bool SyncAgentGrants { get; set; } = true;

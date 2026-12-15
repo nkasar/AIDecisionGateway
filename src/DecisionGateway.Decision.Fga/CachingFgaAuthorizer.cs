@@ -9,10 +9,14 @@ namespace DecisionGateway.Decision.Fga;
 
 /// <summary>
 /// Caches results of checks marked <see cref="FgaCheck.Cacheable"/> (tier 0-1 tools, no time-dependent context)
-/// in HybridCache: in-process L1, plus Redis L2 when configured. Misses are still sent as one batch.
+/// in this process only (HybridCache's L1, never the shared Redis L2). Misses are still sent as one batch.
 /// Errors are never cached. Keys include the store and model id, so a new model starts a fresh cache.
-/// An answer is not stored when the cache was flushed while it was being fetched (see <see cref="FgaCacheInvalidator"/>):
-/// it may predate the change the flush was for.
+/// <para>
+/// Keys also include the flush count (<see cref="FgaCacheInvalidator.Generation"/>): a flush after a registry change
+/// starts a fresh set of keys, and an answer fetched before the flush is stored under the old key, where nothing reads
+/// it. In memory only, because a replica only knows when it has itself caught up with a grant change: an answer
+/// another replica stored in Redis may predate it (P3.7: a revoked grant could otherwise keep working there).
+/// </para>
 /// </summary>
 public sealed class CachingFgaAuthorizer(
     IFgaAuthorizer inner,
@@ -28,7 +32,7 @@ public sealed class CachingFgaAuthorizer(
     {
         Flags = HybridCacheEntryFlags.DisableUnderlyingData
               | HybridCacheEntryFlags.DisableLocalCacheWrite
-              | HybridCacheEntryFlags.DisableDistributedCacheWrite
+              | HybridCacheEntryFlags.DisableDistributedCache
     };
 
     public sealed record CachedCheck(bool Allowed);
@@ -37,6 +41,7 @@ public sealed class CachingFgaAuthorizer(
         IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
     {
         var results = new FgaCheckResult?[checks.Count];
+        var generation = invalidator?.Generation ?? 0;   // reads and writes of this call use the same keys
         var misses = new List<int>();
         int hits = 0, bypassed = 0;
 
@@ -49,7 +54,7 @@ public sealed class CachingFgaAuthorizer(
                 continue;
             }
             var hit = await cache.GetOrCreateAsync<CachedCheck?>(
-                Key(checks[i]), _ => ValueTask.FromResult<CachedCheck?>(null), ReadOnly, cancellationToken: ct);
+                Key(checks[i], generation), _ => ValueTask.FromResult<CachedCheck?>(null), ReadOnly, cancellationToken: ct);
             if (hit is null) misses.Add(i);
             else { results[i] = new FgaCheckResult(checks[i], hit.Allowed, FromCache: true); hits++; }
         }
@@ -59,27 +64,28 @@ public sealed class CachingFgaAuthorizer(
 
         if (misses.Count > 0)
         {
-            var generation = invalidator?.Generation;
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             IReadOnlyList<FgaCheckResult> fresh;
             try { fresh = await inner.CheckAsync(misses.Select(i => checks[i]).ToList(), consistency, ct); }
             catch { metrics?.Batch(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, failed: true); throw; }
             metrics?.Batch(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, fresh.Any(r => r.Error is not null));
             var ttl = TimeSpan.FromSeconds(Math.Max(1, options.Value.CacheSeconds));
-            var entry = new HybridCacheEntryOptions { Expiration = ttl, LocalCacheExpiration = ttl };
-            var flushedMeanwhile = invalidator is not null && invalidator.Generation != generation;
+            var entry = new HybridCacheEntryOptions
+            {
+                Expiration = ttl, LocalCacheExpiration = ttl, Flags = HybridCacheEntryFlags.DisableDistributedCache
+            };
             for (var j = 0; j < misses.Count; j++)
             {
                 var r = fresh[j];
                 results[misses[j]] = r;
-                if (r.Check.Cacheable && r.Error is null && state.Ready && !flushedMeanwhile)
-                    await cache.SetAsync(Key(r.Check), new CachedCheck(r.Allowed), entry, [CacheTag], ct);
+                if (r.Check.Cacheable && r.Error is null && state.Ready)
+                    await cache.SetAsync(Key(r.Check, generation), new CachedCheck(r.Allowed), entry, [CacheTag], ct);
             }
         }
         return results!;
     }
 
-    private string Key(FgaCheck c)
+    private string Key(FgaCheck c, long generation)
     {
         var ctx = c.Context is { Count: > 0 }
             ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(c.Context.OrderBy(k => k.Key)))))[..16]
@@ -88,6 +94,6 @@ public sealed class CachingFgaAuthorizer(
         var tuples = c.ContextualTuples is { Count: > 0 }
             ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", c.ContextualTuples.Select(t => t.ToString()).Order(StringComparer.Ordinal)))))[..16]
             : "-";
-        return $"fga:{state.StoreId}:{state.ModelId}:{c.User}|{c.Relation}|{c.Object}|{ctx}|{tuples}";
+        return $"fga:{state.StoreId}:{state.ModelId}:{generation}:{c.User}|{c.Relation}|{c.Object}|{ctx}|{tuples}";
     }
 }

@@ -99,6 +99,40 @@ public sealed class CacheFlushRaceTests
         Assert.Equal(1, fga.Calls);
     }
 
+    /// <summary>A shared second-level cache (Redis in the HA stack) that records what reaches it.</summary>
+    private sealed class RecordingL2 : Microsoft.Extensions.Caching.Distributed.IDistributedCache
+    {
+        public List<string> Touched { get; } = [];
+        public byte[]? Get(string key) { Touched.Add(key); return null; }
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) { Touched.Add(key); return Task.FromResult<byte[]?>(null); }
+        public void Set(string key, byte[] value, Microsoft.Extensions.Caching.Distributed.DistributedCacheEntryOptions options) => Touched.Add(key);
+        public Task SetAsync(string key, byte[] value, Microsoft.Extensions.Caching.Distributed.DistributedCacheEntryOptions options, CancellationToken token = default) { Touched.Add(key); return Task.CompletedTask; }
+        public void Refresh(string key) { }
+        public Task RefreshAsync(string key, CancellationToken token = default) => Task.CompletedTask;
+        public void Remove(string key) { }
+        public Task RemoveAsync(string key, CancellationToken token = default) => Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Answers_stay_in_this_replica_and_never_reach_the_shared_cache()
+    {
+        // Another replica's answer may predate a grant change this replica has already caught up with.
+        var l2 = new RecordingL2();
+        var services = new ServiceCollection();
+        services.AddSingleton<Microsoft.Extensions.Caching.Distributed.IDistributedCache>(l2);
+        services.AddHybridCache();
+        var cache = services.BuildServiceProvider().GetRequiredService<HybridCache>();
+        var state = new FgaState();
+        state.Set("store1", "model1");
+        var fga = new FlushingFga();
+        var caching = new CachingFgaAuthorizer(fga, cache, state, Options.Create(new OpenFgaOptions { CacheSeconds = 60 }), null, new FgaCacheInvalidator(cache));
+
+        await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct);
+        Assert.True((await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].FromCache);
+
+        Assert.DoesNotContain(l2.Touched, k => k.Contains("analytics.query"));
+    }
+
     [Fact]
     public async Task A_flush_drops_what_was_cached()
     {
