@@ -248,6 +248,20 @@ services:
       # refused from tier 2 (GUARDRAIL.UNAVAILABLE), so the decision service waits for both to be healthy.
       Gateway__Guardrails__InjectionUrl: http://guardrails-ml:8080
       Gateway__Guardrails__PresidioUrl: http://presidio-analyzer:3000
+      # Risk (P3.6): each agent's usual behaviour comes from the audit trail; error storms pause an agent for a user.
+      # The load test's bot is refused on purpose thousands of times, so it is never paused.
+      Gateway__Risk__StormExempt__0: load-bot
+      # Owner alerts (error storms, 80% of a limit) go by email: read them in Mailpit, http://localhost:8025.
+      Gateway__Alerts__SmtpHost: mailpit
+      Gateway__Alerts__SmtpPort: "1025"
+      Gateway__Alerts__Recipients__0__Owner: group:finance-engineering
+      Gateway__Alerts__Recipients__0__Emails__0: finance-engineering@contoso.test
+      Gateway__Alerts__Recipients__1__Owner: group:support-engineering
+      Gateway__Alerts__Recipients__1__Emails__0: support-engineering@contoso.test
+      Gateway__Alerts__Recipients__2__Owner: group:platform-sre
+      Gateway__Alerts__Recipients__2__Emails__0: platform-sre@contoso.test
+      Gateway__Alerts__Recipients__3__Owner: group:data-platform
+      Gateway__Alerts__Recipients__3__Emails__0: data-platform@contoso.test
     ports:
       - "5200:8080"
     depends_on:
@@ -265,6 +279,8 @@ services:
         condition: service_healthy
       presidio-analyzer:
         condition: service_healthy
+      mailpit:
+        condition: service_started
     restart: unless-stopped
 
   # Prompt-injection classifier for the injection guardrail (P3.2, ADR 0009). The image downloads the pinned model

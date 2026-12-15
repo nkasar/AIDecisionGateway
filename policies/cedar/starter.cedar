@@ -63,3 +63,11 @@ when {
   context has run && context.run has maxClassification && context.run.maxClassification >= 3 &&
   resource has externalEgress && resource.externalEgress
 };
+
+// Risk (P3.6): the call looks unusual for this agent on several counts at once (a score of 70 needs three signals or
+// more, e.g. a new tool, an unusual hour and a far higher amount than usual). Calls that change things wait for a person.
+@id("high-risk")
+@advice("RequireApproval")
+@message("This call looks unusual for the agent (risk {risk.score}: {risk.signals}); calls that change things need a person's approval.")
+forbid (principal, action == Action::"tool.invoke", resource)
+when { context has risk && context.risk.score >= 70 && resource.sideEffect != "none" };

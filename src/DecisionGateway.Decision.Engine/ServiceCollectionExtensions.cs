@@ -31,6 +31,14 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();
         services.TryAddSingleton<ITokenRevocations, InMemoryTokenRevocations>();
         services.AddSingleton<IDecisionStage, ApprovalStage>();
+        // Risk scoring, baselines and error storms (P3.6).
+        services.AddOptions<Risk.RiskOptions>().BindConfiguration(Risk.RiskOptions.Section);
+        services.TryAddSingleton<IRiskCounters, Risk.InMemoryRiskCounters>();
+        services.AddSingleton<Risk.RiskBaselines>();
+        services.AddSingleton<Risk.RiskBaselineRefresher>();
+        services.AddHostedService(sp => sp.GetRequiredService<Risk.RiskBaselineRefresher>());
+        services.AddSingleton<Risk.RiskMonitor>();
+        services.AddSingleton<IDecisionStage, Risk.RiskStage>();
         services.AddMetrics();
         services.AddSingleton<DecisionMetrics>();
         services.AddSingleton<IDecisionEngine, DecisionEngine>();

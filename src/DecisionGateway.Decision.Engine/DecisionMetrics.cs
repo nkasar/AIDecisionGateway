@@ -24,6 +24,10 @@ public sealed class DecisionMetrics
     private readonly Counter<long> _guardrailWouldBlock;
     private readonly Counter<long> _policyMatches;
     private readonly Counter<long> _runTainted;
+    private readonly Histogram<int> _riskScore;
+    private readonly Counter<long> _riskSignals;
+    private readonly Counter<long> _toolFailures;
+    private readonly Counter<long> _errorStorms;
     private readonly Histogram<double> _guardrailDuration;
 
     public DecisionMetrics(IMeterFactory meters)
@@ -58,6 +62,12 @@ public sealed class DecisionMetrics
             "Decisions an enforced forbid policy denied or held for approval, by policy, result (deny, approval), tool and agent. tainted-run here is the approval load provenance causes (P3.3).");
         _runTainted = meter.CreateCounter<long>("gateway.run.tainted", "{event}",
             "Runs tainted (P3.3), by how (untrusted: a tool whose results are untrusted; scan: the output check flagged a result; agent: the agent reported it) and source (the tool, or the reporting agent).");
+        _riskScore = meter.CreateHistogram<int>("gateway.risk.score", "{score}",
+            "Risk score of each scored call (P3.6), 0-100.",
+            advice: new InstrumentAdvice<int> { HistogramBucketBoundaries = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100] });
+        _riskSignals = meter.CreateCounter<long>("gateway.risk.signals", "{signal}", "Risk signals raised, by code.");
+        _toolFailures = meter.CreateCounter<long>("gateway.tool.failures", "{call}", "Permitted calls whose tool failed, as reported by enforcement points.");
+        _errorStorms = meter.CreateCounter<long>("gateway.risk.error_storms", "{pause}", "Agents paused for a user after an error storm.");
     }
 
     internal void BudgetRefused(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
@@ -91,6 +101,18 @@ public sealed class DecisionMetrics
 
     internal void BudgetSoftLimit(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
         _budgetSoftLimit.Add(1, new TagList { { "gateway.code", code }, { "gateway.tool", tool.Id }, { "gateway.agent", agent?.Id ?? "unknown" } });
+
+    internal void RiskScored(RiskTrace risk, ToolDescriptor tool, AgentDescriptor agent)
+    {
+        _riskScore.Record(risk.Score, new TagList { { "gateway.tool", tool.Id }, { "gateway.agent", agent.Id } });
+        foreach (var s in risk.Signals)
+            _riskSignals.Add(1, new TagList { { "gateway.risk_signal", s.Code }, { "gateway.tool", tool.Id }, { "gateway.agent", agent.Id } });
+    }
+
+    internal void ToolFailed(string tool, AgentDescriptor agent) =>
+        _toolFailures.Add(1, new TagList { { "gateway.tool", tool }, { "gateway.agent", agent.Id } });
+
+    internal void ErrorStorm(AgentDescriptor agent) => _errorStorms.Add(1, new TagList { { "gateway.agent", agent.Id } });
 
     internal void Record(DecisionResponse response, ToolDescriptor? tool, AgentDescriptor? agent, string? enforcementPoint)
     {

@@ -36,6 +36,7 @@ services:
       Gateway__KillSwitch__Provider: Redis
       Gateway__Budget__Provider: Redis
       Gateway__RunLedger__Provider: Redis
+      Gateway__Risk__Provider: Redis   # live call and error counts, and pauses, shared by every replica (P3.6)
       ConnectionStrings__auditdb: Host=postgres;Port=5432;Database=auditdb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable
       ConnectionStrings__redis: redis:6379
     depends_on:

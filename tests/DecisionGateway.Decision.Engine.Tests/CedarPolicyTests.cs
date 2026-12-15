@@ -58,7 +58,7 @@ public sealed class CedarPolicyTests
         var output = new StringWriter();
         var errors = new StringWriter();
         Assert.Equal(0, await Cli.RunAsync(["validate", CedarDir], output, errors));
-        Assert.Contains("8 policies, valid against the schema", output.ToString());
+        Assert.Contains("9 policies, valid against the schema", output.ToString());
         Assert.Equal(0, await Cli.RunAsync(["test", CedarDir], output, errors));
         Assert.Equal("", errors.ToString());
         Assert.Contains(", 0 failed", output.ToString());

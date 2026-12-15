@@ -46,7 +46,7 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
     {
         // The run ledger (P3.4): was this run, or this agent for this user lately, handed text that looked like instructions?
         // Unreadable means tainted: policy then asks a person rather than letting a possibly steered agent act.
-        if (ledger is not null)
+        if (ledger is not null && ctx.Run is null) // the Risk stage (P3.6) may have read it already
         {
             try { ctx.Run = await ledger.GetAsync(ctx.RunKey, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException) { ctx.Run = new RunState(true, ["unknown (run ledger unavailable)"]); }
@@ -98,7 +98,9 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
     /// what tainted the run.
     /// </summary>
     public static string? Render(string? message, DecisionContext ctx) =>
-        message?.Replace("{run.sources}", ctx.Run is { Sources.Count: > 0 } run ? string.Join(", ", run.Sources) : "an unknown source", StringComparison.Ordinal);
+        message?.Replace("{run.sources}", ctx.Run is { Sources.Count: > 0 } run ? string.Join(", ", run.Sources) : "an unknown source", StringComparison.Ordinal)
+            .Replace("{risk.score}", ctx.Risk?.Score.ToString(CultureInfo.InvariantCulture) ?? "unknown", StringComparison.Ordinal)
+            .Replace("{risk.signals}", ctx.Risk is { Signals.Count: > 0 } risk ? string.Join(", ", risk.Signals.Select(s => s.Code)) : "none", StringComparison.Ordinal);
 
     /// <summary><c>autonomous-irreversible</c> becomes <c>POLICY.AUTONOMOUS_IRREVERSIBLE</c>.</summary>
     public static string Code(PolicyRule rule) =>
@@ -146,6 +148,15 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
             };
             if (run.MaxClassification is { } seen) runAttrs["maxClassification"] = (int)seen;
             context["run"] = runAttrs;
+        }
+        if (ctx.Risk is { } risk)
+        {
+            // The risk score (P3.6). Left out when risk scoring is off, so decisions recorded before it replay unchanged.
+            context["risk"] = new JsonObject
+            {
+                ["score"] = risk.Score,
+                ["signals"] = new JsonArray([.. risk.Signals.Select(s => (JsonNode)s.Code)])
+            };
         }
         if (ctx.Guardrails.Count > 0)
         {

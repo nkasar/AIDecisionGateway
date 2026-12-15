@@ -10,9 +10,10 @@ namespace DecisionGateway.Decision.Engine;
 /// cost and run-call counters are given back when the call ends up not permitted (denied later, or waiting for approval).
 /// If the budget store fails, tier 0–1 tools fall back to a limiter local to this node, and tier 2–3 tools fail closed.
 /// </summary>
-public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger, DecisionMetrics? metrics = null, InMemoryBudgetStore? fallback = null) : IDecisionStage
+public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger, DecisionMetrics? metrics = null, InMemoryBudgetStore? fallback = null,
+    IOwnerAlerts? alerts = null, IRiskCounters? once = null) : IDecisionStage
 {
-    /// <summary>Share of a limit at which the agent's owner is warned (metric and log), once per window.</summary>
+    /// <summary>Share of a limit at which the agent's owner is warned (metric, log and email), once per window.</summary>
     public const double SoftLimitShare = 0.8;
 
     private const long MicroUsd = 1_000_000;
@@ -67,9 +68,38 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
                 metrics?.BudgetSoftLimit(c.Code, ctx.Tool!, ctx.Agent);
                 logger.LogWarning("Soft limit: {Code} at {Used} of {Limit} for {Agent} (owner {Owner}) on {Tool}: {What}",
                     c.Code, used, c.Limit, ctx.Agent?.Id, ctx.Agent?.Owner, ctx.Tool!.Id, c.Label);
+                await AlertOwnerAsync(ctx, c, used, ct);
             }
         }
         return StageResult.Ok($"{counters.Count} limits checked");
+    }
+
+    /// <summary>
+    /// Emails the agent's owner that a limit is at 80% (P3.6, carried over from P2.4). Once per counter and window: a
+    /// sliding rate limit crosses 80% again and again, so its alert is held for an hour.
+    /// </summary>
+    private async ValueTask AlertOwnerAsync(DecisionContext ctx, BudgetCounter c, long used, CancellationToken ct)
+    {
+        if (alerts is null || ctx.Agent is not { } agent) return;
+        var hold = c.Kind == CounterKind.Sliding ? TimeSpan.FromHours(1) : (c.ExpiresAt - ctx.Now) + TimeSpan.FromMinutes(1);
+        try
+        {
+            if (once is not null && !await once.FirstTimeAsync("soft:" + c.Key, hold < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : hold, ct)) return;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(ex, "Could not check whether the owner of {Agent} was already alerted; not alerting", agent.Id);
+            return;
+        }
+        var shown = c.Code == BudgetCodes.Cost ? $"{used / (decimal)MicroUsd:0.00} of {c.Limit / (decimal)MicroUsd:0.00} USD" : $"{used} of {c.Limit}";
+        alerts.Send(new OwnerAlert(agent.Owner, agent.Id, "soft_limit",
+            $"{agent.Id} is at {SoftLimitShare:P0} of a limit ({c.Code})",
+            $"""
+            {agent.Id} has used {shown} ({c.Code}) on {ctx.Tool!.Id}.
+            {c.Label}
+
+            Calls are refused once the limit is reached. Raise the limit in the agent's or tool's manifest if this is expected.
+            """));
     }
 
     /// <summary>The counters for one call, from the tool's effective limits and the agent's limits.</summary>

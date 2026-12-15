@@ -197,6 +197,7 @@ app.MapGet("/v1/registry/revision", (IRegistryChangeFeed f) => Results.Ok(new { 
 
 // ---- Audit search, decision detail and kill switch (P2.5) ----
 app.MapAdminEndpoints();
+app.MapRiskEndpoints();
 app.MapPolicyEndpoints();
 app.MapConsentEndpoints();
 app.AuditPolicyChanges();

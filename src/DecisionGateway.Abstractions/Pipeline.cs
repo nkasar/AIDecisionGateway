@@ -49,6 +49,9 @@ public sealed class DecisionContext
 
     /// <summary>Verdicts of the tool's input guardrails (P3.1), shadow ones included; written to the audit.</summary>
     public List<GuardrailTrace> Guardrails { get; } = [];
+
+    /// <summary>The call's risk score and its signals (P3.6), set by the Risk stage; Cedar sees it as <c>context.risk</c>.</summary>
+    public RiskTrace? Risk { get; set; }
 }
 
 public abstract record StageResult

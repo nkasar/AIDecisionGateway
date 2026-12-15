@@ -41,6 +41,13 @@ public sealed class FailingAudit : IAuditSink
     public ValueTask<AuditRecordCheck?> CheckAsync(string decisionId, CancellationToken ct = default) => ValueTask.FromResult<AuditRecordCheck?>(null);
 }
 
+/// <summary>Owner alerts (P3.6) kept for the test to read.</summary>
+public sealed class RecordingAlerts : IOwnerAlerts
+{
+    public List<OwnerAlert> Sent { get; } = [];
+    public void Send(OwnerAlert alert) { lock (Sent) Sent.Add(alert); }
+}
+
 public sealed class TestHarness
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -86,6 +93,24 @@ public sealed class TestHarness
     /// <summary>The run ledger output checks taint and the Policy stage reads (P3.4).</summary>
     public IRunLedger Ledger { get; init; } = new InMemoryRunLedger(Microsoft.Extensions.Options.Options.Create(new RunLedgerOptions()));
 
+    /// <summary>Risk scoring and error storms (P3.6) with these options. Off (null) by default.</summary>
+    public DecisionGateway.Decision.Engine.Risk.RiskOptions? Risk { get; init; }
+    public IRiskCounters RiskCounters { get; init; } = new DecisionGateway.Decision.Engine.Risk.InMemoryRiskCounters();
+    public RecordingAlerts Alerts { get; } = new();
+    private DecisionGateway.Decision.Engine.Risk.RiskBaselines? _baselines;
+    public DecisionGateway.Decision.Engine.Risk.RiskBaselines Baselines =>
+        _baselines ??= new(Microsoft.Extensions.Options.Options.Create(Risk ?? new()));
+
+    private IDecisionStage[] RiskStages => Risk is null ? [] :
+    [
+        new DecisionGateway.Decision.Engine.Risk.RiskStage(RiskCounters, Baselines, Microsoft.Extensions.Options.Options.Create(Risk),
+            NullLogger<DecisionGateway.Decision.Engine.Risk.RiskStage>.Instance, Metrics, Ledger)
+    ];
+
+    public DecisionGateway.Decision.Engine.Risk.RiskMonitor? Monitor => Risk is null ? null :
+        new(RiskCounters, Microsoft.Extensions.Options.Options.Create(Risk), Audit, Clock,
+            NullLogger<DecisionGateway.Decision.Engine.Risk.RiskMonitor>.Instance, Metrics, Alerts);
+
     /// <summary>The output check, sharing this harness's audit trail, registry, providers and ledger.</summary>
     public DecisionGateway.Decision.Engine.Guardrails.OutputGuard Output => new(Audit, Registry, Providers(), Metrics, Ledger, Clock);
 
@@ -108,17 +133,18 @@ public sealed class TestHarness
             new KillSwitchStage(KillSwitch),
             new RequestValidationStage(Registry),
             new PrincipalStage(Registry, Policy, Revocations),
+            .. RiskStages,
             new ScopeStage(),
             new RelationshipStage(Fga),
             new ArgumentRuleStage(),
             new GuardrailsStage(Providers(), Metrics, policy: Policy is not null ? new PolicyDecidesGuardrailFlags() : null),
             .. (Policy is not null ? new IDecisionStage[] { new PolicyStage(Policy, Microsoft.Extensions.Options.Options.Create(Hours), Metrics, Ledger) } : []),
             .. (StepUp ? new IDecisionStage[] { new StepUpStage() } : []),
-            new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets),
+            new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets, Alerts, RiskCounters),
             new ApprovalStage(Approvals)
         ],
         Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals,
-        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })), Ledger);
+        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })), Ledger, Monitor);
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
     public static IRegistry LoadRegistry(Func<AgentDescriptor, AgentDescriptor>? agent = null, Func<ToolDescriptor, ToolDescriptor>? tool = null)

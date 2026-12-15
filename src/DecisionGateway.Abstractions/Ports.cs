@@ -106,6 +106,10 @@ public sealed record AuditRecord
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? OutputOf { get; init; }
 
+    /// <summary>The call's risk score and signals (P3.6). Null for records written before it, or with scoring off.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public RiskTrace? Risk { get; init; }
+
     public string PrevHash { get; init; } = "";
     public string Hash { get; init; } = "";
 }
@@ -122,7 +126,8 @@ public static class AuditKinds
     /// <summary>An agent reported content it read outside the gateway, tainting its run (P3.3).</summary>
     public const string Run = "run";
     /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
-    public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent", RunTool = "gateway.run";
+    public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent", RunTool = "gateway.run",
+        RiskTool = "gateway.risk";
 
     /// <summary>The agent a record is about: the current actor, or the subject of an autonomous agent's call.</summary>
     public static string? AgentOf(AuditRecord r) =>

@@ -60,7 +60,7 @@ public static class AuditHasher
 }
 
 /// <summary>Development / test audit store. Bounded, lost on restart.</summary>
-public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink
+public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAuditStatistics
 {
     private readonly Lock _gate = new();
     private readonly LinkedList<AuditRecord> _records = new();
@@ -90,6 +90,13 @@ public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink
     public ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default)
     {
         lock (_gate) return ValueTask.FromResult(_byId.GetValueOrDefault(decisionId));
+    }
+
+    public Task<IReadOnlyList<AgentBaseline>> BaselinesAsync(DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
+    {
+        AuditRecord[] records;
+        lock (_gate) records = [.. _records];
+        return Task.FromResult(AuditBaselines.From(records, from, to));
     }
 
     public ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default)
@@ -189,6 +196,9 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
                     CREATE INDEX IF NOT EXISTS ix_decision_audit_tool ON decision_audit (tool, seq);
                     CREATE INDEX IF NOT EXISTS ix_decision_audit_decision ON decision_audit (decision, seq);
                     CREATE INDEX IF NOT EXISTS ix_decision_audit_approval ON decision_audit (approval_id) WHERE approval_id IS NOT NULL;
+                    -- P3.6 risk: the score and the amount it read, copied out of the record for the baselines (new records only).
+                    ALTER TABLE decision_audit ADD COLUMN IF NOT EXISTS risk_score smallint;
+                    ALTER TABLE decision_audit ADD COLUMN IF NOT EXISTS risk_amount numeric;
                     """, conn, tx);
                 await cmd.ExecuteNonQueryAsync(ct);
                 await tx.CommitAsync(ct);
@@ -285,8 +295,8 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
             prev = sealedRecord.Hash;
             written[i] = sealedRecord;
             var cmd = new NpgsqlBatchCommand("""
-                INSERT INTO decision_audit (seq, decision_id, ts, tenant, subject, tool, decision, prev_hash, hash, payload, agent, approval_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                INSERT INTO decision_audit (seq, decision_id, ts, tenant, subject, tool, decision, prev_hash, hash, payload, agent, approval_id, risk_score, risk_amount)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
                 """);
             cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Sequence });
             cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.DecisionId });
@@ -300,6 +310,8 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
             cmd.Parameters.Add(new NpgsqlParameter { Value = AuditHasher.Serialize(sealedRecord) });
             cmd.Parameters.Add(new NpgsqlParameter { Value = AuditKinds.AgentOf(sealedRecord) ?? "" });
             cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)sealedRecord.ApprovalId ?? DBNull.Value });
+            cmd.Parameters.Add(new NpgsqlParameter<short?> { TypedValue = (short?)sealedRecord.Risk?.Score });
+            cmd.Parameters.Add(new NpgsqlParameter<decimal?> { TypedValue = sealedRecord.Risk?.Amount });
             insert.BatchCommands.Add(cmd);
         }
         await insert.ExecuteNonQueryAsync(ct);

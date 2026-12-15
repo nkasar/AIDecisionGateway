@@ -59,10 +59,13 @@ public static class ServiceCollectionExtensions
             services.AddSingleton<PostgresAuditSink>();
             services.AddSingleton<IAuditSink>(sp => sp.GetRequiredService<PostgresAuditSink>());
             services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<PostgresAuditSink>());
+            services.AddSingleton<IAuditStatistics, PostgresAuditStatistics>();
         }
         else
         {
-            services.AddSingleton<IAuditSink>(_ => new InMemoryAuditSink(configuration.GetValue("Gateway:Audit:InMemoryCapacity", 10_000)));
+            services.AddSingleton(_ => new InMemoryAuditSink(configuration.GetValue("Gateway:Audit:InMemoryCapacity", 10_000)));
+            services.AddSingleton<IAuditSink>(sp => sp.GetRequiredService<InMemoryAuditSink>());
+            services.AddSingleton<IAuditStatistics>(sp => sp.GetRequiredService<InMemoryAuditSink>());
         }
 
         // ---- Kill switch ----
@@ -97,6 +100,18 @@ public static class ServiceCollectionExtensions
                 throw new InvalidOperationException("Gateway:RunLedger:Provider is Redis but ConnectionStrings:redis is not set.");
             services.AddSingleton<IRunLedger, DecisionGateway.Infrastructure.Budgets.RedisRunLedger>();
         }
+        // ---- Risk (P3.6) ----  counters: InMemory (default, registered by the engine) | Redis: one view for every PDP node.
+        if ((configuration["Gateway:Risk:Provider"] ?? "InMemory").Equals("Redis", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(redisConnection))
+                throw new InvalidOperationException("Gateway:Risk:Provider is Redis but ConnectionStrings:redis is not set.");
+            services.AddSingleton<IRiskCounters, DecisionGateway.Infrastructure.Risk.RedisRiskCounters>();
+        }
+        // Owners hear about limits at 80% and error storms by email (logged only without Gateway:Alerts:SmtpHost).
+        services.Configure<DecisionGateway.Infrastructure.Risk.OwnerAlertOptions>(configuration.GetSection(DecisionGateway.Infrastructure.Risk.OwnerAlertOptions.Section));
+        services.AddSingleton<DecisionGateway.Infrastructure.Risk.EmailOwnerAlerts>();
+        services.AddSingleton<IOwnerAlerts>(sp => sp.GetRequiredService<DecisionGateway.Infrastructure.Risk.EmailOwnerAlerts>());
+        services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<DecisionGateway.Infrastructure.Risk.EmailOwnerAlerts>());
         return services;
     }
 }

@@ -73,6 +73,20 @@
       "agent": { "id": "report-bot", "autonomy": "autonomous", "riskTier": 1 },
       "tool": { "id": "kb.search", "riskTier": 0, "sideEffect": "none", "classification": 0 },
       "context": { "delegated": false, "user": null },
-      "expect": "allow", "wouldDeny": [] }
+      "expect": "allow", "wouldDeny": [] },
+    { "name": "high risk: an unusual payment needs approval",
+      "context": { "risk": { "score": 85, "signals": ["new_tool", "off_hours", "high_amount"] } },
+      "expect": "approval", "policies": ["high-risk"] },
+    { "name": "high risk: a score of exactly 70 is enough",
+      "tool": { "id": "tickets.create", "riskTier": 2, "sideEffect": "reversible", "classification": 1 },
+      "context": { "risk": { "score": 70, "signals": ["new_tool", "burst", "recent_errors"] } },
+      "expect": "approval", "policies": ["high-risk"] },
+    { "name": "high risk: reading is still allowed",
+      "tool": { "id": "tickets.get", "riskTier": 2, "sideEffect": "none", "classification": 2 },
+      "context": { "risk": { "score": 90, "signals": ["new_tool", "off_hours", "burst", "recent_errors"] } },
+      "expect": "allow" },
+    { "name": "moderate risk: a payment is allowed",
+      "context": { "risk": { "score": 45, "signals": ["new_tool", "burst"] } },
+      "expect": "allow" }
   ]
 }

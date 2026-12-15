@@ -36,5 +36,8 @@ action "tool.invoke" appliesTo {
     // result with text that looked like instructions, or content the agent reported reading); "sources" names it.
     // "maxClassification": the most sensitive data the run was given (recorded from confidential up).
     run?: { tainted: Bool, sources: Set<String>, maxClassification?: Long },
+    // Risk scoring (P3.6): 0-100, the sum of the signals' points; "signals" names them (new_tool, off_hours, burst,
+    // recent_errors, tainted_run, high_amount). Present when risk scoring is on.
+    risk?: { score: Long, signals: Set<String> },
   }
 };

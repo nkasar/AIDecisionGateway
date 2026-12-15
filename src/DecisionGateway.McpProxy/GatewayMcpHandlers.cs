@@ -19,7 +19,8 @@ public sealed class GatewayMcpHandlers(
     IHttpContextAccessor httpAccessor,
     ILogger<GatewayMcpHandlers> logger,
     OutputEnforcer outputs,
-    EnforcementMetrics? metrics = null)
+    EnforcementMetrics? metrics = null,
+    ToolFailureReporter? failures = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -119,6 +120,7 @@ public sealed class GatewayMcpHandlers(
             await using var upstream = await catalog.ConnectAsync(entry.Tool.Mcp.Server, toolToken, plan.IdempotencyKey, ct);
             var upstreamArgs = args.ToDictionary(kv => kv.Key, kv => (object?)kv.Value);
             var result = await upstream.CallToolAsync(entry.Tool.Mcp.Tool, upstreamArgs, cancellationToken: ct);
+            if (result.IsError == true) failures?.Failed(agentToken, decision.DecisionId, null, "the tool returned an error"); // P3.6
             if (plan.OutputMaxBytes is not null)
             {
                 // Output obligations (P3.4): the agent gets the checked result, or a refusal saying why not.
@@ -154,6 +156,7 @@ public sealed class GatewayMcpHandlers(
         catch (Exception ex) when (ex is HttpRequestException or McpException && !ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "Upstream call for {Tool} failed", entry.Tool.Id);
+            failures?.Failed(agentToken, decision.DecisionId, null, ex.GetType().Name);
             call.Outcome = "upstream_error";
             return Refused("upstream_error", $"The tool server failed: {ex.Message}", decision);
         }

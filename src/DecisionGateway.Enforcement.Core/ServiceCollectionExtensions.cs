@@ -23,6 +23,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<DpopNonces>();
         services.AddSingleton<DpopGuard>();
         services.AddTransient<Enforcer>();
+        // Failed tool calls go back to the decision service (P3.6).
+        services.AddHttpClient(nameof(ToolFailureReporter));
+        services.AddSingleton<ToolFailureReporter>();
+        services.AddHostedService(sp => sp.GetRequiredService<ToolFailureReporter>());
         return services;
     }
 

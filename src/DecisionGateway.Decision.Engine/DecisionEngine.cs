@@ -19,7 +19,8 @@ public sealed class DecisionEngine(
     DecisionMetrics? metrics = null,
     IApprovalGateway? approvals = null,
     ConsentLinks? consentLinks = null,
-    IRunLedger? ledger = null) : IDecisionEngine
+    IRunLedger? ledger = null,
+    Risk.RiskMonitor? risk = null) : IDecisionEngine
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
@@ -124,6 +125,7 @@ public sealed class DecisionEngine(
         };
 
         response = await AuditAsync(response, ctx, enforcementPoint, ct);
+        if (risk is not null) await risk.ObserveAsync(ctx, response, ct);
         if (ctx.BudgetRefund is { } refund && response.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
         {
             try { await refund(ct); }
@@ -359,7 +361,8 @@ public sealed class DecisionEngine(
             EnforcementPoint = enforcementPoint,
             ApprovalId = response.ApprovalId ?? ctx.Approval?.ApprovalId,
             Policy = ctx.Policy,
-            Guardrails = ctx.Guardrails.Count > 0 ? ctx.Guardrails : null
+            Guardrails = ctx.Guardrails.Count > 0 ? ctx.Guardrails : null,
+            Risk = ctx.Risk
         };
 
         try

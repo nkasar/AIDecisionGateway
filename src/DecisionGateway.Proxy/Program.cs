@@ -47,6 +47,7 @@ app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
     if (result.Plan?.OutputMaxBytes is not { } maxBytes)
     {
         await next();
+        ReportFailure(http, result);
         return;
     }
 
@@ -57,6 +58,7 @@ app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
     http.Response.Body = held;
     try { await next(); }
     finally { http.Response.Body = agentBody; }
+    ReportFailure(http, result);
 
     var outputs = http.RequestServices.GetRequiredService<OutputEnforcer>();
     var (content, readable) = HeldResponse.Parse(held, http.Response.ContentType);
@@ -84,3 +86,11 @@ app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
 }));
 
 app.Run();
+
+// P3.6: a 5xx from the tool, or YARP's 502/504 when it can't be reached, counts towards the agent's recent errors.
+static void ReportFailure(HttpContext http, EnforcementResult result)
+{
+    if (http.Response.StatusCode < 500 || result.Decision is not { } decision) return;
+    var error = http.Features.Get<Yarp.ReverseProxy.Forwarder.IForwarderErrorFeature>() is { } f ? f.Error.ToString() : null;
+    http.RequestServices.GetRequiredService<ToolFailureReporter>().Failed(result.AgentToken, decision.DecisionId, http.Response.StatusCode, error);
+}

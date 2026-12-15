@@ -29,6 +29,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 3 | P3.2 Content guardrails | Prompt injection (an offline DeBERTa classifier in its own service, flags only, short texts inline), PII (Presidio analyzer; blocks chosen entities sent outside), egress (recipients and URLs against shared domain lists kept in the registry); `email.send` moves from a domain argument rule to these | Done |
 | 3 | P3.4 Output guardrails | Tool results checked before the agent sees them: size cap, output schema, PII masked above the agent's clearance, text that looks like instructions marked as data; the proxies enforce, the decision service checks (ADR 0011 addendum); such a result taints the run, and the starter policy `tainted-run` asks a person before calls that change things (a minimal run ledger, ADR 0012) | Done |
 | 3 | P3.3 Provenance and classification flow | The run ledger also learns from tools: a permitted call to a tool marked `outputTrust: Untrusted` (new sample `mail.read`, the accounts-payable inbox) taints the run, and confidential or restricted data (the tool's classification, or PII a result shows the agent) raises the run's classification; agents report what they read outside the gateway (`POST /v1/runs/taint`, SDK `ReportUntrustedContentAsync`), never clear it. Policy gets `context.run.maxClassification` and tools' `externalEgress`: `tainted-run` now covers egress tools and names the source to the approver, `restricted-egress` blocks egress after restricted data (ADR 0012 addendum) | Done |
+| 3 | P3.6 Risk and anomaly | Each agent's usual behaviour (tools, hours, calls a minute, amounts) learned from 14 days of audit; every call gets a risk score (0–100) from six signals, audited and given to policy (`context.risk`), and the starter policy `high-risk` asks a person before a call that changes things scores 70 or more; an error storm (50 refusals or failed tool calls in 5 minutes) pauses the agent for that user, audited and emailed to its owner; owners are also emailed at 80% of a limit; proxies report failed tool calls | Built (SIEM export not yet) |
 | 3 | P3.7 HA, resilience and SLOs | Two replicas of the decision service and both proxies behind a load balancer (`docker-compose.ha.yml`), with shared state: DPoP replay cache in Redis, DPoP nonces at the MCP proxy (RFC 9449 §8), kill switch and policy rollouts announced to every replica, registry changes pushed (PostgreSQL `NOTIFY`, long polling). Audit written in batches (one lock per batch), which lifts the ~125 decisions a second ceiling. Chaos checks for each dependency, a load-test agent without limits (667 decisions a second), the SLOs measured (uncached and guardrail p99 met; cached p99 met once, 35–52 ms in later runs on a laptop: see docs/perf), a nightly load workflow, and disaster-recovery scripts with a rehearsed restore | Built (cached-p99 SLO open) |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
@@ -369,9 +370,58 @@ How calls are counted:
 
 **Where the counters live.** By default they are kept in the PDP's memory, which is right for one node. With `Gateway__Budget__Provider=Redis` (the durable overlay sets it), every PDP node shares them through one Lua script per call. If Redis is down, tier 0–1 tools fall back to a limiter local to each node, and tier 2–3 tools fail closed (`BUDGET.UNAVAILABLE`).
 
-**Watching limits.** Refusals are counted in the `gateway.budget.refusals` metric. A counter passing 80% of its limit adds to `gateway.budget.soft_limit` and logs a warning naming the agent's owner. Both show in the Aspire dashboard.
+**Watching limits.** Refusals are counted in the `gateway.budget.refusals` metric. A counter passing 80% of its limit adds to `gateway.budget.soft_limit`, logs a warning naming the agent's owner, and emails the owner once per counter (once an hour for the per-minute counters; see the next section). Both metrics show in the Aspire dashboard.
 
 The demo sends the same email four times (the fourth is refused as `LOOP.REPEATED`, with `retryAfter`), and runs a run out of its 0.25 USD budget at 0.05 USD an email (`BUDGET.COST`, no `retryAfter`). A new run then has its own budget. The sample agent does the same through the SDK with `GatewayCall.BeginRun`.
+
+## Risk scoring and error storms (P3.6)
+
+The `Risk` stage runs after the principal is known (order 350). It compares the call with what the agent usually
+does and adds points for each thing that is unusual:
+
+| Signal | When | Points |
+|---|---|---|
+| `new_tool` | the agent has not used this tool in its baseline | 25 |
+| `off_hours` | less than 2% of the agent's calls fall in this hour (UTC) | 15 |
+| `burst` | calls in the last minute are over 3 × the agent's usual peak (and at least 30); 600 without a baseline | 20 |
+| `recent_errors` | 5 or more refusals or failed tool calls for this agent and user in the last 5 minutes | 20 |
+| `tainted_run` | the run has read untrusted content (P3.3) | 30 |
+| `high_amount` | the `amount` argument is over 3 × the 95th percentile the agent usually pays with this tool | 30 |
+
+The score (capped at 100) and its signals go into the audit record (`risk`, and columns `risk_score`, `risk_amount`)
+and to Cedar as `context.risk.score` and `context.risk.signals`. The starter policy `high-risk` asks a person before
+any call that changes things (`sideEffect` other than `none`) scoring 70 or more; reads are scored but never held. The
+approver sees the score and signals in the reason.
+
+**Baselines.** Every 10 minutes the decision service rebuilds each agent's baseline from the last 14 days of permitted
+decisions in the audit trail: calls per tool, per hour of the day, the busiest minutes (95th percentile), and amounts
+per tool. A baseline counts only once it has 50 calls over 3 days; until then only `burst`, `recent_errors` and
+`tainted_run` can fire, so a new deployment never scores over 70. See them with
+`GET /v1/risk/baselines` and `GET /v1/risk/baselines/{agent}` (admin read).
+
+**Error storms.** Refusals that say something about the agent (not outages such as `*.UNAVAILABLE`, engine errors, or
+shadow results) and tool calls that failed are counted per agent and user. At 50 in 5 minutes the agent is paused for
+that user for 15 minutes: its calls are refused with `RISK.ERROR_STORM`, the pause is audited (`RISK.PAUSED`, tool
+`gateway.risk`), and the agent's owner gets an email. `GET /v1/risk/pauses` lists pauses; an operator who has stepped
+up lifts one with `DELETE /v1/risk/pauses/{agent}?subject=user:alice&reason=...` (audited as `RISK.PAUSE_LIFTED`).
+Agents in `Gateway:Risk:StormExempt` (compose: the load-test bot) are never paused.
+
+**Failed tool calls.** The HTTP proxy reports an upstream 5xx (or a tool it could not reach), and the MCP proxy a
+result with `isError` or a failed connection, to `POST /v1/decisions/{id}/result`. Reports are queued and sent in the
+background: they never delay the agent's answer. Only an enforcement point may report, for a permitted decision of
+that agent and user.
+
+**Where counts live.** In the decision service's memory by default; `Gateway__Risk__Provider=Redis` (the durable
+overlay sets it) shares calls per minute, error counts and pauses between replicas. If the counters can't be read, the
+call is scored without the live signals and is never refused for that.
+
+**Owner alerts** go by email (`Gateway:Alerts`: `SmtpHost`, `SmtpPort`, `From`, and `Recipients` per owner group);
+compose sends them to Mailpit (http://localhost:8025). Each has the headers `X-Gateway-Alert` (`error_storm`,
+`soft_limit`) and `X-Gateway-Agent`. Metrics: `gateway.risk.score`, `gateway.risk.signals`, `gateway.tool.failures`,
+`gateway.risk.error_storms`.
+
+All of these are settings under `Gateway:Risk` (`Points`, `OffHoursShare`, `BurstFactor`, `AmountArguments`,
+`StormThreshold`, `PauseFor`, `Enabled`, ...).
 
 ## Step-up authentication
 
