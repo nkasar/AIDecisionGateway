@@ -70,6 +70,33 @@
           "can_create_ticket": { "directly_related_user_types": [] }
         }
       }
+    },
+    {
+      "type": "kb_space",
+      "relations": { "reader": { "this": {} } },
+      "metadata": {
+        "relations": {
+          "reader": { "directly_related_user_types": [ { "type": "user" }, { "type": "group", "relation": "member" }, { "type": "agent" } ] }
+        }
+      }
+    },
+    {
+      "type": "kb_article",
+      "relations": {
+        "space": { "this": {} },
+        "viewer": { "this": {} },
+        "can_read": { "union": { "child": [
+          { "computedUserset": { "relation": "viewer" } },
+          { "tupleToUserset": { "tupleset": { "relation": "space" }, "computedUserset": { "relation": "reader" } } }
+        ] } }
+      },
+      "metadata": {
+        "relations": {
+          "space": { "directly_related_user_types": [ { "type": "kb_space" } ] },
+          "viewer": { "directly_related_user_types": [ { "type": "user" }, { "type": "group", "relation": "member" }, { "type": "agent" } ] },
+          "can_read": { "directly_related_user_types": [] }
+        }
+      }
     }
   ],
   "conditions": {

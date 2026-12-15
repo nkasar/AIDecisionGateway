@@ -41,6 +41,19 @@ type queue
     define writer: [user, group#member, agent]
     define can_create_ticket: writer
 
+# Knowledge-base spaces and their articles (P3.8 RAG filtering). An article can be read by whoever reads its space, plus
+# anyone made a viewer of that article. POST /v1/filter keeps only the articles the user AND every agent in the chain can
+# read, so an agent never passes the model a document it or its user could not open.
+type kb_space
+  relations
+    define reader: [user, group#member, agent]
+
+type kb_article
+  relations
+    define space: [kb_space]
+    define viewer: [user, group#member, agent]
+    define can_read: viewer or reader from space
+
 condition consent_valid(current_time: timestamp, current_task: string, consent_expires: timestamp, consent_task: string, consent_granted: timestamp, consent_kind: string) {
   current_time < consent_expires && (consent_task == "" || consent_task == current_task)
 }

@@ -31,6 +31,7 @@ The plan and design documents are in `..\Plan`; architecture decisions are in `d
 | 3 | P3.3 Provenance and classification flow | The run ledger also learns from tools: a permitted call to a tool marked `outputTrust: Untrusted` (new sample `mail.read`, the accounts-payable inbox) taints the run, and confidential or restricted data (the tool's classification, or PII a result shows the agent) raises the run's classification; agents report what they read outside the gateway (`POST /v1/runs/taint`, SDK `ReportUntrustedContentAsync`), never clear it. Policy gets `context.run.maxClassification` and tools' `externalEgress`: `tainted-run` now covers egress tools and names the source to the approver, `restricted-egress` blocks egress after restricted data (ADR 0012 addendum) | Done |
 | 3 | P3.6 Risk and anomaly | Each agent's usual behaviour (tools, hours, calls a minute, amounts) learned from 14 days of audit; every call gets a risk score (0–100) from six signals, audited and given to policy (`context.risk`), and the starter policy `high-risk` asks a person before a call that changes things scores 70 or more; an error storm (50 refusals or failed tool calls in 5 minutes) pauses the agent for that user, audited and emailed to its owner; owners are also emailed at 80% of a limit; proxies report failed tool calls. SIEM export: the decision audit, approval log and registry change log, in order, as ES256-signed JSON batches to a webhook, resuming from its last position; a mock SIEM checks signatures, gaps and hash chains | Built |
 | 3 | P3.7 HA, resilience and SLOs | Two replicas of the decision service and both proxies behind a load balancer (`docker-compose.ha.yml`), with shared state: DPoP replay cache in Redis, DPoP nonces at the MCP proxy (RFC 9449 §8), kill switch and policy rollouts announced to every replica, registry changes pushed (PostgreSQL `NOTIFY`, long polling). Audit written in batches (one lock per batch), which lifts the ~125 decisions a second ceiling. Chaos checks for each dependency, a load-test agent without limits (667 decisions a second), the SLOs measured (uncached and guardrail p99 met; cached p99 met once, 35–52 ms in later runs on a laptop: see docs/perf), a nightly load workflow, and disaster-recovery scripts with a rehearsed restore | Built (cached-p99 SLO open) |
+| 3 | P3.8 RAG filtering | `POST /v1/filter`: of up to 500 objects (document ids from a vector search), the ones the user and every agent in the chain may read, in one OpenFGA batch and one audited decision (kind `filter`); only configured types and relations can be asked about; SDK `gateway.Decisions.FilterAsync(...)` (splits larger sets); the sample agent's `kb.search` filters its hits before the model sees them; the knowledge base has spaces with readers (`kb_space`, `kb_article`) | Built |
 
 Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approval but cannot resume them (`docs/adr/0001`).
 
@@ -190,7 +191,7 @@ Four packages for agent code; the agent never holds a tool credential:
 
 | Package | What it gives you |
 |---|---|
-| `DecisionGateway.Sdk` | `GatewayAgentClient`: the agent's gateway token, bound to a DPoP key the client holds in memory (`UseDpop`, on by default; see [DPoP](#dpop-sender-constrained-agent-tokens)) (token exchange when it acts for a user via `ISubjectTokenSource`, client credentials otherwise; cached and refreshed 60 s before expiry), `Decisions` (typed PDP client: decide, batch, `tools/visible`), `Http` (an `HttpClient` for the gateway proxy that adds the token and the call's `Idempotency-Key`), `ConnectMcpAsync()` (an MCP client on the gateway MCP proxy), and `GatewayRefusal` / `ReadToolResultAsync()` to read refusals |
+| `DecisionGateway.Sdk` | `GatewayAgentClient`: the agent's gateway token, bound to a DPoP key the client holds in memory (`UseDpop`, on by default; see [DPoP](#dpop-sender-constrained-agent-tokens)) (token exchange when it acts for a user via `ISubjectTokenSource`, client credentials otherwise; cached and refreshed 60 s before expiry), `Decisions` (typed PDP client: decide, batch, `tools/visible`, `FilterAsync` for retrieval), `Http` (an `HttpClient` for the gateway proxy that adds the token and the call's `Idempotency-Key`), `ConnectMcpAsync()` (an MCP client on the gateway MCP proxy), and `GatewayRefusal` / `ReadToolResultAsync()` to read refusals |
 | `DecisionGateway.Sdk.ExtensionsAI` | `UseDecisionGateway()` for a `Microsoft.Extensions.AI` chat pipeline, in place of `UseFunctionInvocation()` |
 | `DecisionGateway.Sdk.SemanticKernel` | `DecisionGatewayFunctionFilter` (`IFunctionInvocationFilter` + `IAutoFunctionInvocationFilter`); `kernel.UseDecisionGateway(...)` or `builder.AddDecisionGateway(...)` |
 | `DecisionGateway.Sdk.AgentFramework` | `UseDecisionGateway()` on a Microsoft Agent Framework agent (`agent.AsBuilder()`); calls held for approval pause the run and resume in the same session. See [Microsoft Agent Framework](#microsoft-agent-framework) |
@@ -219,6 +220,36 @@ What `UseDecisionGateway()` does for each tool call the model makes:
 - **Step-up:** by default the model gets `step_up_required` with `acr_values` and `max_age`. Set `GatewayAgentOptions.StepUp` to a handler that signs the user in again (`Task<bool>`); when it returns true, the SDK gets a new gateway token and tries the same call once more. For a user who isn't at the screen, set `GatewayAgentOptions.ConfirmOnDevice` (how long to wait): the SDK sends the call to the user's device, waits, and runs it once with the confirmation; a declined call becomes `step_up_declined`. See [Step-up authentication](#step-up-authentication).
 - **Limits:** wrap a task in `using (GatewayCall.BeginRun())` so per-run limits apply to it (the `Gateway-Run` header). With `GatewayAgentOptions.LimitWait` set, the SDK waits out a short `retryAfter` and tries once more; it never retries a loop. See [Limits and loop detection](#limits-and-loop-detection).
 - **Idempotency:** the model's tool call id becomes the `Idempotency-Key`, so a call the model retries is recognised by the tool (the sample shows the retried payment returning the same payment id).
+
+### Retrieval (RAG filtering)
+
+A search tool that runs in the agent (a vector index, a document store) finds documents by meaning, not by who may read
+them. Filter the hits before they go back to the model, so a document the user, or any agent in the chain, may not read
+never reaches it:
+
+```csharp
+yield return AIFunctionFactory.Create(async (string query, CancellationToken ct) =>
+{
+    var hits = await index.SearchAsync(query, top: 50, ct);                     // your vector search
+    var visible = await gateway.Decisions.FilterAsync(hits, h => $"kb_article:{h.Id}", "can_read", "kb.search", ct);
+    return visible.Take(5).Select(h => new { h.Id, h.Title, h.Snippet });
+}, "kb.search", "Searches the knowledge base.").EnforcedInProcess("kb.search");
+```
+
+- **What it asks.** `POST /v1/filter { "relation": "can_read", "objects": ["kb_article:KB-101", ...], "tool": "kb.search" }`
+  with the agent's token. For each object it checks every agent in the chain and, for a delegated agent, the user (with
+  the groups from their token), in one OpenFGA batch. It answers `{ decisionId, decision, allowed, removed, reasons }`;
+  `allowed` keeps the order asked.
+- **Audited** as one decision (kind `filter`, tool `kb.search` or `gateway.filter`), whose reason lists what was removed.
+- **Up to 500 objects** a call; the SDK splits larger sets, one audited decision each. Filter before you cut the hits
+  down to the few you show, so the model still gets enough.
+- **Only configured types and relations** (`Gateway:Filter:Relations`, default `kb_article: can_read`), so an agent
+  can't probe other relations such as grants or consents.
+- **Fails closed.** A kill switch, a suspended agent, a delegated agent without its user or a revoked token keeps
+  nothing (`decision: Deny`); if OpenFGA can't answer, the call fails with 503 and the SDK throws.
+- **In the sample** every article matches "reset". bob (support) gets KB-101 and KB-204, alice (finance) KB-101 and
+  KB-310, carol (no group) KB-101. Nobody gets the incident runbook KB-400 through support-copilot: support people may
+  read it, but that agent may not.
 
 ### Microsoft Agent Framework
 
@@ -896,6 +927,9 @@ Limits: `payments.pay` 60 calls a minute and 500 a day; `email.send` 60 a minute
 
 Users (each with a seeded TOTP authenticator, `./scripts/totp.ps1`): **alice** (Keycloak group finance; payment limit 5,000 on INV-42), **bob** (group support), **carol** (no group; her consent to support-copilot has expired).
 
+Knowledge base (P3.8): articles KB-101 (space general: support, finance, carol), KB-204 (support), KB-310 (finance) and
+KB-400 (incidents: support people only). support-copilot reads general, support and finance, not incidents.
+
 Consents (`policies/fga/tuples.json`, seeded only into a store that has none): alice and bob allow both delegated agents every tool they are granted, without an end; carol's consents to support-copilot ended in 2020.
 
 ## Who owns which relationships
@@ -905,7 +939,7 @@ Consents (`policies/fga/tuples.json`, seeded only into a store that has none): a
 | Agent tool grants (`agent:x allowed_agent tool:y`) | `tools` list in `policies/manifests/agents.json` | The PDP syncs them at startup: missing grants are written, any other `allowed_agent` tuple is **deleted**. Only Approved agents get grants. |
 | User group membership (`user:alice member group:finance`) | the identity provider (Keycloak groups) | Never stored. The `groups` claim travels user token → gateway token, and each check sends it as **contextual tuples**. Membership is as fresh as the token. |
 | Consent (`user:alice delegator delegation:invoice-assistant/payments.pay`) | the user, in the [Consent Center](#consent-center) | The decision service writes and deletes the tuples when the user allows or revokes. Seeds are written only into a store with no consent yet. |
-| Everything else (user grants, invoice and queue rights) | `policies/fga/tuples.json` (seed data for now) | Written at startup. |
+| Everything else (user grants, invoice, queue and knowledge-base rights) | `policies/fga/tuples.json` (seed data for now) | Written at startup. |
 
 Policy files are checked in two layers, in CI (`Validate policy files` step: `dotnet test ... -- --filter-trait "Category=Policy"`) and again by the PDP at startup, which refuses to start on any error:
 - **JSON Schemas** in `policies/schemas/` catch misspelled fields, wrong types, out-of-range tiers and malformed pins.
@@ -928,6 +962,7 @@ irm -Method Post http://localhost:5200/v1/decisions -Headers @{Authorization="Be
 
 More decision API:
 - `POST /v1/decisions:batch` with `{"requests": [...]}` (up to 50) decides several planned tool calls in one round trip; results come back in request order.
+- `POST /v1/filter` with `{"relation": "can_read", "objects": [...]}` (up to 500) keeps the objects the user and every agent in the chain may see; see [Retrieval (RAG filtering)](#retrieval-rag-filtering).
 - Set `"enforcement": "Shadow"` on a tool or agent manifest to watch it before enforcing: callers get `Permit` plus `shadowDecision`. The kill switch, unknown agents and audit failures are always enforced.
 - An enforcement point sends its own token (scope `gateway.pep`) in `X-Pep-Authorization` next to the agent's token; the audit record names it in `enforcementPoint`.
 

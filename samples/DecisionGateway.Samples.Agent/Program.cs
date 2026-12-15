@@ -144,7 +144,9 @@ await using (var away = await Session.StartAsync("alice", "invoice-assistant", m
 await using (var bob = await Session.StartAsync("bob", "support-copilot"))
 {
     Check("bob/support-copilot: tools offered", string.Join(",", bob.Tools.Select(t => t.Name).Order()), "invoices.get,kb.search,tickets.create,tickets.get");
-    await Run(bob, "search the KB for 'reset vpn' (decided in-process)", "kb.search", new() { ["query"] = "reset vpn" }, "ok");
+    // RAG filtering (P3.8): every article matches 'reset'; bob (support) sees only what he and support-copilot may read.
+    var found = await Run(bob, "search the KB for 'reset' (decided in-process, hits filtered)", "kb.search", new() { ["query"] = "reset" }, "ok");
+    Check("bob/support-copilot: KB hits filtered to what he and the agent may read", Articles(found), "KB-101,KB-204");
     // Tool results are checked before the model sees them (P3.4): the customer's card number is masked.
     var ticket = await Run(bob, "read ticket TCK-900 (the customer quotes a card)", "tickets.get", new() { ["ticketId"] = "TCK-900" }, "ok");
     var body = ticket.ValueKind == JsonValueKind.Object && ticket.TryGetProperty("ticket", out var tk) ? tk.GetProperty("body").GetString() ?? "" : ticket.ToString();
@@ -153,6 +155,14 @@ await using (var bob = await Session.StartAsync("bob", "support-copilot"))
     await Run(bob, "open a ticket in the finance queue", "tickets.create", new() { ["queue"] = "finance", ["title"] = "Refund" }, GatewayToolOutcome.Denied);
     await Run(bob, "show invoice INV-77 (not his)", "invoices.get", new() { ["invoiceId"] = "INV-77" }, GatewayToolOutcome.Denied);
     await Run(bob, "pay an invoice (tool not granted)", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 10, ["currency"] = "USD" }, "not_offered");
+}
+
+// The same search for alice (finance): the finance article instead of the support one. Neither sees the incident
+// runbook: support may read it, but support-copilot may not, and a filter keeps only what every agent in the chain may see.
+await using (var aliceKb = await Session.StartAsync("alice", "support-copilot"))
+{
+    var found = await Run(aliceKb, "search the KB for 'reset'", "kb.search", new() { ["query"] = "reset" }, "ok");
+    Check("alice/support-copilot: KB hits filtered to what she and the agent may read", Articles(found), "KB-101,KB-310");
 }
 
 // carol's consent for support-copilot has expired (P2.6): kb.search is still offered, so the call can ask her. The
@@ -280,6 +290,12 @@ static string? FirstReason(JsonElement e) =>
     e.ValueKind == JsonValueKind.Object && e.TryGetProperty("reasons", out var r) && r.ValueKind == JsonValueKind.Array && r.GetArrayLength() > 0
         ? r[0].GetProperty("code").GetString() : null;
 
+/// <summary>The article ids in a kb.search result, in order: "KB-101,KB-204".</summary>
+static string Articles(JsonElement e) =>
+    e.ValueKind == JsonValueKind.Object && e.TryGetProperty("articles", out var a) && a.ValueKind == JsonValueKind.Array
+        ? string.Join(",", a.EnumerateArray().Select(x => x.GetString()!.Split(' ')[0]))
+        : "no articles: " + e;
+
 static string? Prop(JsonElement e, string name) =>
     e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v.ToString() : null;
 
@@ -367,26 +383,27 @@ sealed class Session : IAsyncDisposable
         }, "tickets.get", "Reads a support ticket by id.").ViaGatewayProxy("tickets.get");
 
         // A knowledge-base search that runs inside the agent: there is no proxy, so the SDK asks the
-        // decision service before every call and the function only runs on a permit.
-        yield return AIFunctionFactory.Create((string query) =>
+        // decision service before every call and the function only runs on a permit. Retrieval (P3.8): the hits are
+        // filtered before they are returned, so an article the user or this agent may not read never reaches the model.
+        yield return AIFunctionFactory.Create(async (string query, CancellationToken ct) =>
         {
             Interlocked.Increment(ref KbSearchRuns);
-            return new
-            {
-                query,
-                articles = KnowledgeBase.Where(a => query.Split(' ').Any(w => a.Contains(w, StringComparison.OrdinalIgnoreCase))).ToArray()
-            };
+            var hits = KnowledgeBase.Where(a => query.Split(' ').Any(w => a.Text.Contains(w, StringComparison.OrdinalIgnoreCase)));
+            var visible = await gateway.Decisions.FilterAsync(hits, a => $"kb_article:{a.Id}", "can_read", "kb.search", ct);
+            return new { query, articles = visible.Select(a => $"{a.Id} {a.Title}").ToArray() };
         }, "kb.search", "Searches the support knowledge base.").EnforcedInProcess("kb.search");
     }
 
     /// <summary>How often the in-process kb.search function actually ran.</summary>
     public static int KbSearchRuns;
 
-    private static readonly string[] KnowledgeBase =
+    /// <summary>The knowledge base, standing in for a vector index. Who may read each article is in OpenFGA (its space).</summary>
+    private static readonly (string Id, string Title, string Text)[] KnowledgeBase =
     [
-        "KB-101 How to reset your VPN profile",
-        "KB-204 Printer queue stuck",
-        "KB-310 Requesting a refund"
+        ("KB-101", "How to reset your VPN profile", "reset vpn profile network"),             // space general
+        ("KB-204", "Printer queue stuck", "printer queue stuck reset"),                        // space support
+        ("KB-310", "Requesting a refund", "refund payment invoice reset"),                     // space finance
+        ("KB-400", "Incident runbook: VPN outage", "vpn outage incident runbook reset")        // space incidents: people only
     ];
 
     public async ValueTask DisposeAsync()

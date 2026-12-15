@@ -125,9 +125,12 @@ public static class AuditKinds
 
     /// <summary>An agent reported content it read outside the gateway, tainting its run (P3.3).</summary>
     public const string Run = "run";
+
+    /// <summary>Objects filtered for an agent (P3.8, RAG): which of them the user and every agent in the chain may see.</summary>
+    public const string Filter = "filter";
     /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
     public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent", RunTool = "gateway.run",
-        RiskTool = "gateway.risk";
+        RiskTool = "gateway.risk", FilterTool = "gateway.filter";
 
     /// <summary>The agent a record is about: the current actor, or the subject of an autonomous agent's call.</summary>
     public static string? AgentOf(AuditRecord r) =>

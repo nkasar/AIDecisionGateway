@@ -26,6 +26,9 @@ public static class ServiceCollectionExtensions
         services.AddOptions<RunLedgerOptions>().BindConfiguration(RunLedgerOptions.Section);
         services.TryAddSingleton<IRunLedger, InMemoryRunLedger>();
         services.AddSingleton<RunReports>();
+        // RAG filtering (P3.8).
+        services.AddOptions<FilterOptions>().BindConfiguration(FilterOptions.Section);
+        services.AddSingleton<ObjectFilter>();
         services.AddSingleton<IDecisionStage, StepUpStage>();
         services.AddSingleton<IDecisionStage, BudgetStage>();
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();

@@ -47,5 +47,19 @@
 
   { "user": "group:support#member", "relation": "writer", "object": "queue:support" },
   { "user": "user:carol",           "relation": "writer", "object": "queue:support" },
-  { "user": "group:finance#member", "relation": "writer", "object": "queue:finance" }
+  { "user": "group:finance#member", "relation": "writer", "object": "queue:finance" },
+
+  { "user": "group:support#member",    "relation": "reader", "object": "kb_space:general" },
+  { "user": "group:finance#member",    "relation": "reader", "object": "kb_space:general" },
+  { "user": "user:carol",              "relation": "reader", "object": "kb_space:general" },
+  { "user": "agent:support-copilot",   "relation": "reader", "object": "kb_space:general" },
+  { "user": "group:support#member",    "relation": "reader", "object": "kb_space:support" },
+  { "user": "agent:support-copilot",   "relation": "reader", "object": "kb_space:support" },
+  { "user": "group:finance#member",    "relation": "reader", "object": "kb_space:finance" },
+  { "user": "agent:support-copilot",   "relation": "reader", "object": "kb_space:finance" },
+  { "user": "group:support#member",    "relation": "reader", "object": "kb_space:incidents" },
+  { "user": "kb_space:general",        "relation": "space",  "object": "kb_article:KB-101" },
+  { "user": "kb_space:support",        "relation": "space",  "object": "kb_article:KB-204" },
+  { "user": "kb_space:finance",        "relation": "space",  "object": "kb_article:KB-310" },
+  { "user": "kb_space:incidents",      "relation": "space",  "object": "kb_article:KB-400" }
 ]

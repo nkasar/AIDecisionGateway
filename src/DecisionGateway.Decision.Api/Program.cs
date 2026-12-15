@@ -157,6 +157,19 @@ app.MapPost("/v1/runs/taint", async (RunTaintRequest request, HttpContext http,
         : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
 }).RequireAuthorization("agent").WithName("ReportRunTaint");
 
+// RAG filtering (P3.8): of up to 500 objects (document ids from a vector search), the ones the user and every agent in
+// the chain may see, through one batch of relationship checks; audited as one decision (kind filter).
+app.MapPost("/v1/filter", async (DecisionGateway.Decision.Engine.FilterRequest request, HttpContext http,
+    DecisionGateway.Decision.Engine.ObjectFilter filter, CancellationToken ct) =>
+{
+    var (pepOk, pep) = await PepAuth.ResolveAsync(http);
+    if (!pepOk) return PepAuth.Rejected();
+    var outcome = await filter.FilterAsync(PrincipalFactory.FromClaims(http.User)!, request, pep, ct);
+    return outcome.Response is { } response
+        ? Results.Ok(response)
+        : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
+}).RequireAuthorization("agent").WithName("Filter");
+
 // Several tool calls planned by one agent turn, decided together (results in request order).
 app.MapPost("/v1/decisions:batch", async (BatchDecisionRequest batch, HttpContext http, IDecisionEngine engine, CancellationToken ct) =>
 {

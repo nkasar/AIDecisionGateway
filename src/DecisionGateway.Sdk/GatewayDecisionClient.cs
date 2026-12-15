@@ -51,6 +51,50 @@ public sealed class GatewayDecisionClient(HttpClient http, GatewayTokenProvider 
     public Task ReportUntrustedContentAsync(string source, CancellationToken ct = default) =>
         SendAsync<System.Text.Json.JsonElement>(HttpMethod.Post, "/v1/runs/taint", new RunTaintRequest(source, GatewayCall.RunId), ct);
 
+    /// <summary>The most objects one <c>/v1/filter</c> call takes; <see cref="FilterAsync(IEnumerable{string}, string, string?, CancellationToken)"/> splits larger sets.</summary>
+    public const int MaxFilterObjects = 500;
+
+    /// <summary>
+    /// RAG filtering (P3.8): of <paramref name="objects"/> (FGA object ids such as <c>kb_article:KB-101</c>, for example
+    /// from a vector search), the ones this agent's user and every agent in its chain may see through
+    /// <paramref name="relation"/>, in the order given. Each call of up to 500 objects is one audited decision; pass the
+    /// <paramref name="tool"/> the objects are for to find them in the audit. Errors throw: keep nothing then.
+    /// </summary>
+    public async Task<GatewayFilterResult> FilterAsync(IEnumerable<string> objects, string relation, string? tool = null, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(relation);
+        var all = objects.ToList();
+        if (all.Count == 0) return new GatewayFilterResult([], 0, [], []);
+        var allowed = new List<string>(all.Count);
+        var removed = 0;
+        var ids = new List<string>();
+        var reasons = new List<Reason>();
+        foreach (var chunk in all.Chunk(MaxFilterObjects))
+        {
+            var r = await SendAsync<FilterAnswer>(HttpMethod.Post, "/v1/filter",
+                new { relation, objects = chunk, tool, runId = GatewayCall.RunId }, ct);
+            allowed.AddRange(r.Allowed);
+            removed += r.Removed;
+            ids.Add(r.DecisionId);
+            reasons.AddRange(r.Reasons);
+        }
+        return new GatewayFilterResult(allowed, removed, ids, reasons);
+    }
+
+    /// <summary>
+    /// The <paramref name="items"/> (search hits, chunks) whose object this agent's user and every agent in its chain may
+    /// see; <paramref name="objectOf"/> gives each item's FGA object id. Items keep their order: filter before ranking
+    /// is cut off, so the model only ever gets what it may see.
+    /// </summary>
+    public async Task<IReadOnlyList<T>> FilterAsync<T>(IEnumerable<T> items, Func<T, string> objectOf, string relation, string? tool = null,
+        CancellationToken ct = default)
+    {
+        var list = items.ToList();
+        var result = await FilterAsync(list.Select(objectOf).Distinct(StringComparer.Ordinal), relation, tool, ct);
+        var keep = result.Allowed.ToHashSet(StringComparer.Ordinal);
+        return list.Where(i => keep.Contains(objectOf(i))).ToList();
+    }
+
     private async Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken ct)
     {
         // A decision has no side effects, so one retry with a fresh token after a 401 is safe.
@@ -77,4 +121,11 @@ public sealed class GatewayDecisionClient(HttpClient http, GatewayTokenProvider 
 
     private sealed record BatchResult(List<DecisionResponse> Results);
     private sealed record VisibleTools(List<string> Tools);
+    private sealed record FilterAnswer(string DecisionId, List<string> Allowed, int Removed, List<Reason> Reasons);
 }
+
+/// <summary>
+/// What <see cref="GatewayDecisionClient.FilterAsync(IEnumerable{string}, string, string?, CancellationToken)"/> kept: the
+/// <see cref="Allowed"/> objects in the order given, how many were removed, and the audited decisions (one per 500).
+/// </summary>
+public sealed record GatewayFilterResult(IReadOnlyList<string> Allowed, int Removed, IReadOnlyList<string> DecisionIds, IReadOnlyList<Reason> Reasons);

@@ -73,7 +73,7 @@ export function AuditSearch({ onOpen, initial = {} }: { onOpen: (id: string) => 
               <tr key={r.decisionId} onClick={() => onOpen(r.decisionId)} tabIndex={0}
                 onKeyDown={e => { if (e.key === "Enter") onOpen(r.decisionId); }} aria-label={`Decision ${r.decisionId}`}>
                 <td className="nowrap">{when(r.timestamp)}</td>
-                <td><OutcomeBadge outcome={r.decision} />{r.kind === "admin" && <> <span className="badge">operator</span></>}</td>
+                <td><OutcomeBadge outcome={r.decision} />{r.kind === "admin" && <> <span className="badge">operator</span></>}{r.kind === "filter" && <> <span className="badge">filter</span></>}</td>
                 <td><code>{r.tool}</code>{r.resource && <div className="muted small">{r.resource}</div>}</td>
                 <td>{r.subject}</td>
                 <td>{short(agentOf(r))}</td>
@@ -105,7 +105,7 @@ export function DecisionDetail({ id, onBack, onOpen }: { id: string; onBack: () 
       <p><button className="link" onClick={onBack}>← Search</button></p>
       <article className="card" aria-label={`Decision ${r.decisionId}`}>
         <div className="card-head">
-          <div><OutcomeBadge outcome={r.decision} /> <strong>{r.tool}</strong>{r.kind === "admin" && <> <span className="badge">operator action</span></>}</div>
+          <div><OutcomeBadge outcome={r.decision} /> <strong>{r.tool}</strong>{r.kind === "admin" && <> <span className="badge">operator action</span></>}{r.kind === "filter" && <> <span className="badge">filtered objects</span></>}</div>
           <span className="muted small">#{r.sequence} · {when(r.timestamp)} · {r.durationMs.toFixed(1)} ms</span>
         </div>
         <dl className="facts">

@@ -237,6 +237,29 @@ $batch = Invoke-RestMethod -Method Post "$Pdp/v1/decisions:batch" -Headers (Add-
 $expectBatch = "Permit", "RequireApproval", "Deny"
 for ($i = 0; $i -lt 3; $i++) { Add-Result ("batch[{0}] alice/invoice-assistant: {1}" -f $i, $batch.results[$i].reasons[0].code) $batch.results[$i] $expectBatch[$i] "" }
 
+# RAG filtering (P3.8): of the articles a search found, only those the user AND every agent in the chain may read. The
+# support space is for support, finance for finance, general for everyone (and carol); the incident runbook is for
+# support people only: support-copilot may not read it, so no one gets it through that agent.
+function Invoke-Filter([string]$Token, [string[]]$Objects, [string]$Relation = "can_read") {
+    $body = @{ relation = $Relation; objects = $Objects; tool = "kb.search" } | ConvertTo-Json -Depth 4
+    try {
+        $r = Invoke-RestMethod -Method Post "$Pdp/v1/filter" -Headers (Add-Auth @{} $Token "POST" "$Pdp/v1/filter") -ContentType "application/json" -Body $body
+        return [pscustomobject]@{ Status = 200; Body = $r }
+    } catch { return [pscustomobject]@{ Status = [int]$_.Exception.Response.StatusCode; Body = Read-ErrorBody $_ } }
+}
+$articles = "kb_article:KB-101", "kb_article:KB-204", "kb_article:KB-310", "kb_article:KB-400"
+$aliceSupport = Get-DelegatedToken "alice" "support-copilot"
+$bobKb = Invoke-Filter $bobSupport $articles
+Add-Check "filter: bob (support) via support-copilot" "$($bobKb.Body.allowed -join ',') removed $($bobKb.Body.removed)" "kb_article:KB-101,kb_article:KB-204 removed 2"
+Add-Check "filter: alice (finance) via support-copilot" "$((Invoke-Filter $aliceSupport $articles).Body.allowed -join ',')" "kb_article:KB-101,kb_article:KB-310"
+Add-Check "filter: carol (no group) via support-copilot" "$((Invoke-Filter $carolSupport $articles).Body.allowed -join ',')" "kb_article:KB-101"
+$filterRecord = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($bobKb.Body.decisionId)" -Headers @{ Authorization = "Bearer $admin" }
+Add-Check "filter: audited as one decision, naming what was removed" "$($filterRecord.kind) $($filterRecord.tool) $($filterRecord.reasons[0].code) $($filterRecord.reasons[0].message -match 'KB-400')" "filter kb.search FILTER.APPLIED True"
+$tooMany = Invoke-Filter $bobSupport @(1..501 | ForEach-Object { "kb_article:KB-$_" })
+Add-Check "filter: more than 500 objects refused" "$($tooMany.Status)" "400"
+$notFilterable = Invoke-Filter $bobSupport @("tool:payments.pay") "allowed_user"
+Add-Check "filter: only listed types and relations" "$($notFilterable.Status) $($notFilterable.Body.error)" "400 relation_not_filterable"
+
 # Enforcement point identity: the proxy asks for the agent and is recorded in the audit.
 $viaPep = Invoke-Decision "report-bot via gateway-proxy: read INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit" "" @{ "X-Pep-Authorization" = "Bearer $pepToken" }
 $pepRecord = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($viaPep.decisionId)" -Headers @{ Authorization = "Bearer $admin" }
