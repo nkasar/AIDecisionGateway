@@ -20,6 +20,7 @@ public static class ServiceCollectionExtensions
             return new OpenFgaClient(new ClientConfiguration { ApiUrl = o.ApiUrl });
         });
         services.AddSingleton<OpenFgaAuthorizer>();
+        services.AddSingleton<FgaCacheInvalidator>();
         services.AddMetrics();
         services.AddSingleton<FgaMetrics>();
         services.AddSingleton<IFgaAuthorizer>(sp => new CachingFgaAuthorizer(
@@ -27,7 +28,8 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<HybridCache>(),
             sp.GetRequiredService<FgaState>(),
             sp.GetRequiredService<IOptions<OpenFgaOptions>>(),
-            sp.GetRequiredService<FgaMetrics>()));
+            sp.GetRequiredService<FgaMetrics>(),
+            sp.GetRequiredService<FgaCacheInvalidator>()));
         services.AddSingleton<GrantSync>();
         services.AddSingleton<IConsentStore, FgaConsentStore>();
         services.AddHostedService<OpenFgaBootstrapper>();

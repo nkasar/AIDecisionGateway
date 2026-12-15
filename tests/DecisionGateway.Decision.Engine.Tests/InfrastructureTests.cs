@@ -45,6 +45,71 @@ public sealed class CachingTests
     }
 }
 
+/// <summary>An FGA stand-in that answers "deny" and, while it does, runs <see cref="During"/> (a grant written, the cache flushed).</summary>
+public sealed class FlushingFga : IFgaAuthorizer
+{
+    public Func<Task>? During { get; set; }
+    public int Calls { get; private set; }
+
+    public async Task<IReadOnlyList<FgaCheckResult>> CheckAsync(IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
+    {
+        Calls++;
+        if (During is { } during) { During = null; await during(); }
+        return checks.Select(c => new FgaCheckResult(c, false)).ToList();
+    }
+}
+
+public sealed class CacheFlushRaceTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+    private static readonly FgaCheck[] Grant = [new("agent:report-bot", "allowed_agent", "tool:analytics.query", Cacheable: true)];
+
+    private static (CachingFgaAuthorizer Caching, FgaCacheInvalidator Invalidator, FlushingFga Fga) Build()
+    {
+        var services = new ServiceCollection();
+        services.AddHybridCache();
+        var cache = services.BuildServiceProvider().GetRequiredService<HybridCache>();
+        var state = new FgaState();
+        state.Set("store1", "model1");
+        var fga = new FlushingFga();
+        var invalidator = new FgaCacheInvalidator(cache);
+        return (new CachingFgaAuthorizer(fga, cache, state, Options.Create(new OpenFgaOptions { CacheSeconds = 60 }), null, invalidator), invalidator, fga);
+    }
+
+    [Fact]
+    public async Task An_answer_fetched_while_the_cache_was_flushed_is_not_stored()
+    {
+        // The grant is approved while this check is at OpenFGA: its "deny" predates the grant and must not outlive the flush.
+        var (caching, invalidator, fga) = Build();
+        fga.During = () => invalidator.FlushAsync(Ct);
+
+        Assert.False((await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].Allowed);
+        var next = await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct);
+
+        Assert.False(next[0].FromCache);
+        Assert.Equal(2, fga.Calls);
+    }
+
+    [Fact]
+    public async Task Answers_are_cached_when_nothing_was_flushed_meanwhile()
+    {
+        var (caching, _, fga) = Build();
+        await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct);
+        Assert.True((await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].FromCache);
+        Assert.Equal(1, fga.Calls);
+    }
+
+    [Fact]
+    public async Task A_flush_drops_what_was_cached()
+    {
+        var (caching, invalidator, fga) = Build();
+        await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct);
+        await invalidator.FlushAsync(Ct);
+        Assert.False((await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].FromCache);
+        Assert.Equal(2, fga.Calls);
+    }
+}
+
 public sealed class ModelAndPrincipalTests
 {
     [Fact]

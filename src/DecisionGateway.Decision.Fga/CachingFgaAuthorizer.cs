@@ -11,13 +11,16 @@ namespace DecisionGateway.Decision.Fga;
 /// Caches results of checks marked <see cref="FgaCheck.Cacheable"/> (tier 0-1 tools, no time-dependent context)
 /// in HybridCache: in-process L1, plus Redis L2 when configured. Misses are still sent as one batch.
 /// Errors are never cached. Keys include the store and model id, so a new model starts a fresh cache.
+/// An answer is not stored when the cache was flushed while it was being fetched (see <see cref="FgaCacheInvalidator"/>):
+/// it may predate the change the flush was for.
 /// </summary>
 public sealed class CachingFgaAuthorizer(
     IFgaAuthorizer inner,
     HybridCache cache,
     FgaState state,
     IOptions<OpenFgaOptions> options,
-    FgaMetrics? metrics = null) : IFgaAuthorizer
+    FgaMetrics? metrics = null,
+    FgaCacheInvalidator? invalidator = null) : IFgaAuthorizer
 {
     public const string CacheTag = "fga";
 
@@ -56,6 +59,7 @@ public sealed class CachingFgaAuthorizer(
 
         if (misses.Count > 0)
         {
+            var generation = invalidator?.Generation;
             var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             IReadOnlyList<FgaCheckResult> fresh;
             try { fresh = await inner.CheckAsync(misses.Select(i => checks[i]).ToList(), consistency, ct); }
@@ -63,11 +67,12 @@ public sealed class CachingFgaAuthorizer(
             metrics?.Batch(System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds, fresh.Any(r => r.Error is not null));
             var ttl = TimeSpan.FromSeconds(Math.Max(1, options.Value.CacheSeconds));
             var entry = new HybridCacheEntryOptions { Expiration = ttl, LocalCacheExpiration = ttl };
+            var flushedMeanwhile = invalidator is not null && invalidator.Generation != generation;
             for (var j = 0; j < misses.Count; j++)
             {
                 var r = fresh[j];
                 results[misses[j]] = r;
-                if (r.Check.Cacheable && r.Error is null && state.Ready)
+                if (r.Check.Cacheable && r.Error is null && state.Ready && !flushedMeanwhile)
                     await cache.SetAsync(Key(r.Check), new CachedCheck(r.Allowed), entry, [CacheTag], ct);
             }
         }

@@ -218,9 +218,9 @@ app.MapConsentEndpoints();
 app.AuditPolicyChanges();
 
 // ---- Admin ----
-app.MapPost("/v1/admin/cache/flush", async (HybridCache cache, CancellationToken ct) =>
+app.MapPost("/v1/admin/cache/flush", async (FgaCacheInvalidator invalidator, CancellationToken ct) =>
 {
-    await cache.RemoveByTagAsync(CachingFgaAuthorizer.CacheTag, ct);
+    await invalidator.FlushAsync(ct);
     return Results.NoContent();
 }).RequireAuthorization("admin");
 app.MapGet("/v1/admin/fga", (FgaState s) => Results.Ok(new { s.Ready, s.StoreId, s.ModelId })).RequireAuthorization("admin");
