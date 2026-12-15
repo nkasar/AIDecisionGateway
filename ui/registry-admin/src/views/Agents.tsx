@@ -6,6 +6,7 @@ import { useAction, useLoad } from "../hooks";
 import { AGENT_LIMIT_FIELDS, agentLimitsForm, toAgentLimits } from "../limits";
 import type { Agent } from "../types";
 import { LifecycleButtons } from "./LifecycleButtons";
+import { RiskBaseline } from "./RiskBaseline";
 
 export function Agents({ selected, onSelect }: { selected: string | null; onSelect: (id: string | null) => void }) {
   const { api } = useSession();
@@ -93,6 +94,7 @@ function AgentDetail({ agent, onDone }: { agent: Agent; onDone: () => void }) {
 
       <h3>Tools ({agent.tools.length})</h3>
       <p>{agent.tools.length ? agent.tools.map(t => <code key={t} className="chip">{t}</code>) : <span className="muted">None granted.</span>}</p>
+      <RiskBaseline agent={agent.id} />
       <h3>Versions</h3><VersionList versions={versions.data} />
       <h3>Recent changes</h3><EventList events={events.data} />
     </aside>

@@ -119,3 +119,10 @@ ul.reasons { margin: 0; padding-left: 18px; }
 label.check { display: flex; flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 4px 0; font-weight: normal; color: var(--ink); font-size: 14px; }
 fieldset.choices { display: block; border: 1px solid var(--line); border-radius: 6px; margin: 12px 0; padding: 8px 12px; }
 legend { font-weight: 600; padding: 0 4px; }
+
+/* Risk baseline (P3.6): calls by hour of day; an hour with none is an odd hour. */
+.hours { margin: 8px 0 12px; }
+.hours .bars { display: flex; align-items: flex-end; gap: 2px; height: 64px; border-bottom: 1px solid var(--line); }
+.hours .bar { flex: 1; background: var(--accent); border-radius: 2px 2px 0 0; opacity: .8; }
+.hours .bar.none { background: var(--warn); opacity: .35; }
+.hours figcaption { display: flex; justify-content: space-between; margin-top: 2px; }

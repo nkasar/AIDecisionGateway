@@ -242,3 +242,35 @@ export interface CallApproval {
   /** Approving (not rejecting) needs a fresh MFA sign-in first: tier-3 calls, P2.3. */
   stepUpToApprove?: boolean;
 }
+
+/** What is usual for one agent (P3.6), from its permitted calls over the baseline window. Hours are UTC. */
+export interface AgentBaseline {
+  agent: string;
+  ready: boolean;
+  from: string;
+  to: string;
+  calls: number;
+  activeDays: number;
+  peakPerMinute: number;
+  tools: { tool: string; calls: number }[];
+  hours: number[];
+  amounts: { tool: string; count: number; median: number; p95: number; max: number }[];
+}
+
+/** An agent's baseline and what it takes to be ready: until then the signals that compare with it stay quiet. */
+export interface BaselineView {
+  agent: string;
+  refreshedAt: string | null;
+  ready: boolean;
+  needs: { calls: number; days: number; windowDays: number };
+  baseline: AgentBaseline | null;
+}
+
+/** An agent's calls for one subject stopped for a while after an error storm (P3.6). */
+export interface RiskPause {
+  agent: string;
+  subject: string;
+  reason: string;
+  since: string;
+  until: string;
+}

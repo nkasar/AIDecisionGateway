@@ -1,4 +1,4 @@
-import type { AccessMatrix, AdminMe, Consent, ConsentGrant, MyConsents, Agent, AuditCheck, AuditPage, AuditQuery, AuditRecord, CallApproval, CallApprovalStatus, Grant, KillSwitch, KillSwitchScope, Me, RegistryEvent, Tool, ToolManifest, Version } from "./types";
+import type { AccessMatrix, AdminMe, BaselineView, Consent, ConsentGrant, MyConsents, Agent, AuditCheck, AuditPage, AuditQuery, AuditRecord, CallApproval, CallApprovalStatus, Grant, KillSwitch, KillSwitchScope, Me, RegistryEvent, RiskPause, Tool, ToolManifest, Version } from "./types";
 
 /** A refused request, from the registry's RFC 9457 problem details. */
 export class ApiError extends Error {
@@ -89,6 +89,12 @@ export class GatewayApi extends HttpApi {
     this.call<{ agent: string; tools: string[] }>("POST", `/v1/me/consents/${encodeURIComponent(agent)}:revoke`, { reason: reason || undefined });
   /** For admins: consents to review, per agent. */
   consents = (q: { agent?: string; user?: string } = {}) => this.call<Consent[]>("GET", "/v1/admin/consents?" + query(q));
+
+  // Risk (P3.6): an agent's baseline, and error-storm pauses an operator can lift.
+  baseline = (agent: string) => this.call<BaselineView>("GET", `/v1/risk/baselines/${encodeURIComponent(agent)}`);
+  pauses = () => this.call<RiskPause[]>("GET", "/v1/risk/pauses");
+  liftPause = (agent: string, subject: string, reason?: string) =>
+    this.call<void>("DELETE", `/v1/risk/pauses/${encodeURIComponent(agent)}?` + query({ subject, reason }));
 }
 
 /** The approval service (DecisionGateway.Approvals.Api): tool calls waiting for a person. */

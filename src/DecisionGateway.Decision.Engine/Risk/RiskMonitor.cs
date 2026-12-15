@@ -69,7 +69,7 @@ public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> op
             Why: {reason}.
 
             Every call it makes for {subject} is refused with {RiskCodes.ErrorStorm} until then. Look at its recent decisions in the
-            admin portal (Audit, agent {agent.Id}); an operator can lift the pause earlier (Risk page, or DELETE /v1/risk/pauses).
+            admin portal (Audit, agent {agent.Id}); an operator can lift the pause earlier (the agent's page in the portal, or DELETE /v1/risk/pauses).
             """));
     }
 
