@@ -286,6 +286,25 @@ public sealed class RiskTests
     }
 
     [Fact]
+    public void Baselines_are_kept_per_tenant_and_agent()
+    {
+        AuditRecord Rec(int i, string tenant) => new()
+        {
+            DecisionId = $"dec_{tenant}{i}", Timestamp = Day.AddMinutes(-i), Tenant = tenant, Subject = "user:alice",
+            Actors = ["agent:invoice-assistant"], Tool = tenant == "contoso" ? "invoices.get" : "ledger.read",
+            ArgumentsHash = "h", Decision = DecisionOutcome.Permit, Reasons = []
+        };
+        var list = AuditBaselines.From([.. Enumerable.Range(0, 3).Select(i => Rec(i, "contoso")), Rec(9, "fabrikam")], Day.AddDays(-1), Day.AddDays(1));
+        Assert.Equal([("contoso", 3L), ("fabrikam", 1L)], list.Select(b => (b.Tenant, b.Calls)));
+
+        var baselines = new RiskBaselines(Options.Create(new RiskOptions()));
+        baselines.Replace(list, Day);
+        Assert.Equal(["invoices.get"], baselines.Get("invoice-assistant")!.Tools.Keys);
+        Assert.Equal(["ledger.read"], baselines.Get("fabrikam", "invoice-assistant")!.Tools.Keys);
+        Assert.Null(baselines.Get("northwind", "invoice-assistant"));
+    }
+
+    [Fact]
     public async Task Each_tenant_has_its_own_risk_counters_and_pauses()
     {
         var counters = new InMemoryRiskCounters();

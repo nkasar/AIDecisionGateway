@@ -16,7 +16,12 @@ public sealed class RiskBaselines(IOptions<RiskOptions> options)
 
     public DateTimeOffset? RefreshedAt { get; private set; }
 
-    public AgentBaseline? Get(string agent) => _byAgent.GetValueOrDefault(agent);
+    /// <summary>The agent's baseline in its tenant (P3.9).</summary>
+    public AgentBaseline? Get(string tenant, string agent) => _byAgent.GetValueOrDefault(Key(tenant, agent));
+
+    public AgentBaseline? Get(string agent) => Get(Tenancy.Default, agent);
+
+    private static string Key(string tenant, string agent) => tenant + "|" + agent;
 
     public IReadOnlyCollection<AgentBaseline> All => _byAgent.Values;
 
@@ -26,7 +31,7 @@ public sealed class RiskBaselines(IOptions<RiskOptions> options)
 
     public void Replace(IEnumerable<AgentBaseline> baselines, DateTimeOffset at)
     {
-        _byAgent = baselines.ToFrozenDictionary(b => b.Agent, StringComparer.Ordinal);
+        _byAgent = baselines.ToFrozenDictionary(b => Key(b.Tenant, b.Agent), StringComparer.Ordinal);
         RefreshedAt = at;
     }
 }

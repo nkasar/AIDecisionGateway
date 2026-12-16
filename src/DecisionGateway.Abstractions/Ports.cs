@@ -44,14 +44,27 @@ public interface IFgaAuthorizer
 [JsonConverter(typeof(JsonStringEnumConverter<KillSwitchScope>))]
 public enum KillSwitchScope { Global, Tenant, Agent, Tool }
 
-public sealed record KillSwitchEntry(KillSwitchScope Scope, string Target, string Reason, string ActivatedBy, DateTimeOffset ActivatedAt);
+/// <param name="Tenant">
+/// For an agent or tool switch, the tenant whose agent or tool it stops (P3.9): another tenant's agent of the same name
+/// carries on. Null in switches from before P3.9: the default tenant.
+/// </param>
+public sealed record KillSwitchEntry(KillSwitchScope Scope, string Target, string Reason, string ActivatedBy, DateTimeOffset ActivatedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Tenant = null)
+{
+    /// <summary>The tenant the switch stops: its target for a tenant switch, everyone (<c>*</c>) for a global one.</summary>
+    [JsonIgnore]
+    public string Stops => Scope switch { KillSwitchScope.Global => "*", KillSwitchScope.Tenant => Target, _ => Tenant ?? Tenancy.Default };
+}
 
 public interface IKillSwitch
 {
     /// <summary>Returns the first active switch that matches, or null.</summary>
     ValueTask<KillSwitchEntry?> FindActiveAsync(string tenant, string? agent, string tool, CancellationToken ct = default);
     ValueTask ActivateAsync(KillSwitchEntry entry, CancellationToken ct = default);
-    ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, CancellationToken ct = default);
+    /// <summary>Releases a switch; <paramref name="tenant"/> names whose agent or tool switch (ignored for global and tenant switches).</summary>
+    ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, string tenant, CancellationToken ct = default);
+    ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, CancellationToken ct = default) =>
+        DeactivateAsync(scope, target, Tenancy.Default, ct);
     ValueTask<IReadOnlyList<KillSwitchEntry>> ListAsync(CancellationToken ct = default);
 }
 

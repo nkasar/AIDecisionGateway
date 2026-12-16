@@ -44,14 +44,15 @@ public static class RiskEndpoints
         var risk = app.MapGroup("/v1/risk");
 
         // The agents' baselines: what the risk signals compare with (shown on the agent's page in the portal).
-        risk.MapGet("/baselines", (RiskBaselines b) => Results.Ok(new
+        // P3.9: an admin sees their own tenant's agents.
+        risk.MapGet("/baselines", (RiskBaselines b, HttpContext http) => Results.Ok(new
         {
             refreshedAt = b.RefreshedAt,
-            agents = b.All.Select(x => View(x, b.IsReady(x)))
+            agents = b.All.Where(x => x.Tenant == AdminCaller.From(http.User).Tenant).Select(x => View(x, b.IsReady(x)))
         })).RequireAuthorization(AdminAuth.AdminReadPolicy);
-        risk.MapGet("/baselines/{agent}", (string agent, RiskBaselines b, IOptions<RiskOptions> o) =>
+        risk.MapGet("/baselines/{agent}", (string agent, RiskBaselines b, HttpContext http, IOptions<RiskOptions> o) =>
         {
-            var x = b.Get(GatewayPrincipal.IdOf(agent));
+            var x = b.Get(AdminCaller.From(http.User).Tenant, GatewayPrincipal.IdOf(agent));
             return Results.Ok(new
             {
                 agent = GatewayPrincipal.IdOf(agent),

@@ -74,6 +74,17 @@ public sealed record AdminCaller(string Actor, bool IsPerson, IReadOnlySet<strin
         : Tenant == Tenancy.Default ? [Tenant, DeploymentTenant] : [Tenant];
 
     public bool MaySee(AuditRecord r) => AuditTenants is not { } t || t.Contains(r.Tenant);
+
+    /// <summary>Runs the deployment, not one tenant: machine admins, and people of the default tenant (P3.9).</summary>
+    public bool IsDeploymentOperator => IsMachineAdmin || Tenant == Tenancy.Default;
+
+    /// <summary>
+    /// The kill switches this caller may see, engage and release: every one for the deployment's operators; for anyone
+    /// else, their own tenant's (they see a global switch, which stops them too, but can't change it).
+    /// </summary>
+    public bool MayOperate(KillSwitchEntry e) => IsDeploymentOperator || e.Stops == Tenant;
+
+    public bool MaySee(KillSwitchEntry e) => MayOperate(e) || e.Scope == KillSwitchScope.Global;
     public bool CanOperate => IsMachineAdmin || Roles.Contains(AdminAuth.OperatorRole);
 
     public static AdminCaller From(ClaimsPrincipal user)
@@ -108,7 +119,8 @@ public sealed class AdminOptions
     public int OperatorStepUpMaxAgeSeconds { get; set; } = 600;
 }
 
-public sealed record KillSwitchRequest(KillSwitchScope Scope, string? Target, string? Reason);
+/// <param name="Tenant">Whose agent or tool to stop: only the deployment's operators may name another tenant (P3.9).</param>
+public sealed record KillSwitchRequest(KillSwitchScope Scope, string? Target, string? Reason, string? Tenant = null);
 
 /// <summary>Audit search, decision detail and the kill switch (P2.5): what the admin portal's Audit and Kill switch screens use.</summary>
 public static class AdminEndpoints
@@ -160,7 +172,8 @@ public static class AdminEndpoints
 
         // ---- Kill switch ----
         var ks = app.MapGroup("/v1/killswitch");
-        ks.MapGet("/", async (IKillSwitch k, CancellationToken ct) => Results.Ok(await k.ListAsync(ct)))
+        ks.MapGet("/", async (IKillSwitch k, HttpContext http, CancellationToken ct) =>
+                Results.Ok((await k.ListAsync(ct)).Where(AdminCaller.From(http.User).MaySee)))
             .RequireAuthorization(AdminAuth.AdminReadPolicy);
         ks.MapPost("/", async (KillSwitchRequest body, HttpContext http, IKillSwitch k, IAuditSink audit,
             Microsoft.Extensions.Options.IOptions<AdminOptions> o, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
@@ -171,27 +184,36 @@ public static class AdminEndpoints
             if (string.IsNullOrWhiteSpace(target)) return Results.Problem("target is required unless scope is Global.", statusCode: 400);
             if (string.IsNullOrWhiteSpace(body.Reason)) return Results.Problem("Say why the switch is engaged (reason).", statusCode: 400);
 
-            var entry = new KillSwitchEntry(body.Scope, target, body.Reason.Trim(), caller.Actor, clock.GetUtcNow());
+            var tenant = body.Scope is KillSwitchScope.Agent or KillSwitchScope.Tool
+                ? (caller.IsDeploymentOperator && !string.IsNullOrWhiteSpace(body.Tenant) ? body.Tenant.Trim() : caller.Tenant) : null;
+            var entry = new KillSwitchEntry(body.Scope, target, body.Reason.Trim(), caller.Actor, clock.GetUtcNow(), tenant);
+            if (!caller.MayOperate(entry))
+                return Results.Problem($"Only the deployment's operators can stop {(entry.Scope == KillSwitchScope.Global ? "everything" : $"tenant {entry.Stops}")}.", statusCode: 403);
             // Stopping traffic comes first: if the audit is down, the switch still engages, and the response says it wasn't recorded.
             await k.ActivateAsync(entry, ct);
-            var recorded = await TryAuditAsync(audit, Record(entry.Scope, entry.Target, caller.Actor, engaged: true, entry.Reason, clock, caller.Tenant), logs, ct);
-            return Results.Ok(new { entry.Scope, entry.Target, entry.Reason, entry.ActivatedBy, entry.ActivatedAt, auditId = recorded?.DecisionId });
+            var recorded = await TryAuditAsync(audit, Record(entry.Scope, entry.Target, caller.Actor, engaged: true, entry.Reason, clock, entry.Stops), logs, ct);
+            return Results.Ok(new { entry.Scope, entry.Target, entry.Tenant, entry.Reason, entry.ActivatedBy, entry.ActivatedAt, auditId = recorded?.DecisionId });
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
-        ks.MapDelete("/{scope}/{target}", async (KillSwitchScope scope, string target, string? reason, HttpContext http, IKillSwitch k,
+        // ?tenant= names another tenant's agent or tool switch (the deployment's operators only); by default, the caller's.
+        ks.MapDelete("/{scope}/{target}", async (KillSwitchScope scope, string target, string? reason, string? tenant, HttpContext http, IKillSwitch k,
             IAuditSink audit, Microsoft.Extensions.Options.IOptions<AdminOptions> o, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
         {
             var caller = AdminCaller.From(http.User);
             if (caller.NeedsStepUp(OperatorPolicy(o.Value), clock.GetUtcNow()) is { } challenge) return StepUp(http, challenge);
-            if (!(await k.ListAsync(ct)).Any(e => e.Scope == scope && e.Target == target)) return Results.NotFound();
+            var whose = caller.IsDeploymentOperator && !string.IsNullOrWhiteSpace(tenant) ? tenant.Trim() : caller.Tenant;
+            var entry = (await k.ListAsync(ct)).FirstOrDefault(e => e.Scope == scope && e.Target == target
+                && (scope is not (KillSwitchScope.Agent or KillSwitchScope.Tool) || (e.Tenant ?? Tenancy.Default) == whose));
+            if (entry is null || !caller.MaySee(entry)) return Results.NotFound();
+            if (!caller.MayOperate(entry)) return Results.Problem("Only the deployment's operators can release this switch.", statusCode: 403);
             // Turning traffic back on must be recorded first: no audit, no release.
-            var record = Record(scope, target, caller.Actor, engaged: false, string.IsNullOrWhiteSpace(reason) ? "not given" : reason.Trim(), clock, caller.Tenant);
+            var record = Record(scope, target, caller.Actor, engaged: false, string.IsNullOrWhiteSpace(reason) ? "not given" : reason.Trim(), clock, entry.Stops);
             try { await audit.AppendAsync(record, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logs.CreateLogger(typeof(AdminEndpoints)).LogError(ex, "Could not audit releasing {Scope} {Target}", scope, target);
                 return Results.Problem("The audit store is unavailable, so the switch stays engaged.", statusCode: 503);
             }
-            return await k.DeactivateAsync(scope, target, ct) ? Results.NoContent() : Results.NotFound();
+            return await k.DeactivateAsync(scope, target, whose, ct) ? Results.NoContent() : Results.NotFound();
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
     }
 
@@ -207,9 +229,9 @@ public static class AdminEndpoints
     }
 
     /// <summary>An operator action in the decision audit chain: Deny when it stops traffic, Permit when it lets it through again.</summary>
-    /// <summary>In the chain of the tenant it stops (P3.9): the deployment's for a global switch, else the operator's tenant's.</summary>
+    /// <summary>In the chain of the tenant it stops (P3.9, <see cref="KillSwitchEntry.Stops"/>): the deployment's for a global switch.</summary>
     internal static AuditRecord Record(KillSwitchScope scope, string target, string actor, bool engaged, string reason, TimeProvider clock,
-        string callerTenant = Tenancy.Default)
+        string stops = Tenancy.Default)
     {
         var args = new Dictionary<string, JsonElement>
         {
@@ -220,7 +242,7 @@ public static class AdminEndpoints
         {
             DecisionId = "adm_" + Guid.CreateVersion7().ToString("N"),
             Timestamp = clock.GetUtcNow(),
-            Tenant = scope switch { KillSwitchScope.Global => AdminCaller.DeploymentTenant, KillSwitchScope.Tenant => target, _ => callerTenant },
+            Tenant = stops,
             Subject = actor,
             Tool = AuditKinds.KillSwitchTool,
             Resource = $"{scope.ToString().ToLowerInvariant()}:{target}",

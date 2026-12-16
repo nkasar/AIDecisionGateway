@@ -34,6 +34,9 @@ public sealed record AmountStats(long Count, decimal Median, decimal P95, decima
 public sealed record AgentBaseline
 {
     public required string Agent { get; init; }
+
+    /// <summary>The agent's tenant (P3.9): two tenants' agents of the same name have their own baselines.</summary>
+    public string Tenant { get; init; } = Tenancy.Default;
     public required DateTimeOffset From { get; init; }
     public required DateTimeOffset To { get; init; }
     public long Calls { get; init; }

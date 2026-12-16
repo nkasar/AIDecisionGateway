@@ -17,14 +17,23 @@ public sealed class KillSwitchOptions
 
 internal static class KillSwitchKeys
 {
-    public static string Field(KillSwitchScope scope, string target) => $"{scope.ToString().ToLowerInvariant()}:{target}";
+    /// <summary>
+    /// Agent and tool switches are kept per tenant (P3.9): the default tenant's fields are those from before tenants
+    /// (<c>agent:{agent}</c>), another tenant's start with its <see cref="Tenancy.KeyPrefix"/>.
+    /// </summary>
+    public static string Field(KillSwitchScope scope, string target, string tenant = Tenancy.Default) =>
+        scope is KillSwitchScope.Agent or KillSwitchScope.Tool
+            ? $"{scope.ToString().ToLowerInvariant()}:{Tenancy.KeyPrefix(tenant)}{target}"
+            : $"{scope.ToString().ToLowerInvariant()}:{target}";
+
+    public static string Field(KillSwitchEntry e) => Field(e.Scope, e.Target, e.Tenant ?? Tenancy.Default);
 
     public static IEnumerable<string> Candidates(string tenant, string? agent, string tool)
     {
         yield return Field(KillSwitchScope.Global, "*");
         yield return Field(KillSwitchScope.Tenant, tenant);
-        if (agent is not null) yield return Field(KillSwitchScope.Agent, agent);
-        yield return Field(KillSwitchScope.Tool, tool);
+        if (agent is not null) yield return Field(KillSwitchScope.Agent, agent, tenant);
+        yield return Field(KillSwitchScope.Tool, tool, tenant);
     }
 }
 
@@ -42,12 +51,15 @@ public sealed class InMemoryKillSwitch : IKillSwitch
 
     public ValueTask ActivateAsync(KillSwitchEntry entry, CancellationToken ct = default)
     {
-        _entries[KillSwitchKeys.Field(entry.Scope, entry.Target)] = entry;
+        _entries[KillSwitchKeys.Field(entry)] = entry;
         return ValueTask.CompletedTask;
     }
 
+    public ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, string tenant, CancellationToken ct = default) =>
+        ValueTask.FromResult(_entries.TryRemove(KillSwitchKeys.Field(scope, target, tenant), out _));
+
     public ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, CancellationToken ct = default) =>
-        ValueTask.FromResult(_entries.TryRemove(KillSwitchKeys.Field(scope, target), out _));
+        DeactivateAsync(scope, target, Tenancy.Default, ct);
 
     public ValueTask<IReadOnlyList<KillSwitchEntry>> ListAsync(CancellationToken ct = default) =>
         ValueTask.FromResult<IReadOnlyList<KillSwitchEntry>>(_entries.Values.OrderBy(e => e.ActivatedAt).ToList());
@@ -80,14 +92,17 @@ public sealed class RedisKillSwitch(IConnectionMultiplexer redis, IOptions<KillS
 
     public async ValueTask ActivateAsync(KillSwitchEntry entry, CancellationToken ct = default)
     {
-        await redis.GetDatabase().HashSetAsync(HashKey, KillSwitchKeys.Field(entry.Scope, entry.Target), JsonSerializer.Serialize(entry, Json));
+        await redis.GetDatabase().HashSetAsync(HashKey, KillSwitchKeys.Field(entry), JsonSerializer.Serialize(entry, Json));
         await RefreshAsync();
         await AnnounceAsync();
     }
 
-    public async ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, CancellationToken ct = default)
+    public ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, CancellationToken ct = default) =>
+        DeactivateAsync(scope, target, Tenancy.Default, ct);
+
+    public async ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, string tenant, CancellationToken ct = default)
     {
-        var removed = await redis.GetDatabase().HashDeleteAsync(HashKey, KillSwitchKeys.Field(scope, target));
+        var removed = await redis.GetDatabase().HashDeleteAsync(HashKey, KillSwitchKeys.Field(scope, target, tenant));
         await RefreshAsync();
         await AnnounceAsync();
         return removed;

@@ -48,7 +48,7 @@ public sealed class RiskStage(IRiskCounters counters, RiskBaselines baselines, I
             catch (Exception ex) when (ex is not OperationCanceledException) { ctx.Run = new RunState(true, ["unknown (run ledger unavailable)"]); }
         }
 
-        var baseline = baselines.Get(agent);
+        var baseline = baselines.Get(ctx.Principal.TenantId, agent);
         ctx.Risk = Score(ctx, live, baseline, baselines.IsReady(baseline), o);
         metrics?.RiskScored(ctx.Risk, ctx.Tool, ctx.Agent);
         return StageResult.Ok(ctx.Risk.Signals.Count == 0
