@@ -30,7 +30,8 @@ app.MapPost("/ingest", async (HttpRequest request, SiemLedger ledger) =>
 {
     if (clock.GetUtcNow() < downUntil) return Results.StatusCode(503);
     var jws = (await new StreamReader(request.Body, Encoding.ASCII).ReadToEndAsync()).Trim();
-    var handler = new JsonWebTokenHandler();
+    // A batch of 200 decision records is about 600 KB of JWS, over the handler's 250 KB default; a real SIEM sets its own cap.
+    var handler = new JsonWebTokenHandler { MaximumTokenSizeInBytes = 16 * 1024 * 1024 };
     TokenValidationResult result = null!;
     foreach (var refresh in new[] { false, true }) // a new key: fetch the JWKS again once
     {

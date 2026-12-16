@@ -41,11 +41,19 @@ jobs:
         run: dotnet build tests/DecisionGateway.LoadTests -c Release
       - name: Start the stack (HA overlay)
         run: ./scripts/ci-up.sh
-      - name: Decisions (cached, uncached) and guardrails, as load-bot
+      - name: Decisions (cached, uncached), as load-bot
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
-          --load-bot --scenarios decide,uncached,guardrails,visible
+          --load-bot --scenarios decide,uncached,visible
           --rate "$RATE" --concurrency 16 --warmup 15 --duration "$DURATION" --out TestResults/load
+      # The guardrail SLO (p99 under 150 ms per provider) holds up to 10 scanned calls a second (docs/perf): at the
+      # decisions' rate the injection classifier saturates and the queue, not the scan, is what gets measured.
+      - name: Guardrails, as load-bot (10 scanned calls a second)
+        if: success() || failure()
+        run: >
+          dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
+          --load-bot --scenarios guardrails
+          --rate 10 --concurrency 4 --warmup 15 --duration "$DURATION" --out TestResults/load
       - name: The HTTP proxy path, as report-bot (held to 4 calls a second)
         if: success() || failure()
         run: >
