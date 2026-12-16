@@ -47,7 +47,7 @@ public sealed class OutputGuard(
         if (decision.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
             return new(409, Error: "not_permitted", Message: "That call was not permitted, so there is no result to check.");
 
-        var tool = await registry.GetToolAsync(decision.Tool, ct);
+        var tool = await registry.ForTenant(decision.Tenant).GetToolAsync(decision.Tool, ct);
         var uses = tool?.Guardrails?.Output ?? [];
         var redact = (decision.Obligations.FirstOrDefault(o => o.Type == OutputObligations.Redact)?.Value ?? "")
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.Ordinal);

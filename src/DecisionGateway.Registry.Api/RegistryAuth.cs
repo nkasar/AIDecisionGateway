@@ -14,7 +14,7 @@ namespace DecisionGateway.Registry.Api;
 /// and scope <c>registry.read</c>. They can only read.</item>
 /// </list>
 /// </summary>
-public static class RegistryAuth
+public static partial class RegistryAuth
 {
     public const string UserScheme = "user", ServiceScheme = "service";
     public const string Read = "registry.read", Edit = "registry.edit", Approve = "registry.approve";
@@ -62,6 +62,23 @@ public static class RegistryAuth
 
     private static bool HasScope(ClaimsPrincipal user, string scope) =>
         user.FindAll("scope").Any(s => s.Value.Split(' ').Contains(scope));
+
+    /// <summary>
+    /// The caller's tenant (P3.9): the token's <c>tid</c> claim, or the default tenant for tokens without one (people
+    /// signed in before tenants were configured in Keycloak). Never taken from the request.
+    /// </summary>
+    public static string Tenant(this ClaimsPrincipal user)
+    {
+        var tid = user.FindFirstValue("tid");
+        if (string.IsNullOrEmpty(tid)) return DecisionGateway.Abstractions.Tenancy.Default;
+        return TenantPattern().IsMatch(tid) ? tid : throw new Domain.RegistryException(403, "INVALID_TENANT", "The token's tenant is not valid.");
+    }
+
+    /// <summary>A person (Keycloak token with registry roles), as opposed to a gateway service.</summary>
+    public static bool IsPerson(this ClaimsPrincipal user) => user.FindAll("roles").Any(r => r.Value.StartsWith("registry.", StringComparison.Ordinal));
+
+    [System.Text.RegularExpressions.GeneratedRegex("^[a-z0-9][a-z0-9-]{1,62}$")]
+    private static partial System.Text.RegularExpressions.Regex TenantPattern();
 
     /// <summary>Who to record in versions and the change log: <c>user:alice</c>, or the service's subject.</summary>
     public static string Actor(this ClaimsPrincipal user) =>

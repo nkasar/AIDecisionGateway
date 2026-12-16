@@ -17,18 +17,19 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
 {
     public async Task<IReadOnlyList<string>> VisibleToolsAsync(GatewayPrincipal p, CancellationToken ct)
     {
+        var tenantRegistry = registry.ForTenant(p.TenantId);   // P3.9: the caller's tenant's agents and tools only
         if (p.PrimaryAgent is null) return [];
         var chain = p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent];
         foreach (var actor in chain)
-            if (await registry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct) is not { Status: LifecycleStatus.Approved }) return [];
-        var agent = (await registry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
+            if (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct) is not { Status: LifecycleStatus.Approved }) return [];
+        var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated) return [];
         // Revocations unreadable (P3.7): list as usual; each call is still decided, and tier 2+ calls fail closed.
         try { if (await PrincipalStage.RevokedAsync(revocations, p, ct) is not null) return []; }
         catch (Exception ex) when (ex is not OperationCanceledException) { }
 
         var candidates = new List<ToolDescriptor>();
-        foreach (var tool in await registry.ListToolsAsync(ct))
+        foreach (var tool in await tenantRegistry.ListToolsAsync(ct))
         {
             if (tool.Status != LifecycleStatus.Approved || agent.RiskTier < tool.RiskTier) continue;
             if (!tool.RequiredScopes.All(p.Scopes.Contains)) continue;

@@ -33,7 +33,7 @@ public static class RiskEndpoints
                 || AuditKinds.AgentOf(decision) != principal.PrimaryAgent
                 || decision.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
                 return Results.NotFound(new { error = "unknown_decision", error_description = "No permitted decision with this id for this agent." });
-            if (await registry.GetAgentAsync(GatewayPrincipal.IdOf(principal.PrimaryAgent!), ct) is not { } agent)
+            if (await registry.ForTenant(principal.TenantId).GetAgentAsync(GatewayPrincipal.IdOf(principal.PrimaryAgent!), ct) is not { } agent)
                 return Results.NotFound(new { error = "unknown_agent" });
 
             var detail = report.Status is { } s ? $"HTTP {s}" : report.Error is { Length: > 0 } e ? e[..Math.Min(e.Length, 200)] : null;

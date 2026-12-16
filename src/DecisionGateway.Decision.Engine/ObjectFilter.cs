@@ -122,13 +122,14 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
     /// <summary>Why the agent may not filter at all, as for a tool call: chain approved, not stopped, token not revoked.</summary>
     private async Task<Reason?> RefusedAsync(GatewayPrincipal p, string tool, CancellationToken ct)
     {
+        var tenantRegistry = registry.ForTenant(p.TenantId);   // P3.9
         foreach (var actor in p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent!])
         {
-            var a = await registry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct);
+            var a = await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct);
             if (a is null) return new Reason("PRINCIPAL.UNKNOWN_AGENT", $"{actor} is not registered.");
             if (a.Status != LifecycleStatus.Approved) return new Reason("PRINCIPAL.AGENT_NOT_APPROVED", $"{actor} is {a.Status}.");
         }
-        var agent = (await registry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent!), ct))!;
+        var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent!), ct))!;
         if (await killSwitch.FindActiveAsync(p.TenantId, agent.Id, tool, ct) is { } ks)
             return new Reason($"KILLSWITCH.{ks.Scope.ToString().ToUpperInvariant()}", $"Kill switch active for {ks.Scope} '{ks.Target}': {ks.Reason}");
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)

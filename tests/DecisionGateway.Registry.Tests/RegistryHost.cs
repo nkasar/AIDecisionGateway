@@ -57,22 +57,29 @@ public sealed class RegistryHost : IAsyncLifetime
     });
 
     /// <summary>A person signed in through Keycloak, e.g. <c>User("alice", "registry.editor", "registry.approver")</c>.</summary>
-    public HttpClient User(string name, params string[] roles) => Client(Sign(new Dictionary<string, object>
+    public HttpClient User(string name, params string[] roles) => UserOf(App, name, null, roles);
+
+    /// <summary>A person of <paramref name="tenant"/> (the token's <c>tid</c>; none: the default tenant), on <paramref name="app"/>.</summary>
+    public HttpClient UserOf(WebApplicationFactory<Program> app, string name, string? tenant, params string[] roles)
     {
-        ["sub"] = Guid.NewGuid().ToString(), ["preferred_username"] = name, ["roles"] = roles
-    }, UserIssuer, "registry-api", "JWT"));
+        var claims = new Dictionary<string, object> { ["sub"] = Guid.NewGuid().ToString(), ["preferred_username"] = name, ["roles"] = roles };
+        if (tenant is not null) claims["tid"] = tenant;
+        return Client(Sign(claims, UserIssuer, "registry-api", "JWT"), app);
+    }
 
     /// <summary>A gateway service with a Gateway STS token for the registry.</summary>
-    public HttpClient Service(string scope = "registry.read") => Client(Sign(new Dictionary<string, object>
+    public HttpClient Service(string scope = "registry.read") => ServiceOf(App, scope);
+
+    public HttpClient ServiceOf(WebApplicationFactory<Program> app, string scope = "registry.read") => Client(Sign(new Dictionary<string, object>
     {
-        ["sub"] = "service:pdp", ["client_id"] = "pdp", ["scope"] = scope
-    }, StsIssuer, "registry", "at+jwt"));
+        ["sub"] = "service:pdp", ["client_id"] = "pdp", ["scope"] = scope, ["tid"] = "contoso"
+    }, StsIssuer, "registry", "at+jwt"), app);
 
     public HttpClient Anonymous() => App.CreateClient();
 
-    private HttpClient Client(string token)
+    private static HttpClient Client(string token, WebApplicationFactory<Program> app)
     {
-        var c = App.CreateClient();
+        var c = app.CreateClient();
         c.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return c;
     }

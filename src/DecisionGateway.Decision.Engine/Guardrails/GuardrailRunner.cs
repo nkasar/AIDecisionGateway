@@ -36,7 +36,7 @@ public sealed class GuardrailRunner(IEnumerable<IGuardrailProvider> providers, I
         if (!_providers.TryGetValue(use.Provider, out var provider) || !provider.Phases.HasFlag(phase))
             return Trace(null, error: "unavailable");
 
-        var input = new GuardrailInput(tool.Id, tool.RiskTier, phase, content, use, arguments);
+        var input = new GuardrailInput(tool.Id, tool.RiskTier, phase, content, use, arguments, tool.Tenant);
         var timeout = TimeSpan.FromMilliseconds(use.TimeoutMs ??
             (phase == GuardrailPhase.Output ? GuardrailProviders.DefaultOutputTimeoutMs : GuardrailProviders.DefaultTimeoutMs));
 

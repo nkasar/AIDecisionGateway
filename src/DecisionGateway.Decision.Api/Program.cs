@@ -205,8 +205,11 @@ app.MapGet("/v1/whoami", (ClaimsPrincipal user) => Results.Ok(PrincipalFactory.F
     .RequireAuthorization();
 
 // ---- Registry (read-only view of what this decision service is using; changes go through the registry service) ----
-app.MapGet("/v1/registry/agents", async (IRegistry r, CancellationToken ct) => Results.Ok(await r.ListAgentsAsync(ct))).RequireAuthorization();
-app.MapGet("/v1/registry/tools", async (IRegistry r, CancellationToken ct) => Results.Ok(await r.ListToolsAsync(ct))).RequireAuthorization();
+// P3.9: the caller's tenant's part only.
+app.MapGet("/v1/registry/agents", async (IRegistry r, ClaimsPrincipal user, CancellationToken ct) =>
+    Results.Ok(await r.ForTenant(PrincipalFactory.TenantOf(user)).ListAgentsAsync(ct))).RequireAuthorization();
+app.MapGet("/v1/registry/tools", async (IRegistry r, ClaimsPrincipal user, CancellationToken ct) =>
+    Results.Ok(await r.ForTenant(PrincipalFactory.TenantOf(user)).ListToolsAsync(ct))).RequireAuthorization();
 app.MapGet("/v1/registry/revision", (IRegistryChangeFeed f) => Results.Ok(new { f.Revision, f.IsLoaded })).RequireAuthorization();
 
 // ---- Audit search, decision detail and kill switch (P2.5) ----

@@ -19,7 +19,7 @@ public static class PrincipalFactory
         return new GatewayPrincipal(
             Subject: sub,
             Actors: ParseActorChain(user.FindFirstValue("act")),
-            TenantId: user.FindFirstValue("tid") ?? "default",
+            TenantId: TenantOf(user),
             Scopes: scopes,
             TaskId: user.FindFirstValue("task_id"),
             Groups: GroupsOf(user),
@@ -28,6 +28,12 @@ public static class PrincipalFactory
             IssuedAt: long.TryParse(user.FindFirstValue("iat"), out var iat) ? DateTimeOffset.FromUnixTimeSeconds(iat) : null,
             DpopThumbprint: ThumbprintOf(user.FindFirstValue("cnf")));
     }
+
+    /// <summary>
+    /// The token's tenant (<c>tid</c>, P3.9), never the request's. Gateway STS tokens always carry one; Keycloak tokens
+    /// of people (admins) without one are the default tenant's.
+    /// </summary>
+    public static string TenantOf(ClaimsPrincipal user) => user.FindFirstValue("tid") is { Length: > 0 } tid ? tid : Tenancy.Default;
 
     /// <summary>The <c>cnf.jkt</c> of a DPoP-bound token (RFC 9449), from the <c>cnf</c> claim's JSON.</summary>
     public static string? ThumbprintOf(string? cnf)

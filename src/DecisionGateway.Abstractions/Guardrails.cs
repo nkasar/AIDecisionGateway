@@ -120,9 +120,13 @@ public sealed record GuardrailInput(
     GuardrailPhase Phase,
     IReadOnlyDictionary<string, JsonElement> Content,
     GuardrailUse Use,
-    IReadOnlyDictionary<string, JsonElement>? Arguments = null)
+    IReadOnlyDictionary<string, JsonElement>? Arguments = null,
+    string? Tenant = null)
 {
     public IReadOnlyDictionary<string, JsonElement> AllArguments => Arguments ?? Content;
+
+    /// <summary>Whose registry the guardrail reads (domain lists, P3.9): the tool's tenant.</summary>
+    public string TenantOrDefault => Tenant ?? Tenancy.Default;
 
     /// <summary>A setting from <see cref="GuardrailUse.Settings"/>, or undefined.</summary>
     public JsonElement Setting(string name) =>

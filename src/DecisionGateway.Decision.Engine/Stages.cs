@@ -31,7 +31,7 @@ public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
 
     public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
     {
-        var tool = await registry.GetToolAsync(ctx.Request.Tool, ct);
+        var tool = await registry.ForTenant(ctx.Principal.TenantId).GetToolAsync(ctx.Request.Tool, ct);
         if (tool is null) return StageResult.Deny("REQUEST.UNKNOWN_TOOL", $"Tool '{ctx.Request.Tool}' is not registered.");
         if (tool.Status != LifecycleStatus.Approved) return StageResult.Deny("REQUEST.TOOL_NOT_APPROVED", $"Tool '{tool.Id}' is {tool.Status}.");
 
@@ -67,18 +67,19 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
     public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
     {
         var p = ctx.Principal;
+        var tenantRegistry = registry.ForTenant(p.TenantId);   // P3.9: the caller's tenant's agents only
         if (p.PrimaryAgent is null)
             return StageResult.Deny("PRINCIPAL.NO_AGENT", "Requests must come from an agent; a plain user token is not accepted.");
 
         // Every agent in the chain must be registered and approved.
         foreach (var actor in p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent])
         {
-            var a = await registry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct);
+            var a = await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct);
             if (a is null) return StageResult.Deny("PRINCIPAL.UNKNOWN_AGENT", $"{actor} is not registered.");
             if (a.Status != LifecycleStatus.Approved) return StageResult.Deny("PRINCIPAL.AGENT_NOT_APPROVED", $"{actor} is {a.Status}.");
         }
 
-        var agent = (await registry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
+        var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
         ctx.Agent = agent;
         var tool = ctx.Tool!;
 

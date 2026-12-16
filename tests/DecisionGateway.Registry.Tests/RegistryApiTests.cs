@@ -305,6 +305,43 @@ public sealed class RegistryApiTests(RegistryHost host)
         Assert.Equal(3, verify.BrokenAt);
     }
 
+    [Fact]
+    public async Task Each_tenant_sees_and_changes_only_its_own_registry()
+    {
+        var db = new NpgsqlConnectionStringBuilder(host.ConnectionString) { Database = "tenantdb" }.ConnectionString;
+        await using var app = host.CreateApp(db);
+        _ = app.Server; // creates tenantdb and seeds the default tenant (contoso)
+        var erin = host.UserOf(app, "erin", "fabrikam", Approver);
+        var alice = host.UserOf(app, "alice", null, Approver);   // no tid: the default tenant
+
+        // fabrikam starts empty: contoso's agents and tools are not there, by list or by name.
+        Assert.Empty((await Json(await erin.GetAsync("/v1/agents", Ct))).EnumerateArray());
+        Assert.Equal(HttpStatusCode.NotFound, (await erin.GetAsync("/v1/agents/invoice-assistant", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await erin.GetAsync("/v1/tools/kb.search", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await erin.PostAsJsonAsync("/v1/grants", new { agentId = "invoice-assistant", toolId = "kb.search" }, Ct)).StatusCode);
+
+        // fabrikam's own report-bot: the same name as contoso's, its own row.
+        Assert.Equal(HttpStatusCode.Created, (await erin.PostAsJsonAsync("/v1/agents",
+            new { id = "report-bot", description = "fabrikam's", owner = "group:fab-data", autonomy = "Autonomous", riskTier = 1 }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await erin.PostAsJsonAsync("/v1/tools", Tool("ledger.read", 1), Ct)).StatusCode);
+        Assert.Equal("group:fab-data", (await Json(await erin.GetAsync("/v1/agents/report-bot", Ct))).GetProperty("owner").GetString());
+        Assert.NotEqual("group:fab-data", (await Json(await alice.GetAsync("/v1/agents/report-bot", Ct))).GetProperty("owner").GetString());
+        Assert.Equal(HttpStatusCode.NotFound, (await alice.GetAsync("/v1/tools/ledger.read", Ct)).StatusCode);
+
+        // People get their tenant's snapshot; gateway services get every tenant's, each entry naming its tenant.
+        var mine = await Json(await erin.GetAsync("/v1/snapshot", Ct));
+        Assert.Equal(["report-bot"], mine.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("id").GetString()!));
+        var all = await Json(await host.ServiceOf(app).GetAsync("/v1/snapshot", Ct));
+        Assert.Equal(["contoso", "fabrikam"], all.GetProperty("agents").EnumerateArray()
+            .Where(a => a.GetProperty("id").GetString() == "report-bot").Select(a => a.GetProperty("tenant").GetString()!).Order());
+
+        // One change log across tenants, still verifiable; each tenant reads its own entries.
+        Assert.True((await Json(await alice.GetAsync("/v1/events:verify", Ct))).GetProperty("valid").GetBoolean());
+        Assert.All((await Json(await erin.GetAsync("/v1/events", Ct))).EnumerateArray(),
+            e => Assert.Equal("fabrikam", e.GetProperty("tenant").GetString()));
+    }
+
     // ---- helpers ----
 
     private sealed record ToolBody(string Id, string Owner, int RiskTier, string SideEffect, object Http, string Enforcement = "Enforce", string Description = "test tool", object? Guardrails = null);

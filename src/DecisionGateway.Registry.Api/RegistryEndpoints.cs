@@ -20,12 +20,20 @@ public static class RegistryEndpoints
     public static void MapRegistryEndpoints(this IEndpointRouteBuilder app)
     {
         var v1 = app.MapGroup("/v1");
+        // P3.9: every request sees and changes its own tenant's registry only. Runs after authorization (the user is
+        // known) and before the handler queries anything; the query filters read the scope at query time.
+        v1.AddEndpointFilter(async (ctx, next) =>
+        {
+            ctx.HttpContext.RequestServices.GetRequiredService<TenantScope>().Use(ctx.HttpContext.User.Tenant());
+            return await next(ctx);
+        });
 
         // ---- Snapshot for gateway services (ETag / If-None-Match) ----
         // ?wait=N (P3.7, at most 30 s): with If-None-Match, hold the request until the snapshot changes or N seconds
         // pass (then 304). Clients ask again at once, so a change reaches every gateway service within milliseconds.
+        // Gateway services get every tenant's registry, each entry naming its tenant; people get their own tenant's.
         v1.MapGet("/snapshot", async (HttpContext http, SnapshotCache cache, RegistryService registry, RegistryChangeSignal changes,
-            TimeProvider clock, int? wait, CancellationToken ct) =>
+            TimeProvider clock, int? wait, ClaimsPrincipal user, CancellationToken ct) =>
         {
             var deadline = clock.GetUtcNow() + TimeSpan.FromSeconds(Math.Clamp(wait ?? 0, 0, MaxWaitSeconds));
             http.Response.Headers["Registry-Wait"] = MaxWaitSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -35,7 +43,7 @@ public static class RegistryEndpoints
                 var snapshot = await cache.GetAsync(registry, ct);
                 var etag = $"\"{snapshot.Revision}\"";
                 var unchanged = http.Request.Headers.IfNoneMatch.Any(v => v is not null && v.Split(',').Select(x => x.Trim()).Contains(etag));
-                if (!unchanged) { http.Response.Headers.ETag = etag; return Results.Ok(snapshot); }
+                if (!unchanged) { http.Response.Headers.ETag = etag; return Results.Ok(user.IsPerson() ? OneTenant(snapshot, user.Tenant()) : snapshot); }
                 var now = clock.GetUtcNow();
                 var until = cache.NextExpiry is { } expiry && expiry < deadline ? expiry : deadline;
                 if (until <= now) { http.Response.Headers.ETag = etag; return Results.StatusCode(StatusCodes.Status304NotModified); }
@@ -133,6 +141,14 @@ public static class RegistryEndpoints
             roles = user.FindAll("roles").Select(c => c.Value).Where(r => r.StartsWith("registry.")).Distinct()
         }).RequireAuthorization(RegistryAuth.Read);
     }
+
+    /// <summary>One tenant's part of the all-tenant snapshot, without the tenant names (the same revision).</summary>
+    private static RegistrySnapshot OneTenant(RegistrySnapshot s, string tenant) => s with
+    {
+        Agents = [.. s.Agents.Where(a => a.Tenant == tenant).Select(a => a with { Tenant = null })],
+        Tools = [.. s.Tools.Where(t => t.Tenant == tenant).Select(t => t with { Tenant = null })],
+        DomainLists = s.DomainLists is null ? null : [.. s.DomainLists.Where(l => l.Tenant == tenant).Select(l => l with { Tenant = null })]
+    };
 
     private static IResult Versioned<T>(HttpContext http, T value, Func<T, int> version)
     {

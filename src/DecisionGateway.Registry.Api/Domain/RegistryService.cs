@@ -68,7 +68,8 @@ public sealed record ChainVerification(bool Valid, long Events, long? BrokenAt, 
 /// (registry writes are rare, and serialising them keeps the change log's hash chain linear), appends to the
 /// change log, and validates the resulting registry as a whole before committing.
 /// </summary>
-public sealed partial class RegistryService(RegistryDbContext db, TimeProvider clock, IOptions<RegistryServiceOptions> options, PolicyModel model, RegistryChangeSignal? changes = null)
+public sealed partial class RegistryService(RegistryDbContext db, TimeProvider clock, IOptions<RegistryServiceOptions> options, PolicyModel model,
+    RegistryChangeSignal? changes = null, TenantScope? scope = null)
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -81,6 +82,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
 
     private string _lastHash = "";
     private readonly RegistryServiceOptions _o = options.Value;
+    private readonly TenantScope _scope = scope ?? new TenantScope();
 
     // ------------------------------------------------------------------ reads
 
@@ -147,7 +149,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         var prev = "";
         long count = 0;
-        await foreach (var e in db.Events.AsNoTracking().OrderBy(e => e.Revision).AsAsyncEnumerable().WithCancellation(ct))
+        await foreach (var e in db.Events.IgnoreQueryFilters().AsNoTracking().OrderBy(e => e.Revision).AsAsyncEnumerable().WithCancellation(ct))
         {
             count++;
             if (e.PrevHash != prev) return new(false, count, e.Revision, "prev_hash does not match the previous entry");
@@ -157,24 +159,35 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         return new(true, count, null, null);
     }
 
-    /// <summary>Everything enforcement needs; <see cref="RegistrySnapshot.Revision"/> is a hash of the content.</summary>
-    public async Task<(RegistrySnapshot Snapshot, DateTimeOffset? NextExpiry)> BuildSnapshotAsync(CancellationToken ct)
+    /// <summary>
+    /// Everything enforcement needs; <see cref="RegistrySnapshot.Revision"/> is a hash of the content. One tenant's
+    /// registry, or with <paramref name="allTenants"/> every tenant's, each entry naming its tenant (P3.9).
+    /// </summary>
+    public async Task<(RegistrySnapshot Snapshot, DateTimeOffset? NextExpiry)> BuildSnapshotAsync(CancellationToken ct, bool allTenants = false)
     {
         var now = clock.GetUtcNow();
-        var agents = await db.Agents.AsNoTracking().OrderBy(a => a.Id).ToListAsync(ct);
-        var tools = await db.Tools.AsNoTracking().OrderBy(t => t.Id).ToListAsync(ct);
-        var approved = await db.Grants.AsNoTracking().Where(g => g.Status == GrantStatus.Approved).ToListAsync(ct);
-        var usable = tools.Where(t => t.Status != LifecycleStatus.Retired).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
-        var live = approved.Where(g => (g.ExpiresAt is null || g.ExpiresAt > now) && usable.Contains(g.ToolId)).ToList();
+        var agentRows = allTenants ? db.Agents.IgnoreQueryFilters() : db.Agents;
+        var toolRows = allTenants ? db.Tools.IgnoreQueryFilters() : db.Tools;
+        var grantRows = allTenants ? db.Grants.IgnoreQueryFilters() : db.Grants;
+        var listRows = allTenants ? db.DomainLists.IgnoreQueryFilters() : db.DomainLists;
+        var agents = await agentRows.AsNoTracking().OrderBy(a => a.Tenant).ThenBy(a => a.Id).ToListAsync(ct);
+        var tools = await toolRows.AsNoTracking().OrderBy(t => t.Tenant).ThenBy(t => t.Id).ToListAsync(ct);
+        var approved = await grantRows.AsNoTracking().Where(g => g.Status == GrantStatus.Approved).ToListAsync(ct);
+        var usable = tools.Where(t => t.Status != LifecycleStatus.Retired).Select(t => (t.Tenant, t.Id)).ToHashSet();
+        var live = approved.Where(g => (g.ExpiresAt is null || g.ExpiresAt > now) && usable.Contains((g.Tenant, g.ToolId))).ToList();
+        // Entries name their tenant only when the snapshot spans tenants (revisions of one tenant stay as they were).
+        string? TenantOf(string t) => allTenants ? t : null;
 
         var agentDescriptors = agents.Select(a => new AgentDescriptor
         {
             Id = a.Id, Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier,
             Status = a.Status, Enforcement = a.Enforcement, Limits = LimitsOf(a), MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop,
-            Tools = live.Where(g => g.AgentId == a.Id).Select(g => g.ToolId).Order(StringComparer.Ordinal).ToArray()
+            Tools = live.Where(g => g.Tenant == a.Tenant && g.AgentId == a.Id).Select(g => g.ToolId).Order(StringComparer.Ordinal).ToArray(),
+            Tenant = TenantOf(a.Tenant)
         }).ToList();
-        var toolDescriptors = tools.Select(ToDescriptor).ToList();
-        var domainLists = (await db.DomainLists.AsNoTracking().OrderBy(l => l.Id).ToListAsync(ct)).Select(ToDomainList).ToList();
+        var toolDescriptors = tools.Select(t => ToDescriptor(t) with { Tenant = TenantOf(t.Tenant) }).ToList();
+        var domainLists = (await listRows.AsNoTracking().OrderBy(l => l.Tenant).ThenBy(l => l.Id).ToListAsync(ct))
+            .Select(l => ToDomainList(l) with { Tenant = TenantOf(l.Tenant) }).ToList();
 
         var body = JsonSerializer.SerializeToUtf8Bytes(domainLists.Count == 0
             ? new { agentDescriptors, toolDescriptors }                 // revisions from before P3.2 stay the same
@@ -185,7 +198,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     }
 
     /// <summary>Latest change log revision (0 when empty): cheap check before rebuilding the snapshot.</summary>
-    public async Task<long> MaxRevisionAsync(CancellationToken ct) => await db.Events.MaxAsync(e => (long?)e.Revision, ct) ?? 0;
+    public async Task<long> MaxRevisionAsync(CancellationToken ct) => await db.Events.IgnoreQueryFilters().MaxAsync(e => (long?)e.Revision, ct) ?? 0;
 
     public async Task<bool> IsEmptyAsync(CancellationToken ct) => !await db.Agents.AnyAsync(ct) && !await db.Tools.AnyAsync(ct);
 
@@ -439,7 +452,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
             db.ChangeTracker.Clear();
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({WriteLockKey})", ct);
-            _lastHash = await db.Events.OrderByDescending(e => e.Revision).Select(e => e.Hash).FirstOrDefaultAsync(ct) ?? "";
+            _lastHash = await db.Events.IgnoreQueryFilters().OrderByDescending(e => e.Revision).Select(e => e.Hash).FirstOrDefaultAsync(ct) ?? "";
             var k = await write();
             await db.SaveChangesAsync(ct);
 
@@ -624,7 +637,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         var e = new EventRow
         {
-            At = Now(), Actor = actor, Action = action, EntityType = type, EntityId = id, Version = version, Reason = reason,
+            Tenant = _scope.Tenant, At = Now(), Actor = actor, Action = action, EntityType = type, EntityId = id, Version = version, Reason = reason,
             Details = details is null ? null : JsonSerializer.Serialize(details, Json), PrevHash = _lastHash
         };
         e.Hash = Hash(e);
@@ -633,9 +646,13 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Covers every field. The tenant joins the hashed text when it is not the default one, so entries written before
+    /// P3.9 (all the default tenant's) still verify.
+    /// </summary>
     private static string Hash(EventRow e) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n',
         e.PrevHash, e.At.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ"), e.Actor, e.Action, e.EntityType, e.EntityId,
-        e.Version?.ToString() ?? "", e.Reason ?? "", e.Details ?? ""))));
+        e.Version?.ToString() ?? "", e.Reason ?? "", e.Details ?? "") + (e.Tenant is "" or Tenancy.Default ? "" : "\n" + e.Tenant))));
 
     /// <summary>UTC, truncated to the microseconds PostgreSQL stores, so hashes survive the round trip.</summary>
     private DateTimeOffset Now()
@@ -648,7 +665,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
 
     private static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Json);
 
-    private static ToolDescriptor Normalize(ToolDescriptor t) => t with { Status = LifecycleStatus.Draft };
+    private static ToolDescriptor Normalize(ToolDescriptor t) => t with { Status = LifecycleStatus.Draft, Tenant = null };
 
     private static void Apply(AgentRow row, AgentSpec spec)
     {

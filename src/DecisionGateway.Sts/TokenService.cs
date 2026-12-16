@@ -82,7 +82,7 @@ public sealed partial class TokenService
         }
         if (_feed is { IsLoaded: false })
             throw new TokenError("temporarily_unavailable", "The agent registry is not available yet; try again shortly.");
-        var agent = await _registry.GetAgentAsync(agentId, ct);
+        var agent = await _registry.ForTenant(TenantOf(client)).GetAgentAsync(agentId, ct);   // P3.9: in the client's tenant
         if (agent is { Status: LifecycleStatus.Approved })
         {
             if (dpopThumbprint is null && Dpop.RequiredFor(agent))

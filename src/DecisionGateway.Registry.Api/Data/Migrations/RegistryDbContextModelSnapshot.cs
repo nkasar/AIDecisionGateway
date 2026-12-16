@@ -24,6 +24,10 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
 
             modelBuilder.Entity("DecisionGateway.Registry.Api.Data.AgentRow", b =>
                 {
+                    b.Property<string>("Tenant")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
                     b.Property<string>("Id")
                         .HasColumnType("text");
 
@@ -71,13 +75,17 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
-                    b.HasKey("Id");
+                    b.HasKey("Tenant", "Id");
 
                     b.ToTable("agents", (string)null);
                 });
 
             modelBuilder.Entity("DecisionGateway.Registry.Api.Data.DomainListRow", b =>
                 {
+                    b.Property<string>("Tenant")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
                     b.Property<string>("Id")
                         .HasColumnType("text");
 
@@ -99,7 +107,7 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
-                    b.HasKey("Id");
+                    b.HasKey("Tenant", "Id");
 
                     b.ToTable("domain_lists", (string)null);
                 });
@@ -145,12 +153,17 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                     b.Property<string>("Reason")
                         .HasColumnType("text");
 
+                    b.Property<string>("Tenant")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
                     b.Property<int?>("Version")
                         .HasColumnType("integer");
 
                     b.HasKey("Revision");
 
-                    b.HasIndex("EntityType", "EntityId");
+                    b.HasIndex("Tenant", "EntityType", "EntityId");
 
                     b.ToTable("events", (string)null);
                 });
@@ -191,13 +204,18 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("Tenant")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
                     b.Property<string>("ToolId")
                         .IsRequired()
                         .HasColumnType("text");
 
                     b.HasKey("Id");
 
-                    b.HasIndex("AgentId", "ToolId")
+                    b.HasIndex("Tenant", "AgentId", "ToolId")
                         .IsUnique()
                         .HasDatabaseName("ux_grants_live")
                         .HasFilter("\"Status\" IN ('Requested', 'Approved')");
@@ -207,6 +225,10 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
 
             modelBuilder.Entity("DecisionGateway.Registry.Api.Data.ToolRow", b =>
                 {
+                    b.Property<string>("Tenant")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
                     b.Property<string>("Id")
                         .HasColumnType("text");
 
@@ -246,13 +268,17 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
-                    b.HasKey("Id");
+                    b.HasKey("Tenant", "Id");
 
                     b.ToTable("tools", (string)null);
                 });
 
             modelBuilder.Entity("DecisionGateway.Registry.Api.Data.VersionRow", b =>
                 {
+                    b.Property<string>("Tenant")
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
                     b.Property<string>("EntityType")
                         .HasColumnType("text");
 
@@ -283,7 +309,7 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
-                    b.HasKey("EntityType", "EntityId", "Version");
+                    b.HasKey("Tenant", "EntityType", "EntityId", "Version");
 
                     b.ToTable("versions", (string)null);
                 });

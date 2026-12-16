@@ -34,7 +34,7 @@ public static partial class ConsentEndpoints
             {
                 user,
                 consents = await store.ListAsync(user, null, clock.GetUtcNow(), ct),
-                agents = await ConsentableAsync(registry, ct)
+                agents = await ConsentableAsync(registry.ForTenant(PrincipalFactory.TenantOf(http.User)), ct)
             });
         });
 
@@ -43,7 +43,7 @@ public static partial class ConsentEndpoints
         {
             var caller = AdminCaller.From(http.User);
             var now = clock.GetUtcNow();
-            var agents = await ConsentableAsync(registry, ct);
+            var agents = await ConsentableAsync(registry.ForTenant(PrincipalFactory.TenantOf(http.User)), ct);
             if (agents.FirstOrDefault(a => a.Id == body.Agent) is not { } agent)
                 return Problem(400, "CONSENT.UNKNOWN_AGENT", $"{body.Agent} is not an approved agent that acts for users.");
             var tools = (body.Tools ?? []).Distinct(StringComparer.Ordinal).ToList();

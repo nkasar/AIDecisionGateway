@@ -33,18 +33,21 @@ public sealed class JsonFileRegistry : IRegistry, IRegistryChangeFeed
     public bool IsLoaded => true;
     public event Action<string>? Changed { add { } remove { } }
 
+    /// <summary>The manifest files are the default tenant's registry; any other tenant's is empty (P3.9).</summary>
+    public IRegistry ForTenant(string tenant) => new TenantRegistry(_ => ValueTask.FromResult(_index), tenant);
+
     public ValueTask<AgentDescriptor?> GetAgentAsync(string agentId, CancellationToken ct = default) =>
-        ValueTask.FromResult(_index.Agents.GetValueOrDefault(agentId));
+        ValueTask.FromResult(_index.For(Tenancy.Default).Agents.GetValueOrDefault(agentId));
 
     public ValueTask<ToolDescriptor?> GetToolAsync(string toolId, CancellationToken ct = default) =>
-        ValueTask.FromResult(_index.Tools.GetValueOrDefault(toolId));
+        ValueTask.FromResult(_index.For(Tenancy.Default).Tools.GetValueOrDefault(toolId));
 
-    public ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.AgentList);
+    public ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.For(Tenancy.Default).AgentList);
 
-    public ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.ToolList);
+    public ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default) => ValueTask.FromResult(_index.For(Tenancy.Default).ToolList);
 
     public ValueTask<DomainList?> GetDomainListAsync(string name, CancellationToken ct = default) =>
-        ValueTask.FromResult(_index.DomainLists.GetValueOrDefault(name));
+        ValueTask.FromResult(_index.For(Tenancy.Default).DomainLists.GetValueOrDefault(name));
 
     public static string Resolve(string contentRoot, string path) =>
         Path.IsPathRooted(path) ? path

@@ -53,6 +53,12 @@ public sealed record AgentDescriptor
     /// denies calls made with one. Unset: required from risk tier 2 (<see cref="Dpop.RequiredFor"/>).
     /// </summary>
     public bool? RequireDpop { get; init; }
+
+    /// <summary>
+    /// The tenant it belongs to (P3.9), set only in the registry snapshot; manifests never carry it: the tenant comes
+    /// from whoever applies them.
+    /// </summary>
+    public string? Tenant { get; init; }
 }
 
 /// <summary>Maps tool arguments to the FGA object the call acts on.</summary>
@@ -162,10 +168,28 @@ public sealed record ToolDescriptor
 
     /// <summary>The tool can send data outside the company, such as email to any address (P3.3 policies).</summary>
     public bool ExternalEgress { get; init; }
+
+    /// <summary>
+    /// The tenant it belongs to (P3.9), set only in the registry snapshot; manifests never carry it: the tenant comes
+    /// from whoever applies them.
+    /// </summary>
+    public string? Tenant { get; init; }
+}
+
+/// <summary>The tenant of users, agents and data that name none (P3.9, ADR 0014): the deployment's first tenant.</summary>
+public static class Tenancy
+{
+    public const string Default = "contoso";
 }
 
 public interface IRegistry
 {
+    /// <summary>
+    /// The registry as one tenant sees it (P3.9): agents, tools and domain lists of that tenant only. A registry that
+    /// holds one tenant returns itself. Without it, lookups see the <see cref="Tenancy.Default"/> tenant.
+    /// </summary>
+    IRegistry ForTenant(string tenant) => this;
+
     ValueTask<AgentDescriptor?> GetAgentAsync(string agentId, CancellationToken ct = default);
     ValueTask<ToolDescriptor?> GetToolAsync(string toolId, CancellationToken ct = default);
     ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default);
@@ -186,6 +210,12 @@ public sealed record DomainList
 
     /// <summary>Domains; each also covers its subdomains (<c>contoso.com</c> covers <c>mail.contoso.com</c>).</summary>
     public string[] Domains { get; init; } = [];
+
+    /// <summary>
+    /// The tenant it belongs to (P3.9), set only in the registry snapshot; manifests never carry it: the tenant comes
+    /// from whoever applies them.
+    /// </summary>
+    public string? Tenant { get; init; }
 
     /// <summary>Whether the host (or the domain of an email address) is on the list.</summary>
     public bool Contains(string hostOrAddress)

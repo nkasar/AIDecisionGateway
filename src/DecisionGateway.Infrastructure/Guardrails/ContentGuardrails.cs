@@ -184,7 +184,7 @@ public sealed class PiiGuardrail(HttpClient http, IRegistry registry) : IGuardra
     {
         if (input.Setting("recipients") is not { ValueKind: JsonValueKind.String } r || input.Setting("internal") is not { ValueKind: JsonValueKind.String } l)
             return false;
-        var list = await registry.GetDomainListAsync(l.GetString()!, ct)
+        var list = await registry.ForTenant(input.TenantOrDefault).GetDomainListAsync(l.GetString()!, ct)
                    ?? throw new InvalidOperationException($"Tool {input.Tool}: domain list '{l.GetString()}' is not in the registry.");
         if (!input.AllArguments.TryGetValue(r.GetString()!, out var value) || value.ValueKind != JsonValueKind.String) return false;
         var text = value.GetString()!;

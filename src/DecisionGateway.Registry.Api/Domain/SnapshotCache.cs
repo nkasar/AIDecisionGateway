@@ -3,7 +3,7 @@ using DecisionGateway.Abstractions;
 namespace DecisionGateway.Registry.Api.Domain;
 
 /// <summary>
-/// The last built snapshot, reused while the change log has no new entries and no grant has expired since. A poll
+/// The last built snapshot of every tenant (P3.9), reused while the change log has no new entries and no grant has expired since. A poll
 /// from an enforcement point then costs one indexed <c>max(revision)</c> query.
 /// </summary>
 public sealed class SnapshotCache(TimeProvider clock)
@@ -20,7 +20,7 @@ public sealed class SnapshotCache(TimeProvider clock)
         try
         {
             if (Fresh(_entry, revision) is { } again) return again;
-            var (snapshot, nextExpiry) = await registry.BuildSnapshotAsync(ct);
+            var (snapshot, nextExpiry) = await registry.BuildSnapshotAsync(ct, allTenants: true);
             _entry = new Entry(revision, nextExpiry, snapshot);
             return snapshot;
         }

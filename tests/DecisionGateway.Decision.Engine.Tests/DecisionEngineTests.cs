@@ -150,6 +150,16 @@ public sealed class DecisionEngineTests
     }
 
     [Fact]
+    public async Task An_agent_of_another_tenant_is_unknown_even_with_the_same_name()
+    {
+        // P3.9: the registry is looked up in the token's tenant. contoso's invoice-assistant is not fabrikam's.
+        var fabrikam = Delegated("alice", "invoice-assistant", "invoices.read") with { TenantId = "fabrikam" };
+        var r = await new TestHarness().Engine.DecideAsync(Call("invoices.get", new { invoiceId = "INV-42" }), fabrikam, Ct);
+        Assert.Equal(DecisionOutcome.Deny, r.Decision);
+        Assert.Equal("REQUEST.UNKNOWN_TOOL", r.Reasons[0].Code);   // fabrikam has no invoices.get either
+    }
+
+    [Fact]
     public async Task Every_agent_in_an_a2a_chain_needs_the_tool_grant()
     {
         var h = new TestHarness();

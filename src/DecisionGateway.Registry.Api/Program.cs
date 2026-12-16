@@ -15,6 +15,7 @@ builder.AddServiceDefaults();
 builder.Services.Configure<RegistryServiceOptions>(builder.Configuration.GetSection(RegistryServiceOptions.Section));
 var connection = builder.Configuration.GetConnectionString("registrydb");
 if (string.IsNullOrWhiteSpace(connection)) throw new InvalidOperationException("ConnectionStrings:registrydb is not set.");
+builder.Services.AddScoped<TenantScope>();   // P3.9: whose registry this request sees (RegistryEndpoints sets it)
 builder.Services.AddDbContext<RegistryDbContext>(o => o.UseNpgsql(connection));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton(sp =>

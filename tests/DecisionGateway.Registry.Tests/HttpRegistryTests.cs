@@ -62,6 +62,25 @@ public sealed class HttpRegistryTests
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
+    public async Task Each_tenant_sees_its_own_entries_and_the_default_view_is_contoso()
+    {
+        var (registry, service) = Create();
+        service.Snapshot = new RegistrySnapshot("t1",
+            [new AgentDescriptor { Id = "report-bot", Owner = "contoso-team", Tenant = "contoso" },
+             new AgentDescriptor { Id = "report-bot", Owner = "fabrikam-team", Tenant = "fabrikam" }],
+            [new ToolDescriptor { Id = "ledger.read", Tenant = "fabrikam" }],
+            [new DomainList { Name = "internal", Domains = ["fabrikam.com"], Tenant = "fabrikam" }]);
+        await registry.RefreshAsync(Ct);
+
+        Assert.Equal("fabrikam-team", (await registry.ForTenant("fabrikam").GetAgentAsync("report-bot", Ct))!.Owner);
+        Assert.Equal("contoso-team", (await registry.GetAgentAsync("report-bot", Ct))!.Owner);
+        Assert.Null(await registry.GetToolAsync("ledger.read", Ct));
+        Assert.NotNull(await registry.ForTenant("fabrikam").GetToolAsync("ledger.read", Ct));
+        Assert.Null(await registry.GetDomainListAsync("internal", Ct));
+        Assert.Empty(await registry.ForTenant("northwind").ListAgentsAsync(Ct));
+    }
+
+    [Fact]
     public async Task Loads_then_asks_with_the_etag_and_raises_changed_only_on_change()
     {
         var (registry, service) = Create();

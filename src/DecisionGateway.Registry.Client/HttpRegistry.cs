@@ -38,18 +38,21 @@ public sealed class HttpRegistry(
     public bool IsLoaded => _loaded;
     public event Action<string>? Changed;
 
-    public async ValueTask<AgentDescriptor?> GetAgentAsync(string agentId, CancellationToken ct = default) =>
-        (await IndexAsync(ct)).Agents.GetValueOrDefault(agentId);
+    private TenantRegistry? _default;
+    private TenantRegistry Default => _default ??= new TenantRegistry(IndexAsync, Tenancy.Default);
 
-    public async ValueTask<ToolDescriptor?> GetToolAsync(string toolId, CancellationToken ct = default) =>
-        (await IndexAsync(ct)).Tools.GetValueOrDefault(toolId);
+    /// <summary>One tenant's registry (P3.9). The methods below are the default tenant's.</summary>
+    public IRegistry ForTenant(string tenant) => Default.ForTenant(tenant);
 
-    public async ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default) => (await IndexAsync(ct)).AgentList;
+    public ValueTask<AgentDescriptor?> GetAgentAsync(string agentId, CancellationToken ct = default) => Default.GetAgentAsync(agentId, ct);
 
-    public async ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default) => (await IndexAsync(ct)).ToolList;
+    public ValueTask<ToolDescriptor?> GetToolAsync(string toolId, CancellationToken ct = default) => Default.GetToolAsync(toolId, ct);
 
-    public async ValueTask<DomainList?> GetDomainListAsync(string name, CancellationToken ct = default) =>
-        (await IndexAsync(ct)).DomainLists.GetValueOrDefault(name);
+    public ValueTask<IReadOnlyList<AgentDescriptor>> ListAgentsAsync(CancellationToken ct = default) => Default.ListAgentsAsync(ct);
+
+    public ValueTask<IReadOnlyList<ToolDescriptor>> ListToolsAsync(CancellationToken ct = default) => Default.ListToolsAsync(ct);
+
+    public ValueTask<DomainList?> GetDomainListAsync(string name, CancellationToken ct = default) => Default.GetDomainListAsync(name, ct);
 
     private async ValueTask<SnapshotIndex> IndexAsync(CancellationToken ct)
     {

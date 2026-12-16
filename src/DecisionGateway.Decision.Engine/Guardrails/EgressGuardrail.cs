@@ -19,7 +19,7 @@ public sealed class EgressGuardrail(IRegistry registry) : IGuardrailProvider
     {
         var lists = new List<DomainList>();
         foreach (var name in input.Strings("lists"))
-            lists.Add(await registry.GetDomainListAsync(name, ct)
+            lists.Add(await registry.ForTenant(input.TenantOrDefault).GetDomainListAsync(name, ct)
                       ?? throw new InvalidOperationException($"Tool {input.Tool}: domain list '{name}' is not in the registry."));
         var allow = new DomainList { Name = "allow", Domains = input.Strings("allow") };
         var block = input.Setting("onViolation") is { ValueKind: System.Text.Json.JsonValueKind.String } v && v.GetString() == "Block";
