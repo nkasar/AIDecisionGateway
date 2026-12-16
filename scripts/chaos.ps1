@@ -201,7 +201,12 @@ With-Outage "one MCP proxy replica" "mcp-proxy" -OneReplica -During {
 With-Outage "OpenFGA" "openfga" -During {
     # An invoice nobody has asked about, so no cached answer: the relationship check can't run.
     Add-Check "openfga down: report-bot reads an unseen invoice (tier 1)" (Get-Decision $bot "invoices.get" @{ invoiceId = "INV-C$run" }) "Deny FGA.UNAVAILABLE"
-} -Recovered { (Get-Decision $bot "invoices.get" @{ invoiceId = "INV-42" }) -eq "Permit" }
+} -Recovered {
+    # Unseen invoices again: INV-42's answer is cached, so a Permit for it says nothing about OpenFGA. Several calls, so
+    # both decision service replicas are asked; any answer but FGA.UNAVAILABLE means OpenFGA answered.
+    @(1..4 | ForEach-Object { $script:n++; Get-Decision $bot "invoices.get" @{ invoiceId = "INV-R$run-$script:n" } } |
+        Where-Object { $_ -notmatch '^(Permit|Deny)' -or $_ -like "*FGA.UNAVAILABLE" }).Count -eq 0
+}
 
 With-Outage "Redis" "redis" -During {
     Add-Check "redis down: kb.search (tier 0) carries on" (Get-Decision $bob "kb.search" (Kb)) "Permit"
