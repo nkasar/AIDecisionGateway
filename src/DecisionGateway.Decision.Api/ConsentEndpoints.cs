@@ -82,7 +82,7 @@ public static partial class ConsentEndpoints
 
             var records = tools.Select(t => new ConsentRecord(caller.Actor, agent.Id, t, body.Kind, now, expires, task, true)).ToList();
             await store.ForTenant(PrincipalFactory.TenantOf(http.User)).GrantAsync(records, ct);
-            var audited = await AdminEndpoints.TryAuditAsync(audit, Record(caller.Actor, agent.Id, tools, "CONSENT.GRANTED",
+            var audited = await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), caller.Actor, agent.Id, tools, "CONSENT.GRANTED",
                 $"{body.Kind}{(expires is { } x ? $" until {x:u}" : "")}{(task is null ? "" : $" for task {task}")}", DecisionOutcome.Permit, now), logs, ct);
             return Results.Ok(new { consents = records, auditId = audited?.DecisionId });
         });
@@ -94,7 +94,7 @@ public static partial class ConsentEndpoints
             var user = AdminCaller.From(http.User).Actor;
             var revoked = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, agent, tool, ct);
             if (revoked.Count == 0) return Results.NotFound();
-            await AdminEndpoints.TryAuditAsync(audit, Record(user, agent, revoked, "CONSENT.REVOKED", "revoked by the user", DecisionOutcome.Deny, clock.GetUtcNow()), logs, ct);
+            await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), user, agent, revoked, "CONSENT.REVOKED", "revoked by the user", DecisionOutcome.Deny, clock.GetUtcNow()), logs, ct);
             return Results.NoContent();
         });
 
@@ -107,7 +107,7 @@ public static partial class ConsentEndpoints
             // Tokens first: even if OpenFGA is slow, the agent's tokens for this user stop working now.
             await tokens.RevokeAsync(user, $"agent:{agent}", now, ct);
             var revoked = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, agent, null, ct);
-            var audited = await AdminEndpoints.TryAuditAsync(audit, Record(user, agent, revoked, "CONSENT.AGENT_REVOKED",
+            var audited = await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), user, agent, revoked, "CONSENT.AGENT_REVOKED",
                 string.IsNullOrWhiteSpace(body?.Reason) ? "revoked by the user, with the agent's tokens" : body.Reason.Trim(), DecisionOutcome.Deny, now), logs, ct);
             return Results.Ok(new { agent, tools = revoked, tokensRevokedBefore = now, auditId = audited?.DecisionId });
         });
@@ -133,14 +133,15 @@ public static partial class ConsentEndpoints
     }
 
     /// <summary>A consent change in the decision audit chain: the user is the subject, the agent the actor.</summary>
-    internal static AuditRecord Record(string user, string agent, IReadOnlyList<string> tools, string code, string message, DecisionOutcome outcome, DateTimeOffset at)
+    /// <remarks>In the user's tenant's chain (P3.9).</remarks>
+    internal static AuditRecord Record(string tenant, string user, string agent, IReadOnlyList<string> tools, string code, string message, DecisionOutcome outcome, DateTimeOffset at)
     {
         var args = new Dictionary<string, JsonElement> { ["agent"] = JsonSerializer.SerializeToElement(agent), ["tools"] = JsonSerializer.SerializeToElement(tools) };
         return new AuditRecord
         {
             DecisionId = "adm_" + Guid.CreateVersion7().ToString("N"),
             Timestamp = at,
-            Tenant = "*",
+            Tenant = tenant,
             Subject = user,
             Actors = [$"agent:{agent}"],
             Tool = AuditKinds.ConsentTool,

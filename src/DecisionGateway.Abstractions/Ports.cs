@@ -59,7 +59,19 @@ public interface IKillSwitch
 
 public sealed record AuditRecord
 {
+    /// <summary>Position in the whole audit (every tenant), for paging and the feed.</summary>
     public long Sequence { get; init; }
+
+    /// <summary>
+    /// Position in its tenant's hash chain (P3.9: one chain per tenant, ADR 0014); <see cref="PrevHash"/> is the hash of
+    /// the tenant's record before it. Null for records sealed before P3.9, which form one chain across tenants. Left out
+    /// of the JSON when null, so their hashes are unchanged.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? TenantSequence { get; init; }
+
+    /// <summary>The chain a record belongs to: its tenant's, or "" for the shared chain of records from before P3.9.</summary>
+    public static string ChainOf(AuditRecord r) => r.TenantSequence is null ? "" : r.Tenant;
     public required string DecisionId { get; init; }
     public required DateTimeOffset Timestamp { get; init; }
     public required string Tenant { get; init; }
@@ -150,6 +162,9 @@ public static class AuditKinds
 public sealed record AuditQuery
 {
     public const int MaxLimit = 200;
+
+    /// <summary>Only these tenants' records (P3.9: an admin reads their own tenant's audit); null: every tenant.</summary>
+    public IReadOnlyCollection<string>? Tenants { get; init; }
     public string? Agent { get; init; }
     public string? Subject { get; init; }
     public string? Tool { get; init; }
@@ -173,7 +188,8 @@ public sealed record AuditQuery
         (Agent is null || AuditKinds.AgentOf(r) == Agent) && (Subject is null || r.Subject == Subject) &&
         (Tool is null || r.Tool == Tool) && (Outcome is null || r.Decision == Outcome) &&
         (ApprovalId is null || r.ApprovalId == ApprovalId) &&
-        (From is null || r.Timestamp >= From) && (To is null || r.Timestamp < To) && (Before is null || r.Sequence < Before);
+        (From is null || r.Timestamp >= From) && (To is null || r.Timestamp < To) && (Before is null || r.Sequence < Before) &&
+        (Tenants is null || Tenants.Contains(r.Tenant));
 
     private static string? Blank(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
     private static string? Prefixed(string? v, string prefix) =>
@@ -198,7 +214,11 @@ public interface IAuditSink
     ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default);
     ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default);
     ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default);
+    /// <summary>Verifies every chain: each tenant's, and the shared one from before P3.9.</summary>
     ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default);
+
+    /// <summary>Verifies one tenant's chain (P3.9), from its first record.</summary>
+    ValueTask<AuditVerification> VerifyAsync(string tenant, CancellationToken ct = default) => VerifyAsync(ct);
     ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default);
     /// <summary>Checks one record and its links to its neighbours; null when the decision is not in the audit.</summary>
     ValueTask<AuditRecordCheck?> CheckAsync(string decisionId, CancellationToken ct = default);

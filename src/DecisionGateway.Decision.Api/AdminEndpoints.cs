@@ -58,9 +58,22 @@ public static class AdminAuth
 }
 
 /// <summary>The caller of an admin API: a person signed in to Keycloak, or a script with an STS admin token.</summary>
-public sealed record AdminCaller(string Actor, bool IsPerson, IReadOnlySet<string> Roles, string? Acr, DateTimeOffset? AuthTime, bool IsMachineAdmin)
+public sealed record AdminCaller(string Actor, bool IsPerson, IReadOnlySet<string> Roles, string? Acr, DateTimeOffset? AuthTime, bool IsMachineAdmin,
+    string Tenant = Tenancy.Default)
 {
+    /// <summary>Records of the whole deployment (not one tenant's), such as policy changes and global kill switches.</summary>
+    public const string DeploymentTenant = "*";
+
     public bool CanReadAudit => IsMachineAdmin || Roles.Contains(AdminAuth.AuditReaderRole);
+
+    /// <summary>
+    /// Whose audit this caller reads (P3.9): their own tenant's. People of the default tenant (the deployment's operator)
+    /// also read the deployment's own records; machine admins read everything. Null: every tenant.
+    /// </summary>
+    public IReadOnlyCollection<string>? AuditTenants => IsMachineAdmin ? null
+        : Tenant == Tenancy.Default ? [Tenant, DeploymentTenant] : [Tenant];
+
+    public bool MaySee(AuditRecord r) => AuditTenants is not { } t || t.Contains(r.Tenant);
     public bool CanOperate => IsMachineAdmin || Roles.Contains(AdminAuth.OperatorRole);
 
     public static AdminCaller From(ClaimsPrincipal user)
@@ -74,11 +87,13 @@ public sealed record AdminCaller(string Actor, bool IsPerson, IReadOnlySet<strin
                 person.FindAll("roles").Select(c => c.Value).ToHashSet(StringComparer.Ordinal),
                 AuthStrength.FromIdp(Claim("acr"), person.FindAll("amr").Select(c => c.Value)),
                 long.TryParse(Claim("auth_time") ?? Claim("iat"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null,
-                IsMachineAdmin: false);
+                IsMachineAdmin: false,
+                Tenant: Claim("tid") is { Length: > 0 } tid ? tid : Tenancy.Default);
         }
         var machine = user.Identities.FirstOrDefault(i => i.IsAuthenticated && i.AuthenticationType != AdminAuth.PersonType);
         var admin = machine?.FindAll("scope").Any(s => s.Value.Split(' ').Contains("gateway.admin")) == true;
-        return new AdminCaller(machine?.FindFirst("sub")?.Value ?? "unknown", false, new HashSet<string>(), null, null, admin);
+        return new AdminCaller(machine?.FindFirst("sub")?.Value ?? "unknown", false, new HashSet<string>(), null, null, admin,
+            machine?.FindFirst("tid")?.Value is { Length: > 0 } t ? t : Tenancy.Default);
     }
 
     /// <summary>A person changing a kill switch needs a recent MFA sign-in; a machine with the admin scope doesn't.</summary>
@@ -113,7 +128,8 @@ public static class AdminEndpoints
 
         // ---- Audit ----
         var audit = app.MapGroup("/v1/audit").RequireAuthorization(AdminAuth.AuditPolicy);
-        audit.MapGet("/decisions", async (IAuditSink a, string? agent, string? user, string? subject, string? tool, string? outcome,
+        // P3.9: each admin reads their own tenant's audit (AdminCaller.AuditTenants); another tenant's record is "not found".
+        audit.MapGet("/decisions", async (IAuditSink a, HttpContext http, string? agent, string? user, string? subject, string? tool, string? outcome,
             string? approvalId, DateTimeOffset? from, DateTimeOffset? to, long? before, int? limit, CancellationToken ct) =>
         {
             DecisionOutcome? o = null;
@@ -126,14 +142,21 @@ public static class AdminEndpoints
             return Results.Ok(await a.SearchAsync(new AuditQuery
             {
                 Agent = agent, Subject = subject ?? user, Tool = tool, Outcome = o, ApprovalId = approvalId,
-                From = from, To = to, Before = before, Limit = limit ?? 50
+                From = from, To = to, Before = before, Limit = limit ?? 50, Tenants = AdminCaller.From(http.User).AuditTenants
             }, ct));
         });
-        audit.MapGet("/decisions/{id}", async (string id, IAuditSink a, CancellationToken ct) =>
-            await a.GetAsync(id, ct) is { } r ? Results.Ok(r) : Results.NotFound());
-        audit.MapGet("/decisions/{id}/check", async (string id, IAuditSink a, CancellationToken ct) =>
-            await a.CheckAsync(id, ct) is { } c ? Results.Ok(c) : Results.NotFound());
-        audit.MapGet("/verify", async (IAuditSink a, CancellationToken ct) => Results.Ok(await a.VerifyAsync(ct)));
+        audit.MapGet("/decisions/{id}", async (string id, HttpContext http, IAuditSink a, CancellationToken ct) =>
+            await a.GetAsync(id, ct) is { } r && AdminCaller.From(http.User).MaySee(r) ? Results.Ok(r) : Results.NotFound());
+        audit.MapGet("/decisions/{id}/check", async (string id, HttpContext http, IAuditSink a, CancellationToken ct) =>
+            await a.GetAsync(id, ct) is { } r && AdminCaller.From(http.User).MaySee(r) && await a.CheckAsync(id, ct) is { } c
+                ? Results.Ok(c) : Results.NotFound());
+        // The deployment's operators verify every chain; anyone else their tenant's.
+        audit.MapGet("/verify", async (IAuditSink a, HttpContext http, CancellationToken ct) =>
+        {
+            var caller = AdminCaller.From(http.User);
+            return Results.Ok(caller.AuditTenants is not { } t || t.Contains(AdminCaller.DeploymentTenant)
+                ? await a.VerifyAsync(ct) : await a.VerifyAsync(caller.Tenant, ct));
+        });
 
         // ---- Kill switch ----
         var ks = app.MapGroup("/v1/killswitch");
@@ -151,7 +174,7 @@ public static class AdminEndpoints
             var entry = new KillSwitchEntry(body.Scope, target, body.Reason.Trim(), caller.Actor, clock.GetUtcNow());
             // Stopping traffic comes first: if the audit is down, the switch still engages, and the response says it wasn't recorded.
             await k.ActivateAsync(entry, ct);
-            var recorded = await TryAuditAsync(audit, Record(entry.Scope, entry.Target, caller.Actor, engaged: true, entry.Reason, clock), logs, ct);
+            var recorded = await TryAuditAsync(audit, Record(entry.Scope, entry.Target, caller.Actor, engaged: true, entry.Reason, clock, caller.Tenant), logs, ct);
             return Results.Ok(new { entry.Scope, entry.Target, entry.Reason, entry.ActivatedBy, entry.ActivatedAt, auditId = recorded?.DecisionId });
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
         ks.MapDelete("/{scope}/{target}", async (KillSwitchScope scope, string target, string? reason, HttpContext http, IKillSwitch k,
@@ -161,7 +184,7 @@ public static class AdminEndpoints
             if (caller.NeedsStepUp(OperatorPolicy(o.Value), clock.GetUtcNow()) is { } challenge) return StepUp(http, challenge);
             if (!(await k.ListAsync(ct)).Any(e => e.Scope == scope && e.Target == target)) return Results.NotFound();
             // Turning traffic back on must be recorded first: no audit, no release.
-            var record = Record(scope, target, caller.Actor, engaged: false, string.IsNullOrWhiteSpace(reason) ? "not given" : reason.Trim(), clock);
+            var record = Record(scope, target, caller.Actor, engaged: false, string.IsNullOrWhiteSpace(reason) ? "not given" : reason.Trim(), clock, caller.Tenant);
             try { await audit.AppendAsync(record, ct); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -184,7 +207,9 @@ public static class AdminEndpoints
     }
 
     /// <summary>An operator action in the decision audit chain: Deny when it stops traffic, Permit when it lets it through again.</summary>
-    internal static AuditRecord Record(KillSwitchScope scope, string target, string actor, bool engaged, string reason, TimeProvider clock)
+    /// <summary>In the chain of the tenant it stops (P3.9): the deployment's for a global switch, else the operator's tenant's.</summary>
+    internal static AuditRecord Record(KillSwitchScope scope, string target, string actor, bool engaged, string reason, TimeProvider clock,
+        string callerTenant = Tenancy.Default)
     {
         var args = new Dictionary<string, JsonElement>
         {
@@ -195,7 +220,7 @@ public static class AdminEndpoints
         {
             DecisionId = "adm_" + Guid.CreateVersion7().ToString("N"),
             Timestamp = clock.GetUtcNow(),
-            Tenant = scope == KillSwitchScope.Tenant ? target : "*",
+            Tenant = scope switch { KillSwitchScope.Global => AdminCaller.DeploymentTenant, KillSwitchScope.Tenant => target, _ => callerTenant },
             Subject = actor,
             Tool = AuditKinds.KillSwitchTool,
             Resource = $"{scope.ToString().ToLowerInvariant()}:{target}",

@@ -8,7 +8,11 @@ using Npgsql;
 
 namespace DecisionGateway.Infrastructure.Audit;
 
-/// <summary>Hash chain: each record's hash covers its own content and the previous record's hash.</summary>
+/// <summary>
+/// Hash chains: each record's hash covers its own content and the previous record's hash in the same chain. One chain
+/// per tenant (P3.9), so a tenant's audit can be verified and exported on its own; records sealed before P3.9 form one
+/// shared chain (<see cref="AuditRecord.ChainOf"/>).
+/// </summary>
 public static class AuditHasher
 {
     public const string Genesis = "sha256:genesis";
@@ -17,9 +21,10 @@ public static class AuditHasher
     public static string Serialize(AuditRecord r) => JsonSerializer.Serialize(r, Json);
     public static AuditRecord Deserialize(string json) => JsonSerializer.Deserialize<AuditRecord>(json, Json)!;
 
-    public static AuditRecord Seal(AuditRecord record, long sequence, string prevHash)
+    /// <param name="tenantSequence">Position in the tenant's chain; null only for the shared chain from before P3.9.</param>
+    public static AuditRecord Seal(AuditRecord record, long sequence, string prevHash, long? tenantSequence = null)
     {
-        var unsealed = record with { Sequence = sequence, PrevHash = prevHash, Hash = "" };
+        var unsealed = record with { Sequence = sequence, TenantSequence = tenantSequence, PrevHash = prevHash, Hash = "" };
         return unsealed with { Hash = Compute(unsealed) };
     }
 
@@ -29,29 +34,39 @@ public static class AuditHasher
         return "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(record.PrevHash + "\n" + payload)));
     }
 
-    public static AuditVerification Verify(IEnumerable<AuditRecord> ordered, string startPrevHash = Genesis)
+    /// <summary>
+    /// Verifies records in sequence order, each against the one before it in its own chain. A chain starts at genesis,
+    /// or at <paramref name="startOf"/> of its first record (a store that dropped older records).
+    /// </summary>
+    public static AuditVerification Verify(IEnumerable<AuditRecord> ordered, Func<AuditRecord, string>? startOf = null)
     {
-        var prev = startPrevHash;
+        var last = new Dictionary<string, string>(StringComparer.Ordinal);
         long n = 0;
         foreach (var r in ordered)
         {
             n++;
+            var chain = AuditRecord.ChainOf(r);
+            var prev = last.TryGetValue(chain, out var p) ? p : startOf?.Invoke(r) ?? Genesis;
             if (r.PrevHash != prev || Compute(r) != r.Hash)
                 return new AuditVerification(false, n, r.Sequence, $"Chain broken at sequence {r.Sequence}.");
-            prev = r.Hash;
+            last[chain] = r.Hash;
         }
-        return new AuditVerification(true, n, null, n == 0 ? "No records yet." : "Chain intact.");
+        return new AuditVerification(true, n, null, n == 0 ? "No records yet." : last.Count > 1 ? $"{last.Count} chains intact." : "Chain intact.");
     }
 
+    /// <summary>The first record of its chain, which must start at genesis.</summary>
+    public static bool StartsChain(AuditRecord r) => r.TenantSequence is { } t ? t == 1 : r.Sequence == 1;
+
     /// <summary>
-    /// One record against its neighbours. With no previous record held (the first record, or an in-memory store that
-    /// dropped older ones), the link back is taken on trust only for sequence 1, which must start at genesis.
+    /// One record against its neighbours in its chain. With no previous record held (the first record, or an in-memory
+    /// store that dropped older ones), the link back is taken on trust only for a chain's first record, which must start
+    /// at genesis.
     /// </summary>
     public static AuditRecordCheck Check(AuditRecord record, AuditRecord? previous, AuditRecord? next, bool previousDropped = false) => new(
         record.Sequence,
         Compute(record) == record.Hash,
         previous is not null ? previous.Hash == record.PrevHash
-            : record.Sequence == 1 ? record.PrevHash == Genesis : previousDropped,
+            : StartsChain(record) ? record.PrevHash == Genesis : previousDropped,
         next is null ? null : next.PrevHash == record.Hash);
 
     /// <summary>A page from records already filtered and ordered newest first (one more than the limit, if there are more).</summary>
@@ -71,15 +86,16 @@ public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAudi
     private readonly LinkedList<AuditRecord> _records = new();
     private readonly Dictionary<string, AuditRecord> _byId = new();
     private long _sequence;
-    private string _lastHash = AuditHasher.Genesis;
+    private readonly Dictionary<string, (long Count, string Hash)> _chains = new(StringComparer.Ordinal);
     private bool _truncated;
 
     public ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default)
     {
         lock (_gate)
         {
-            var sealedRecord = AuditHasher.Seal(record, ++_sequence, _lastHash);
-            _lastHash = sealedRecord.Hash;
+            var (count, last) = _chains.GetValueOrDefault(record.Tenant, (0, AuditHasher.Genesis));
+            var sealedRecord = AuditHasher.Seal(record, ++_sequence, last, count + 1);
+            _chains[record.Tenant] = (count + 1, sealedRecord.Hash);
             _records.AddLast(sealedRecord);
             _byId[sealedRecord.DecisionId] = sealedRecord;
             if (_records.Count > capacity)
@@ -109,14 +125,17 @@ public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAudi
         lock (_gate) return ValueTask.FromResult<IReadOnlyList<AuditRecord>>(_records.Reverse().Take(limit).ToList());
     }
 
-    public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default)
+    public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => Verify(null);
+
+    public ValueTask<AuditVerification> VerifyAsync(string tenant, CancellationToken ct = default) => Verify(tenant);
+
+    private ValueTask<AuditVerification> Verify(string? tenant)
     {
         List<AuditRecord> copy;
         bool truncated;
-        lock (_gate) { copy = _records.ToList(); truncated = _truncated; }
-        // If the oldest records were evicted, verify from the first record still held.
-        var start = truncated && copy.Count > 0 ? copy[0].PrevHash : AuditHasher.Genesis;
-        return ValueTask.FromResult(AuditHasher.Verify(copy, start));
+        lock (_gate) { copy = _records.Where(r => tenant is null || AuditRecord.ChainOf(r) == tenant).ToList(); truncated = _truncated; }
+        // If the oldest records were evicted, each chain is verified from its first record still held.
+        return ValueTask.FromResult(AuditHasher.Verify(copy, truncated ? r => r.PrevHash : null));
     }
 
     public ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default)
@@ -131,8 +150,13 @@ public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAudi
         {
             if (!_byId.TryGetValue(decisionId, out var r)) return ValueTask.FromResult<AuditRecordCheck?>(null);
             var node = _records.Find(r)!;
-            return ValueTask.FromResult<AuditRecordCheck?>(AuditHasher.Check(r, node.Previous?.Value, node.Next?.Value,
-                previousDropped: node.Previous is null && _truncated));
+            var chain = AuditRecord.ChainOf(r);
+            var previous = node.Previous;
+            while (previous is not null && AuditRecord.ChainOf(previous.Value) != chain) previous = previous.Previous;
+            var next = node.Next;
+            while (next is not null && AuditRecord.ChainOf(next.Value) != chain) next = next.Next;
+            return ValueTask.FromResult<AuditRecordCheck?>(AuditHasher.Check(r, previous?.Value, next?.Value,
+                previousDropped: previous is null && _truncated));
         }
     }
 }
@@ -204,6 +228,9 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
                     -- P3.6 risk: the score and the amount it read, copied out of the record for the baselines (new records only).
                     ALTER TABLE decision_audit ADD COLUMN IF NOT EXISTS risk_score smallint;
                     ALTER TABLE decision_audit ADD COLUMN IF NOT EXISTS risk_amount numeric;
+                    -- P3.9: one hash chain per tenant; tenant_seq is the record's place in it (null: the shared chain from before).
+                    ALTER TABLE decision_audit ADD COLUMN IF NOT EXISTS tenant_seq bigint;
+                    CREATE UNIQUE INDEX IF NOT EXISTS ux_decision_audit_tenant_seq ON decision_audit (tenant, tenant_seq) WHERE tenant_seq IS NOT NULL;
                     """, conn, tx);
                 await cmd.ExecuteNonQueryAsync(ct);
                 await tx.CommitAsync(ct);
@@ -285,23 +312,32 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
         }
 
         long seq = 0;
-        var prev = AuditHasher.Genesis;
-        await using (var last = new NpgsqlCommand("SELECT seq, hash FROM decision_audit ORDER BY seq DESC LIMIT 1", conn, tx))
-        await using (var reader = await last.ExecuteReaderAsync(ct))
+        await using (var last = new NpgsqlCommand("SELECT seq FROM decision_audit ORDER BY seq DESC LIMIT 1", conn, tx))
+            if (await last.ExecuteScalarAsync(ct) is long s) seq = s;
+
+        // The end of each tenant's chain (P3.9).
+        var chains = new Dictionary<string, (long Count, string Hash)>(StringComparer.Ordinal);
+        foreach (var tenant in batch.Select(b => b.Record.Tenant).Distinct(StringComparer.Ordinal))
         {
-            if (await reader.ReadAsync(ct)) { seq = reader.GetInt64(0); prev = reader.GetString(1); }
+            await using var end = new NpgsqlCommand(
+                "SELECT tenant_seq, hash FROM decision_audit WHERE tenant = @t AND tenant_seq IS NOT NULL ORDER BY tenant_seq DESC LIMIT 1", conn, tx);
+            end.Parameters.AddWithValue("t", tenant);
+            await using var reader = await end.ExecuteReaderAsync(ct);
+            chains[tenant] = await reader.ReadAsync(ct) ? (reader.GetInt64(0), reader.GetString(1)) : (0, AuditHasher.Genesis);
         }
 
         var written = new AuditRecord[batch.Count];
         await using var insert = new NpgsqlBatch(conn, tx);
         for (var i = 0; i < batch.Count; i++)
         {
-            var sealedRecord = AuditHasher.Seal(batch[i].Record, ++seq, prev);
-            prev = sealedRecord.Hash;
+            var tenant = batch[i].Record.Tenant;
+            var (count, prev) = chains[tenant];
+            var sealedRecord = AuditHasher.Seal(batch[i].Record, ++seq, prev, count + 1);
+            chains[tenant] = (count + 1, sealedRecord.Hash);
             written[i] = sealedRecord;
             var cmd = new NpgsqlBatchCommand("""
-                INSERT INTO decision_audit (seq, decision_id, ts, tenant, subject, tool, decision, prev_hash, hash, payload, agent, approval_id, risk_score, risk_amount)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                INSERT INTO decision_audit (seq, decision_id, ts, tenant, subject, tool, decision, prev_hash, hash, payload, agent, approval_id, risk_score, risk_amount, tenant_seq)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 """);
             cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.Sequence });
             cmd.Parameters.Add(new NpgsqlParameter { Value = sealedRecord.DecisionId });
@@ -317,6 +353,7 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
             cmd.Parameters.Add(new NpgsqlParameter { Value = (object?)sealedRecord.ApprovalId ?? DBNull.Value });
             cmd.Parameters.Add(new NpgsqlParameter<short?> { TypedValue = (short?)sealedRecord.Risk?.Score });
             cmd.Parameters.Add(new NpgsqlParameter<decimal?> { TypedValue = sealedRecord.Risk?.Amount });
+            cmd.Parameters.Add(new NpgsqlParameter<long?> { TypedValue = sealedRecord.TenantSequence });
             insert.BatchCommands.Add(cmd);
         }
         await insert.ExecuteNonQueryAsync(ct);
@@ -353,9 +390,14 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
         return list;
     }
 
-    public async ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default)
+    public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => VerifyAsync(null, ct);
+
+    public async ValueTask<AuditVerification> VerifyAsync(string? tenant, CancellationToken ct = default)
     {
-        await using var cmd = db.CreateCommand("SELECT payload FROM decision_audit ORDER BY seq");
+        await using var cmd = db.CreateCommand(tenant is null
+            ? "SELECT payload FROM decision_audit ORDER BY seq"
+            : "SELECT payload FROM decision_audit WHERE tenant = @t AND tenant_seq IS NOT NULL ORDER BY seq");
+        if (tenant is not null) cmd.Parameters.AddWithValue("t", tenant);
         var list = new List<AuditRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) list.Add(AuditHasher.Deserialize(reader.GetString(0)));
@@ -381,6 +423,7 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
         Filter("ts >= @from", "from", q.From?.UtcDateTime);
         Filter("ts < @to", "to", q.To?.UtcDateTime);
         Filter("seq < @before", "before", q.Before);
+        Filter("tenant = ANY(@tenants)", "tenants", q.Tenants?.ToArray());
         cmd.Parameters.AddWithValue("n", q.Limit + 1);
         cmd.CommandText = "SELECT payload FROM decision_audit" + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "") +
                           " ORDER BY seq DESC LIMIT @n";
@@ -395,8 +438,11 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
         await using var cmd = db.CreateCommand("""
             SELECT a.payload, p.payload, n.payload
               FROM decision_audit a
-              LEFT JOIN decision_audit p ON p.seq = a.seq - 1
-              LEFT JOIN decision_audit n ON n.seq = a.seq + 1
+              -- Neighbours in the record's chain (P3.9): its tenant's, or the shared one of records from before.
+              LEFT JOIN decision_audit p ON CASE WHEN a.tenant_seq IS NULL THEN p.seq = a.seq - 1 AND p.tenant_seq IS NULL
+                                                 ELSE p.tenant = a.tenant AND p.tenant_seq = a.tenant_seq - 1 END
+              LEFT JOIN decision_audit n ON CASE WHEN a.tenant_seq IS NULL THEN n.seq = a.seq + 1 AND n.tenant_seq IS NULL
+                                                 ELSE n.tenant = a.tenant AND n.tenant_seq = a.tenant_seq + 1 END
              WHERE a.decision_id = @id
             """);
         cmd.Parameters.AddWithValue("id", decisionId);

@@ -67,6 +67,55 @@ public sealed class PostgresAuditSinkTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Tenants_get_their_own_chains_after_the_shared_one_from_before()
+    {
+        // Two records from before P3.9: one chain across tenants, no tenant_seq.
+        var a = AuditHasher.Seal(Record(1, "user:alice", ["agent:invoice-assistant"], "invoices.get", DecisionOutcome.Permit), 1, AuditHasher.Genesis);
+        var b = AuditHasher.Seal(Record(2, "user:bob", ["agent:support-copilot"], "kb.search", DecisionOutcome.Permit), 2, a.Hash);
+        foreach (var r in new[] { a, b })
+        {
+            await using var cmd = _db.CreateCommand("""
+                INSERT INTO decision_audit (seq, decision_id, ts, tenant, subject, tool, decision, prev_hash, hash, payload, agent)
+                VALUES (@s, @id, @ts, @t, @sub, @tool, @d, @p, @h, @payload, '')
+                """);
+            cmd.Parameters.AddWithValue("s", r.Sequence); cmd.Parameters.AddWithValue("id", r.DecisionId);
+            cmd.Parameters.AddWithValue("ts", r.Timestamp.UtcDateTime); cmd.Parameters.AddWithValue("t", r.Tenant);
+            cmd.Parameters.AddWithValue("sub", r.Subject); cmd.Parameters.AddWithValue("tool", r.Tool);
+            cmd.Parameters.AddWithValue("d", r.Decision.ToString()); cmd.Parameters.AddWithValue("p", r.PrevHash);
+            cmd.Parameters.AddWithValue("h", r.Hash); cmd.Parameters.AddWithValue("payload", AuditHasher.Serialize(r));
+            await cmd.ExecuteNonQueryAsync(Ct);
+        }
+
+        var c3 = await _sink.AppendAsync(Record(3, "user:alice", ["agent:invoice-assistant"], "invoices.get", DecisionOutcome.Permit), Ct);
+        var f4 = await _sink.AppendAsync(Record(4, "user:erin", ["agent:report-bot"], "ledger.read", DecisionOutcome.Permit) with { Tenant = "fabrikam" }, Ct);
+        var c5 = await _sink.AppendAsync(Record(5, "user:alice", ["agent:invoice-assistant"], "invoices.get", DecisionOutcome.Deny), Ct);
+        var f6 = await _sink.AppendAsync(Record(6, "user:erin", ["agent:report-bot"], "ledger.read", DecisionOutcome.Deny) with { Tenant = "fabrikam" }, Ct);
+
+        Assert.Equal((3L, 1L, AuditHasher.Genesis), (c3.Sequence, c3.TenantSequence!.Value, c3.PrevHash));
+        Assert.Equal((1L, AuditHasher.Genesis), (f4.TenantSequence!.Value, f4.PrevHash));
+        Assert.Equal((c3.Hash, f4.Hash), (c5.PrevHash, f6.PrevHash));
+
+        var all = await _sink.VerifyAsync(Ct);
+        Assert.True(all.Valid, all.Message);
+        Assert.Equal(6, all.RecordsChecked);
+        Assert.Equal(2, (await _sink.VerifyAsync("fabrikam", Ct)).RecordsChecked);
+        Assert.True((await _sink.CheckAsync(b.DecisionId, Ct))!.Valid);          // the shared chain's last record: no next
+        Assert.True((await _sink.CheckAsync(f4.DecisionId, Ct))!.Valid);         // first of fabrikam's chain, linked to f6
+        Assert.True((await _sink.CheckAsync(c5.DecisionId, Ct))!.LinkedToPrevious);
+        Assert.Equal([f6.DecisionId, f4.DecisionId],
+            (await _sink.SearchAsync(new AuditQuery { Tenants = ["fabrikam"] }, Ct)).Items.Select(r => r.DecisionId));
+
+        // Tampering with one tenant's record breaks its chain.
+        await using (var cmd = _db.CreateCommand("UPDATE decision_audit SET payload = replace(payload, 'ledger.read', 'payments.pay') WHERE decision_id = @id"))
+        {
+            cmd.Parameters.AddWithValue("id", f4.DecisionId);
+            await cmd.ExecuteNonQueryAsync(Ct);
+        }
+        Assert.False((await _sink.VerifyAsync("fabrikam", Ct)).Valid);
+        Assert.False((await _sink.VerifyAsync(Ct)).Valid);
+    }
+
+    [Fact]
     public async Task The_feed_reads_oldest_first_from_a_sequence_for_the_siem_export()
     {
         await FillAsync();

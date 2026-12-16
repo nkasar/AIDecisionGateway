@@ -36,6 +36,50 @@ public sealed class AuditSearchTests
         Assert.Null(page.Next);
     }
 
+    // ---- P3.9: one chain per tenant ----
+
+    private static AuditRecord Rec(string id, string tenant) => new()
+    {
+        DecisionId = id, Timestamp = DateTimeOffset.UnixEpoch, Tenant = tenant, Subject = "agent:report-bot", Tool = "ledger.read",
+        ArgumentsHash = "h", Decision = DecisionOutcome.Permit, Reasons = []
+    };
+
+    [Fact]
+    public async Task Each_tenant_has_its_own_chain_and_search_can_be_kept_to_one_tenant()
+    {
+        var audit = new InMemoryAuditSink();
+        var c1 = await audit.AppendAsync(Rec("c1", "contoso"), Ct);
+        var f1 = await audit.AppendAsync(Rec("f1", "fabrikam"), Ct);
+        var c2 = await audit.AppendAsync(Rec("c2", "contoso"), Ct);
+        var f2 = await audit.AppendAsync(Rec("f2", "fabrikam"), Ct);
+
+        Assert.Equal((1L, AuditHasher.Genesis), (f1.TenantSequence!.Value, f1.PrevHash));   // fabrikam's chain starts afresh
+        Assert.Equal((2L, c1.Hash), (c2.TenantSequence!.Value, c2.PrevHash));
+        Assert.Equal(f1.Hash, f2.PrevHash);
+        Assert.Equal(4, f2.Sequence);                                                       // one sequence across tenants
+        Assert.True((await audit.VerifyAsync(Ct)).Valid);
+        Assert.Equal(2, (await audit.VerifyAsync("fabrikam", Ct)).RecordsChecked);
+        Assert.True((await audit.CheckAsync("f2", Ct))!.Valid);                              // neighbours in its own chain
+
+        var page = await audit.SearchAsync(new AuditQuery { Tenants = ["fabrikam"] }, Ct);
+        Assert.Equal(["f2", "f1"], page.Items.Select(r => r.DecisionId));
+    }
+
+    [Fact]
+    public void Records_from_before_tenant_chains_hash_and_verify_as_they_did()
+    {
+        // No tenant sequence: the JSON (and so the hash) has no new field, and the records form one chain across tenants.
+        var a = AuditHasher.Seal(Rec("a", "contoso"), 1, AuditHasher.Genesis);
+        var b = AuditHasher.Seal(Rec("b", "*"), 2, a.Hash);
+        Assert.DoesNotContain("tenantSequence", AuditHasher.Serialize(a));
+        // Then the tenants' chains begin, each at genesis.
+        var c = AuditHasher.Seal(Rec("c", "contoso"), 3, AuditHasher.Genesis, 1);
+        var d = AuditHasher.Seal(Rec("d", "contoso"), 4, c.Hash, 2);
+        Assert.True(AuditHasher.Verify([a, b, c, d]).Valid);
+        Assert.False(AuditHasher.Verify([a, b, c, d with { Tool = "payments.pay" }]).Valid);
+        Assert.False(AuditHasher.Verify([a, b, AuditHasher.Seal(Rec("c", "contoso"), 3, b.Hash, 1)]).Valid);   // a tenant chain must start at genesis
+    }
+
     [Fact]
     public async Task Search_pages_newest_first_without_gaps_or_repeats()
     {
