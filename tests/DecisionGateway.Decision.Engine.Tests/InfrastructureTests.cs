@@ -59,6 +59,72 @@ public sealed class FlushingFga : IFgaAuthorizer
     }
 }
 
+/// <summary>P3.9: one OpenFGA store per tenant.</summary>
+public sealed class FgaTenantTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+    private static readonly FgaCheck[] Grant = [new("agent:report-bot", "allowed_agent", "tool:ledger.read", Cacheable: true)];
+
+    /// <summary>Allows the check in one tenant only; counts calls per tenant.</summary>
+    private sealed class TenantFga(string tenant, Dictionary<string, int> calls, string allowedIn) : IFgaAuthorizer
+    {
+        public IFgaAuthorizer ForTenant(string other) => new TenantFga(other, calls, allowedIn);
+
+        public Task<IReadOnlyList<FgaCheckResult>> CheckAsync(IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
+        {
+            calls[tenant] = calls.GetValueOrDefault(tenant) + 1;
+            return Task.FromResult<IReadOnlyList<FgaCheckResult>>(checks.Select(c => new FgaCheckResult(c, tenant == allowedIn)).ToList());
+        }
+    }
+
+    [Fact]
+    public async Task Cached_answers_never_cross_tenants()
+    {
+        var services = new ServiceCollection();
+        services.AddHybridCache();
+        var cache = services.BuildServiceProvider().GetRequiredService<HybridCache>();
+        var state = new FgaState();
+        state.Set("contoso", "store-c", "model1");
+        state.Set("fabrikam", "store-f", "model1");
+        var calls = new Dictionary<string, int>();
+        var caching = new CachingFgaAuthorizer(new TenantFga("contoso", calls, allowedIn: "fabrikam"), cache, state,
+            Options.Create(new OpenFgaOptions { CacheSeconds = 60 }), null, new FgaCacheInvalidator(cache));
+
+        Assert.False((await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].Allowed);           // contoso: cached "no"
+        Assert.True((await caching.ForTenant("fabrikam").CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].Allowed);
+        Assert.True((await caching.ForTenant("fabrikam").CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].FromCache);
+        Assert.False((await caching.CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct))[0].Allowed);
+        Assert.Equal(1, calls["contoso"]);
+        Assert.Equal(1, calls["fabrikam"]);
+    }
+
+    [Fact]
+    public async Task A_tenant_without_a_store_is_denied_without_asking_openfga()
+    {
+        var state = new FgaState();
+        state.Set("store-c", "model1");   // the default tenant only
+        var fga = new OpenFgaAuthorizer(new OpenFga.Sdk.Client.OpenFgaClient(new OpenFga.Sdk.Client.ClientConfiguration { ApiUrl = "http://127.0.0.1:9" }),
+            state, Microsoft.Extensions.Logging.Abstractions.NullLogger<OpenFgaAuthorizer>.Instance);
+
+        var r = await fga.ForTenant("northwind").CheckAsync(Grant, FgaConsistency.MinimizeLatency, Ct);
+        Assert.False(r[0].Allowed);
+        Assert.Contains("northwind", r[0].Error);
+    }
+
+    [Fact]
+    public void Each_tenant_has_its_own_store_settings()
+    {
+        var o = new OpenFgaOptions
+        {
+            Tenants = { ["fabrikam"] = new OpenFgaTenantOptions { TuplesPath = "policies/fga/tuples.fabrikam.json" } }
+        };
+        Assert.Equal(["contoso", "fabrikam"], o.AllTenants);
+        Assert.Equal(("decision-gateway", "policies/fga/tuples.json"), (o.For("contoso").StoreName, o.For("contoso").TuplesPath));
+        Assert.Equal(("decision-gateway-fabrikam", "policies/fga/tuples.fabrikam.json"), (o.For("fabrikam").StoreName, o.For("fabrikam").TuplesPath));
+        Assert.Throws<InvalidOperationException>(() => o.For("northwind"));
+    }
+}
+
 public sealed class CacheFlushRaceTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;

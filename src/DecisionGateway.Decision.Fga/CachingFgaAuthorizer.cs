@@ -24,8 +24,13 @@ public sealed class CachingFgaAuthorizer(
     FgaState state,
     IOptions<OpenFgaOptions> options,
     FgaMetrics? metrics = null,
-    FgaCacheInvalidator? invalidator = null) : IFgaAuthorizer
+    FgaCacheInvalidator? invalidator = null,
+    string tenant = Tenancy.Default) : IFgaAuthorizer
 {
+    /// <summary>The same cache over another tenant's store (keys start with the store id, so tenants never share answers).</summary>
+    public IFgaAuthorizer ForTenant(string other) => other == tenant ? this
+        : new CachingFgaAuthorizer(inner.ForTenant(other), cache, state, options, metrics, invalidator, other);
+
     public const string CacheTag = "fga";
 
     private static readonly HybridCacheEntryOptions ReadOnly = new()
@@ -47,7 +52,7 @@ public sealed class CachingFgaAuthorizer(
 
         for (var i = 0; i < checks.Count; i++)
         {
-            if (!checks[i].Cacheable || consistency == FgaConsistency.HigherConsistency || !state.Ready)
+            if (!checks[i].Cacheable || consistency == FgaConsistency.HigherConsistency || state.For(tenant) is null)
             {
                 misses.Add(i);
                 bypassed++;
@@ -78,7 +83,7 @@ public sealed class CachingFgaAuthorizer(
             {
                 var r = fresh[j];
                 results[misses[j]] = r;
-                if (r.Check.Cacheable && r.Error is null && state.Ready)
+                if (r.Check.Cacheable && r.Error is null && state.For(tenant) is not null)
                     await cache.SetAsync(Key(r.Check, generation), new CachedCheck(r.Allowed), entry, [CacheTag], ct);
             }
         }
@@ -94,6 +99,7 @@ public sealed class CachingFgaAuthorizer(
         var tuples = c.ContextualTuples is { Count: > 0 }
             ? Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", c.ContextualTuples.Select(t => t.ToString()).Order(StringComparer.Ordinal)))))[..16]
             : "-";
-        return $"fga:{state.StoreId}:{state.ModelId}:{generation}:{c.User}|{c.Relation}|{c.Object}|{ctx}|{tuples}";
+        var store = state.For(tenant);
+        return $"fga:{store?.StoreId}:{store?.ModelId}:{generation}:{c.User}|{c.Relation}|{c.Object}|{ctx}|{tuples}";
     }
 }

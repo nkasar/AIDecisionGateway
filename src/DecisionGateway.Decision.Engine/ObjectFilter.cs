@@ -94,7 +94,7 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
             if (p.IsDelegated) checks.Add(new FgaCheck(p.Subject, relation, obj, ContextualTuples: membership));
         }
 
-        var results = await fga.CheckAsync(checks, FgaConsistency.MinimizeLatency, ct);
+        var results = await fga.ForTenant(p.TenantId).CheckAsync(checks, FgaConsistency.MinimizeLatency, ct);
         if (results.FirstOrDefault(x => x.Error is not null) is { } failed)
         {
             (logger ?? NullLogger<ObjectFilter>.Instance).LogError("Filter checks failed ({Error}); keeping nothing", failed.Error);

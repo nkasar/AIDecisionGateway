@@ -10,8 +10,8 @@ using OpenFga.Sdk.Model;
 namespace DecisionGateway.Decision.Fga;
 
 /// <summary>
-/// Walking-skeleton helper: makes sure the OpenFGA store exists, writes the authorization model
-/// and seeds the relationship tuples. In production, the model ships through policy CI/CD and
+/// Walking-skeleton helper: makes sure each tenant's OpenFGA store exists (P3.9: one per tenant), writes the
+/// authorization model and seeds the relationship tuples. In production, the model ships through policy CI/CD and
 /// tuples come from the registry and identity-provider sync workers.
 /// </summary>
 public sealed class OpenFgaBootstrapper(
@@ -31,29 +31,37 @@ public sealed class OpenFgaBootstrapper(
         var o = options.Value;
         if (!o.Bootstrap)
         {
-            if (o.StoreId is null || o.AuthorizationModelId is null)
-                logger.LogError("OpenFGA bootstrap is off but StoreId/AuthorizationModelId are not configured; all checks will be denied.");
-            else
+            foreach (var tenant in o.AllTenants)
             {
-                if (o.SyncAgentGrants) await SyncGrantsWithRetryAsync(o.StoreId, o.AuthorizationModelId, stoppingToken);
-                state.Set(o.StoreId, o.AuthorizationModelId);
+                var t = o.For(tenant);
+                if (t.StoreId is null || t.AuthorizationModelId is null)
+                {
+                    logger.LogError("OpenFGA bootstrap is off but tenant {Tenant} has no StoreId/AuthorizationModelId; its checks will be denied.", tenant);
+                    continue;
+                }
+                if (o.SyncAgentGrants) await SyncGrantsWithRetryAsync(tenant, t.StoreId, t.AuthorizationModelId, stoppingToken);
+                state.Set(tenant, t.StoreId, t.AuthorizationModelId);
             }
             return;
         }
 
-        for (var attempt = 1; !stoppingToken.IsCancellationRequested; attempt++)
+        // The default tenant first: single-tenant deployments become ready exactly as before.
+        foreach (var tenant in o.AllTenants)
         {
-            try
+            for (var attempt = 1; !stoppingToken.IsCancellationRequested; attempt++)
             {
-                await BootstrapAsync(o, stoppingToken);
-                return;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                var delay = TimeSpan.FromSeconds(Math.Min(10, attempt * 2));
-                logger.LogWarning("OpenFGA bootstrap attempt {Attempt} failed ({Error}); retrying in {Delay}s",
-                    attempt, ex.Message, delay.TotalSeconds);
-                await Task.Delay(delay, stoppingToken);
+                try
+                {
+                    await BootstrapAsync(o, tenant, o.For(tenant), stoppingToken);
+                    break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    var delay = TimeSpan.FromSeconds(Math.Min(10, attempt * 2));
+                    logger.LogWarning("OpenFGA bootstrap attempt {Attempt} failed ({Error}); retrying in {Delay}s",
+                        attempt, ex.Message, delay.TotalSeconds);
+                    await Task.Delay(delay, stoppingToken);
+                }
             }
         }
     }
@@ -64,15 +72,16 @@ public sealed class OpenFgaBootstrapper(
         return stores.Stores.Where(s => s.Name == name).OrderBy(s => s.CreatedAt).ThenBy(s => s.Id, StringComparer.Ordinal).FirstOrDefault()?.Id;
     }
 
-    private async Task BootstrapAsync(OpenFgaOptions o, CancellationToken ct)
+    private async Task BootstrapAsync(OpenFgaOptions o, string tenant, OpenFgaTenantOptions t, CancellationToken ct)
     {
-        var existing = await OldestStoreAsync(o.StoreName, ct);
+        var storeName = t.StoreName!;
+        var existing = await OldestStoreAsync(storeName, ct);
         var storeId = existing;
         if (storeId is null)
         {
             // Replicas starting together may each create one (P3.7): all of them then use the oldest, and drop their own.
-            var created = (await client.CreateStore(new ClientCreateStoreRequest { Name = o.StoreName }, null, ct)).Id;
-            storeId = await OldestStoreAsync(o.StoreName, ct) ?? created;
+            var created = (await client.CreateStore(new ClientCreateStoreRequest { Name = storeName }, null, ct)).Id;
+            storeId = await OldestStoreAsync(storeName, ct) ?? created;
             if (storeId != created)
             {
                 logger.LogInformation("Another replica created OpenFGA store {StoreId} first; deleting {Created}", storeId, created);
@@ -91,7 +100,8 @@ public sealed class OpenFgaBootstrapper(
         var written = await client.WriteAuthorizationModel(model, new ClientWriteOptions { StoreId = storeId }, ct);
         var modelId = written.AuthorizationModelId;
 
-        var tuples = JsonSerializer.Deserialize<List<SeedTuple>>(await File.ReadAllTextAsync(Resolve(o.TuplesPath), ct), Json) ?? [];
+        var tuples = t.TuplesPath is null ? []
+            : JsonSerializer.Deserialize<List<SeedTuple>>(await File.ReadAllTextAsync(Resolve(t.TuplesPath), ct), Json) ?? [];
         // Seed consents belong to the users once written: a user may have revoked one since, so they are only seeded
         // while the store has no consent at all (a new store, or one from before P2.6), never again on restart.
         if (existing is not null && await HasConsentsAsync(storeId, ct))
@@ -123,21 +133,21 @@ public sealed class OpenFgaBootstrapper(
         if (o.SyncAgentGrants)
         {
             await WaitForRegistryAsync(ct);
-            await grants.SyncAsync(storeId, modelId, await registry.ListAgentsAsync(ct), ct);
+            await grants.SyncAsync(storeId, modelId, await registry.ForTenant(tenant).ListAgentsAsync(ct), ct);
         }
 
-        state.Set(storeId, modelId);
-        logger.LogInformation("OpenFGA ready: store {StoreId}, model {ModelId}, {Count} seed tuples", storeId, modelId, tuples.Count);
+        state.Set(tenant, storeId, modelId);
+        logger.LogInformation("OpenFGA ready for tenant {Tenant}: store {StoreId}, model {ModelId}, {Count} seed tuples", tenant, storeId, modelId, tuples.Count);
     }
 
-    private async Task SyncGrantsWithRetryAsync(string storeId, string modelId, CancellationToken ct)
+    private async Task SyncGrantsWithRetryAsync(string tenant, string storeId, string modelId, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
         {
             try
             {
                 await WaitForRegistryAsync(ct);
-                await grants.SyncAsync(storeId, modelId, await registry.ListAgentsAsync(ct), ct);
+                await grants.SyncAsync(storeId, modelId, await registry.ForTenant(tenant).ListAgentsAsync(ct), ct);
                 return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

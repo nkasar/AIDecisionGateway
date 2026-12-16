@@ -13,8 +13,11 @@ namespace DecisionGateway.Decision.Fga;
 /// it was given. The tuples are the only copy, so what the Consent Center shows is exactly what the gateway enforces.
 /// The history (who granted or revoked what, when) is in the decision audit chain.
 /// </summary>
-public sealed class FgaConsentStore(OpenFgaClient client, FgaState state) : IConsentStore
+public sealed class FgaConsentStore(OpenFgaClient client, FgaState state, string tenant = Tenancy.Default) : IConsentStore
 {
+    /// <summary>Consents are kept in the user's tenant's store (P3.9).</summary>
+    public IConsentStore ForTenant(string other) => other == tenant ? this : new FgaConsentStore(client, state, other);
+
     public const string Relation = "delegator", ObjectType = "delegation", Condition = "consent_valid";
 
     public async Task<IReadOnlyList<ConsentRecord>> ListAsync(string? user, string? agent, DateTimeOffset now, CancellationToken ct = default)
@@ -102,9 +105,9 @@ public sealed class FgaConsentStore(OpenFgaClient client, FgaState state) : ICon
 
     private static string Timestamp(DateTimeOffset t) => t.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
 
-    private (string StoreId, string ModelId) Store() => state.Ready
-        ? (state.StoreId!, state.ModelId!)
-        : throw new InvalidOperationException("OpenFGA is not ready yet.");
+    private (string StoreId, string ModelId) Store() => state.For(tenant) is { } s
+        ? (s.StoreId, s.ModelId)
+        : throw new InvalidOperationException($"OpenFGA has no store for tenant {tenant} (yet).");
 
     private async Task WriteAsync(ClientWriteRequest request, string storeId, string modelId, CancellationToken ct)
     {

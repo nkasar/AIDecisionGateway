@@ -226,7 +226,7 @@ app.MapPost("/v1/admin/cache/flush", async (FgaCacheInvalidator invalidator, Can
     await invalidator.FlushAsync(ct);
     return Results.NoContent();
 }).RequireAuthorization("admin");
-app.MapGet("/v1/admin/fga", (FgaState s) => Results.Ok(new { s.Ready, s.StoreId, s.ModelId })).RequireAuthorization("admin");
+app.MapGet("/v1/admin/fga", (FgaState s) => Results.Ok(new { s.Ready, s.StoreId, s.ModelId, tenants = s.Stores })).RequireAuthorization("admin");
 
 app.Run();
 

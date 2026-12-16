@@ -33,7 +33,13 @@ public sealed class RegistryGrantSyncService(
             {
                 try
                 {
-                    var (added, removed) = await grants.SyncAsync(state.StoreId!, state.ModelId!, await registry.ListAgentsAsync(stoppingToken), stoppingToken);
+                    // P3.9: each tenant's agents into its own store.
+                    int added = 0, removed = 0;
+                    foreach (var (tenant, store) in state.Stores.OrderBy(s => s.Key, StringComparer.Ordinal))
+                    {
+                        var (a, r) = await grants.SyncAsync(store.StoreId, store.ModelId, await registry.ForTenant(tenant).ListAgentsAsync(stoppingToken), stoppingToken);
+                        (added, removed) = (added + a, removed + r);
+                    }
                     await invalidator.FlushAsync(stoppingToken);
                     logger.LogInformation("Registry revision {Revision}: agent grants synced (+{Added} -{Removed}), FGA cache flushed", revision, added, removed);
                     break;

@@ -28,29 +28,73 @@ public sealed class OpenFgaOptions
 
     /// <summary>Make the store's <c>allowed_agent</c> grants match the agent manifests at startup.</summary>
     public bool SyncAgentGrants { get; set; } = true;
+
+    /// <summary>
+    /// Tenants besides the default one (P3.9), each with its own store; the settings above are the default tenant's.
+    /// Calls from a tenant that has no store are denied.
+    /// </summary>
+    public Dictionary<string, OpenFgaTenantOptions> Tenants { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>The store name, seed tuples and (bootstrap off) ids of a tenant; the default tenant's are the ones above.</summary>
+    public OpenFgaTenantOptions For(string tenant) => tenant == Tenancy.Default
+        ? new OpenFgaTenantOptions { StoreName = StoreName, TuplesPath = TuplesPath, StoreId = StoreId, AuthorizationModelId = AuthorizationModelId }
+        : Tenants.GetValueOrDefault(tenant) is { } t
+            ? t with { StoreName = t.StoreName ?? $"{StoreName}-{tenant}" }
+            : throw new InvalidOperationException($"Tenant {tenant} has no OpenFGA settings.");
+
+    /// <summary>The default tenant, then the others by name.</summary>
+    public IEnumerable<string> AllTenants => [Tenancy.Default, .. Tenants.Keys.Where(t => t != Tenancy.Default).Order(StringComparer.Ordinal)];
+}
+
+public sealed record OpenFgaTenantOptions
+{
+    /// <summary>Default: the default tenant's store name plus <c>-{tenant}</c>.</summary>
+    public string? StoreName { get; init; }
+
+    /// <summary>Seed tuples (users, groups, resources); none when unset.</summary>
+    public string? TuplesPath { get; init; }
+
+    /// <summary>Used when bootstrap is off.</summary>
+    public string? StoreId { get; init; }
+    public string? AuthorizationModelId { get; init; }
 }
 
 /// <summary>Store and model the PDP is pinned to. Set by the bootstrapper or from configuration.</summary>
 public sealed class FgaState
 {
-    private volatile string? _storeId;
-    private volatile string? _modelId;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, FgaStore> _stores = new(StringComparer.Ordinal);
 
-    public string? StoreId => _storeId;
-    public string? ModelId => _modelId;
-    public bool Ready => _storeId is not null && _modelId is not null;
+    /// <summary>The default tenant's store (what a single-tenant deployment has).</summary>
+    public string? StoreId => For(Tenancy.Default)?.StoreId;
+    public string? ModelId => For(Tenancy.Default)?.ModelId;
+    public bool Ready => IsReady(Tenancy.Default);
 
-    public void Set(string storeId, string modelId) { _storeId = storeId; _modelId = modelId; }
+    /// <summary>Each tenant's store and model (P3.9). A tenant with none is denied every check.</summary>
+    public IReadOnlyDictionary<string, FgaStore> Stores => _stores;
+
+    public FgaStore? For(string tenant) => _stores.GetValueOrDefault(tenant);
+    public bool IsReady(string tenant) => _stores.ContainsKey(tenant);
+
+    public void Set(string storeId, string modelId) => Set(Tenancy.Default, storeId, modelId);
+    public void Set(string tenant, string storeId, string modelId) => _stores[tenant] = new FgaStore(storeId, modelId);
 }
 
+/// <summary>One tenant's OpenFGA store and the authorization model it is pinned to.</summary>
+public sealed record FgaStore(string StoreId, string ModelId);
+
 /// <summary>Runs all checks for one decision as a single OpenFGA BatchCheck call.</summary>
-public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILogger<OpenFgaAuthorizer> logger) : IFgaAuthorizer
+public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILogger<OpenFgaAuthorizer> logger, string tenant = Tenancy.Default) : IFgaAuthorizer
 {
+    public string Tenant => tenant;
+
+    public IFgaAuthorizer ForTenant(string other) => other == tenant ? this : new OpenFgaAuthorizer(client, state, logger, other);
+
     public async Task<IReadOnlyList<FgaCheckResult>> CheckAsync(
         IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
     {
         if (checks.Count == 0) return [];
-        if (!state.Ready) return checks.Select(c => new FgaCheckResult(c, false, "FGA store not ready")).ToList();
+        if (state.For(tenant) is not { } store)
+            return checks.Select(c => new FgaCheckResult(c, false, $"No OpenFGA store for tenant {tenant}")).ToList();
 
         var request = new ClientBatchCheckRequest
         {
@@ -68,8 +112,8 @@ public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILog
         };
         var options = new ClientBatchCheckOptions
         {
-            StoreId = state.StoreId,
-            AuthorizationModelId = state.ModelId,
+            StoreId = store.StoreId,
+            AuthorizationModelId = store.ModelId,
             Consistency = consistency == FgaConsistency.HigherConsistency
                 ? ConsistencyPreference.HIGHERCONSISTENCY
                 : ConsistencyPreference.MINIMIZELATENCY

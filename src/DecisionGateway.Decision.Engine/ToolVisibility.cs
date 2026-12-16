@@ -49,7 +49,7 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
             Agent = agent
         }, includeConsent: false));
         var all = perTool.Values.SelectMany(c => c).DistinctBy(c => c.ToString()).ToList();
-        var results = (await fga.CheckAsync(all, FgaConsistency.MinimizeLatency, ct))
+        var results = (await fga.ForTenant(p.TenantId).CheckAsync(all, FgaConsistency.MinimizeLatency, ct))
             .ToDictionary(r => r.Check.ToString(), r => r.Allowed && r.Error is null);
 
         return candidates

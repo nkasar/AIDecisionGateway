@@ -51,6 +51,9 @@ public interface ITokenRevocations
 /// <summary>Reads, grants and revokes consents (the Consent Center's store).</summary>
 public interface IConsentStore
 {
+    /// <summary>One tenant's consents (P3.9: they live in the tenant's OpenFGA store). Without it, the default tenant's.</summary>
+    IConsentStore ForTenant(string tenant) => this;
+
     Task<IReadOnlyList<ConsentRecord>> ListAsync(string? user, string? agent, DateTimeOffset now, CancellationToken ct = default);
     Task GrantAsync(IReadOnlyList<ConsentRecord> consents, CancellationToken ct = default);
     /// <summary>Revokes the user's consent for the agent: for one tool, or for every tool when <paramref name="tool"/> is null. Returns the tools revoked.</summary>

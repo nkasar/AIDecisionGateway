@@ -33,7 +33,7 @@ public static partial class ConsentEndpoints
             return Results.Ok(new
             {
                 user,
-                consents = await store.ListAsync(user, null, clock.GetUtcNow(), ct),
+                consents = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).ListAsync(user, null, clock.GetUtcNow(), ct),
                 agents = await ConsentableAsync(registry.ForTenant(PrincipalFactory.TenantOf(http.User)), ct)
             });
         });
@@ -81,7 +81,7 @@ public static partial class ConsentEndpoints
                 return AdminEndpoints.StepUp(http, challenge, "Allowing an agent to use a tier-3 tool");
 
             var records = tools.Select(t => new ConsentRecord(caller.Actor, agent.Id, t, body.Kind, now, expires, task, true)).ToList();
-            await store.GrantAsync(records, ct);
+            await store.ForTenant(PrincipalFactory.TenantOf(http.User)).GrantAsync(records, ct);
             var audited = await AdminEndpoints.TryAuditAsync(audit, Record(caller.Actor, agent.Id, tools, "CONSENT.GRANTED",
                 $"{body.Kind}{(expires is { } x ? $" until {x:u}" : "")}{(task is null ? "" : $" for task {task}")}", DecisionOutcome.Permit, now), logs, ct);
             return Results.Ok(new { consents = records, auditId = audited?.DecisionId });
@@ -92,7 +92,7 @@ public static partial class ConsentEndpoints
             TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
         {
             var user = AdminCaller.From(http.User).Actor;
-            var revoked = await store.RevokeAsync(user, agent, tool, ct);
+            var revoked = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, agent, tool, ct);
             if (revoked.Count == 0) return Results.NotFound();
             await AdminEndpoints.TryAuditAsync(audit, Record(user, agent, revoked, "CONSENT.REVOKED", "revoked by the user", DecisionOutcome.Deny, clock.GetUtcNow()), logs, ct);
             return Results.NoContent();
@@ -106,15 +106,16 @@ public static partial class ConsentEndpoints
             var now = clock.GetUtcNow();
             // Tokens first: even if OpenFGA is slow, the agent's tokens for this user stop working now.
             await tokens.RevokeAsync(user, $"agent:{agent}", now, ct);
-            var revoked = await store.RevokeAsync(user, agent, null, ct);
+            var revoked = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, agent, null, ct);
             var audited = await AdminEndpoints.TryAuditAsync(audit, Record(user, agent, revoked, "CONSENT.AGENT_REVOKED",
                 string.IsNullOrWhiteSpace(body?.Reason) ? "revoked by the user, with the agent's tokens" : body.Reason.Trim(), DecisionOutcome.Deny, now), logs, ct);
             return Results.Ok(new { agent, tools = revoked, tokensRevokedBefore = now, auditId = audited?.DecisionId });
         });
 
         // ---- For admins: consents per agent, for review ----
-        app.MapGet("/v1/admin/consents", async (string? agent, string? user, IConsentStore store, TimeProvider clock, CancellationToken ct) =>
-            Results.Ok(await store.ListAsync(user, agent, clock.GetUtcNow(), ct)))
+        // An admin reviews their own tenant's consents (P3.9).
+        app.MapGet("/v1/admin/consents", async (string? agent, string? user, IConsentStore store, System.Security.Claims.ClaimsPrincipal caller, TimeProvider clock, CancellationToken ct) =>
+            Results.Ok(await store.ForTenant(PrincipalFactory.TenantOf(caller)).ListAsync(user, agent, clock.GetUtcNow(), ct)))
             .RequireAuthorization(AdminAuth.AdminReadPolicy);
     }
 

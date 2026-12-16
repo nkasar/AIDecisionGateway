@@ -161,7 +161,7 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
     {
         var checks = BuildChecks(ctx);
         var consistency = ctx.Tool!.RiskTier >= 2 ? FgaConsistency.HigherConsistency : FgaConsistency.MinimizeLatency;
-        var results = await fga.CheckAsync(checks, consistency, ct);
+        var results = await fga.ForTenant(ctx.Principal.TenantId).CheckAsync(checks, consistency, ct);   // P3.9: the tenant's store
 
         var failed = results.FirstOrDefault(r => r.Error is not null);
         if (failed is not null)

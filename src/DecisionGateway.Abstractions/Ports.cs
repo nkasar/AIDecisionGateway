@@ -29,6 +29,12 @@ public sealed record FgaCheckResult(FgaCheck Check, bool Allowed, string? Error 
 
 public interface IFgaAuthorizer
 {
+    /// <summary>
+    /// Checks against one tenant's OpenFGA store (P3.9, ADR 0014: a store per tenant). An authorizer with one store
+    /// returns itself; without it, checks go to the <see cref="Tenancy.Default"/> tenant's store.
+    /// </summary>
+    IFgaAuthorizer ForTenant(string tenant) => this;
+
     Task<IReadOnlyList<FgaCheckResult>> CheckAsync(
         IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default);
 }
