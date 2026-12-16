@@ -232,6 +232,25 @@ public sealed class SiemExportTests : IDisposable
     }
 
     [Fact]
+    public void The_siem_follows_each_tenants_audit_chain_on_its_own()
+    {
+        var ledger = new SiemLedger(TimeProvider.System);
+        object Rec(long seq, string tenant, long? tenantSequence, string prev, string hash) =>
+            new { position = seq, data = new { sequence = seq, tenant, tenantSequence, prevHash = prev, hash } };
+        var result = ledger.Apply(JsonSerializer.SerializeToElement(new
+        {
+            stream = "decisions", batch = 1, after = 0,
+            records = new[]
+            {
+                Rec(1, "contoso", null, "g", "a"), Rec(2, "*", null, "a", "b"),          // the shared chain from before P3.9
+                Rec(3, "contoso", 1, "g", "c"), Rec(4, "fabrikam", 1, "g", "d"),         // then one chain per tenant
+                Rec(5, "contoso", 2, "c", "e"), Rec(6, "fabrikam", 2, "d", "f"), Rec(7, "fabrikam", 3, "e", "h")
+            }
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull }));
+        Assert.Equal([7L], result.ChainBreaks);   // 7 points at contoso's record, not fabrikam's
+    }
+
+    [Fact]
     public async Task The_http_source_reads_both_log_shapes_with_a_service_token()
     {
         var calls = new List<string>();

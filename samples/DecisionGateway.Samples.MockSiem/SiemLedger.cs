@@ -7,7 +7,12 @@ public sealed class StreamLedger
 {
     public string Stream { get; init; } = "";
     public long Position { get; set; }
-    public string? LastHash { get; set; }
+    /// <summary>
+    /// The last hash of each hash chain in the stream. The decision audit has one chain per tenant (P3.9): a record with
+    /// a <c>tenantSequence</c> follows its tenant's previous record; one without it, the shared chain from before.
+    /// Other streams have one chain.
+    /// </summary>
+    public Dictionary<string, string?> LastHashes { get; } = new(StringComparer.Ordinal);
     public long Records { get; set; }
     public long Batches { get; set; }
     public long Duplicates { get; set; }
@@ -52,7 +57,7 @@ public sealed class SiemLedger(TimeProvider clock)
             {
                 gap = $"{s.Position + 1}..{after}";
                 s.Gaps.Add(gap);
-                s.LastHash = null; // the chain can't be followed across what is missing
+                s.LastHashes.Clear(); // the chains can't be followed across what is missing
             }
             int fresh = 0, dupes = 0;
             var breaks = new List<long>();
@@ -62,8 +67,10 @@ public sealed class SiemLedger(TimeProvider clock)
                 if (position <= s.Position) { dupes++; continue; }
                 var data = r.GetProperty("data");
                 var prev = data.TryGetProperty("prevHash", out var p) ? p.GetString() : null;
-                if (s.LastHash is not null && prev != s.LastHash) breaks.Add(position);
-                s.LastHash = data.TryGetProperty("hash", out var h) ? h.GetString() : null;
+                var chain = data.TryGetProperty("tenantSequence", out var ts) && ts.ValueKind == JsonValueKind.Number
+                    && data.TryGetProperty("tenant", out var t) ? t.GetString() ?? "" : "";
+                if (s.LastHashes.GetValueOrDefault(chain) is { } last && prev != last) breaks.Add(position);
+                s.LastHashes[chain] = data.TryGetProperty("hash", out var h) ? h.GetString() : null;
                 s.Position = position;
                 fresh++;
             }
