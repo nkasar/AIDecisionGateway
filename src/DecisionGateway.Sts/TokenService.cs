@@ -102,6 +102,9 @@ public sealed partial class TokenService
     private static TokenError DpopRequired(string agentId) => new(Dpop.InvalidProof,
         $"Agent '{agentId}' must prove possession of a key: send a DPoP proof (RFC 9449) with the token request.");
 
+    /// <summary>The tenant a client's tokens carry (P3.9).</summary>
+    public string TenantOf(StsClient client) => string.IsNullOrWhiteSpace(client.Tenant) ? _options.Tenant : client.Tenant;
+
     /// <summary>A token this STS issues to itself for a service audience (e.g. reading the registry).</summary>
     public TokenResult SelfToken(string audience, string scope) => Issue(new Dictionary<string, object>
     {
@@ -130,7 +133,7 @@ public sealed partial class TokenService
             ["sub"] = $"user:{user.Username}",
             ["scope"] = scope,
             ["groups"] = user.Groups.ToArray(),
-            ["tid"] = _options.Tenant,
+            ["tid"] = string.IsNullOrWhiteSpace(user.Tenant) ? _options.Tenant : user.Tenant,
             ["acr"] = mfa ? AuthStrength.Mfa : AuthStrength.Password,
             ["auth_time"] = _clock.GetUtcNow().ToUnixTimeSeconds()
         }, _options.UserTokenAudience, scope, Lifetime);
@@ -152,7 +155,7 @@ public sealed partial class TokenService
                 ["sub"] = client.Subject ?? $"service:{client.ClientId}",
                 ["client_id"] = client.ClientId,
                 ["scope"] = granted,
-                ["tid"] = _options.Tenant
+                ["tid"] = TenantOf(client)
             }, audience, granted, Lifetime);
         }
         if (!string.IsNullOrWhiteSpace(audience))
@@ -168,7 +171,7 @@ public sealed partial class TokenService
                 ["sub"] = client.Subject ?? $"pep:{client.ClientId}",
                 ["client_id"] = client.ClientId,
                 ["scope"] = DiscoveryScope,
-                ["tid"] = _options.Tenant
+                ["tid"] = TenantOf(client)
             }, audience, DiscoveryScope, TimeSpan.FromSeconds(_options.ToolTokenLifetimeSeconds));
         }
         var scope = Narrow(requestedScope, client.Scopes);
@@ -177,7 +180,7 @@ public sealed partial class TokenService
             ["sub"] = client.Subject ?? $"agent:{client.ClientId}",
             ["client_id"] = client.ClientId,
             ["scope"] = scope,
-            ["tid"] = _options.Tenant
+            ["tid"] = TenantOf(client)
         };
         return Issue(Bind(claims, dpopThumbprint), _options.GatewayAudience, scope, Lifetime);
     }
@@ -193,9 +196,13 @@ public sealed partial class TokenService
         if (!actor.GrantTypes.Contains("token-exchange"))
             throw new TokenError("unauthorized_client", "Client may not use token exchange.");
         var subject = await ValidateSubjectAsync(subjectToken, subjectTokenType);
+        // P3.9: an agent acts only for users of its own tenant; the tenant comes from the tokens, never the request.
+        if (subject.Tenant != TenantOf(actor))
+            throw new TokenError("invalid_grant", "The user and the agent belong to different tenants.");
 
         var scope = Narrow(requestedScope, actor.Scopes.Intersect(subject.Scopes).ToList());
-        var act = new Dictionary<string, object> { ["sub"] = $"agent:{actor.ClientId}" };
+        // The agent's name, which tenants may share; the client id is unique across tenants.
+        var act = new Dictionary<string, object> { ["sub"] = $"agent:{AgentIdOf(actor) ?? actor.ClientId}" };
         if (subject.Act is { } previousAct)
             act["act"] = previousAct; // nested chain, current actor outermost
 

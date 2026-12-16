@@ -185,6 +185,43 @@ public sealed class TokenServiceTests
         return new TokenService(o, new SigningKeyStore(o), TimeProvider.System, external);
     }
 
+    private static StsOptions TwoTenants()
+    {
+        var o = Options_();
+        o.Users.Add(new StsUser { Username = "erin", Tenant = "fabrikam", Scopes = ["invoices.read"] });
+        // fabrikam's own report-bot: the same agent name as contoso's, a different client id.
+        o.Clients.Add(new StsClient { ClientId = "fabrikam.report-bot", ClientSecret = "f1", GrantTypes = ["client_credentials", "token-exchange"],
+                                      Scopes = ["invoices.read"], Subject = "agent:report-bot", Tenant = "fabrikam" });
+        return o;
+    }
+
+    [Fact]
+    public void Tokens_carry_the_tenant_of_the_client_or_user()
+    {
+        var sts = Sts(TwoTenants());
+        var fab = new JsonWebToken(sts.ClientCredentials(sts.AuthenticateClient("fabrikam.report-bot", "f1"), null).AccessToken);
+        var con = new JsonWebToken(sts.ClientCredentials(sts.AuthenticateClient("report-bot", "s3"), null).AccessToken);
+
+        Assert.Equal(("agent:report-bot", "fabrikam"), (fab.Subject, fab.GetPayloadValue<string>("tid")));
+        Assert.Equal(("agent:report-bot", "contoso"), (con.Subject, con.GetPayloadValue<string>("tid")));
+        Assert.Equal("fabrikam", new JsonWebToken(sts.DevLogin("erin").AccessToken).GetPayloadValue<string>("tid"));
+    }
+
+    [Fact]
+    public async Task An_agent_cannot_act_for_a_user_of_another_tenant()
+    {
+        var sts = Sts(TwoTenants());
+        var cross = await Assert.ThrowsAsync<TokenError>(() => sts.ExchangeAsync(sts.AuthenticateClient("invoice-assistant", "s1"),
+            sts.DevLogin("erin").AccessToken, TokenService.AccessTokenType, null, null));
+        Assert.Equal("invalid_grant", cross.Error);
+
+        var own = await sts.ExchangeAsync(sts.AuthenticateClient("fabrikam.report-bot", "f1"), sts.DevLogin("erin").AccessToken,
+            TokenService.AccessTokenType, null, null);
+        var jwt = new JsonWebToken(own.AccessToken);
+        Assert.Equal("fabrikam", jwt.GetPayloadValue<string>("tid"));
+        Assert.Contains("agent:report-bot", jwt.GetPayloadValue<System.Text.Json.JsonElement>("act").GetRawText()); // the agent's name, not its client id
+    }
+
     [Fact]
     public async Task Token_exchange_adds_actor_and_narrows_scopes()
     {

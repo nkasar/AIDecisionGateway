@@ -18,6 +18,10 @@ public sealed class StsOptions
     /// <summary>Upper bound for downstream tool tokens.</summary>
     public int ToolTokenLifetimeSeconds { get; set; } = 60;
 
+    /// <summary>
+    /// The tenant of users, agents and services that name none of their own (P3.9). A token always carries a tenant
+    /// (<c>tid</c>); it is never taken from a request.
+    /// </summary>
     public string Tenant { get; set; } = "contoso";
 
     /// <summary>
@@ -78,6 +82,9 @@ public sealed class StsUser
     public required string Username { get; set; }
     public List<string> Scopes { get; set; } = [];
     public List<string> Groups { get; set; } = [];
+
+    /// <summary>The user's tenant; <see cref="StsOptions.Tenant"/> when not set.</summary>
+    public string? Tenant { get; set; }
 }
 
 public sealed class StsClient
@@ -103,4 +110,10 @@ public sealed class StsClient
     /// agent's <c>requireDpop</c> (default: risk tier 2 and up) decides.
     /// </summary>
     public bool RequireDpop { get; set; }
+
+    /// <summary>
+    /// The tenant this client belongs to (P3.9); <see cref="StsOptions.Tenant"/> when not set. Agents in different
+    /// tenants may share a name (<see cref="Subject"/>), never a client id. An agent acts only for users of its tenant.
+    /// </summary>
+    public string? Tenant { get; set; }
 }
