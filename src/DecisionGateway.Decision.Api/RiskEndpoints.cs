@@ -37,7 +37,7 @@ public static class RiskEndpoints
                 return Results.NotFound(new { error = "unknown_agent" });
 
             var detail = report.Status is { } s ? $"HTTP {s}" : report.Error is { Length: > 0 } e ? e[..Math.Min(e.Length, 200)] : null;
-            await monitor.ToolFailedAsync(agent, principal.Subject, decision.Tool, detail, ct);
+            await monitor.ToolFailedAsync(principal.TenantId, agent, principal.Subject, decision.Tool, detail, ct);
             return Results.NoContent();
         }).RequireAuthorization("agent").WithName("ReportToolResult");
 
@@ -62,7 +62,9 @@ public static class RiskEndpoints
             });
         }).RequireAuthorization(AdminAuth.AdminReadPolicy);
 
-        risk.MapGet("/pauses", async (IRiskCounters c, TimeProvider clock, CancellationToken ct) => Results.Ok(await c.PausesAsync(clock.GetUtcNow(), ct)))
+        // P3.9: an admin sees and lifts the pauses of their own tenant.
+        risk.MapGet("/pauses", async (IRiskCounters c, HttpContext http, TimeProvider clock, CancellationToken ct) =>
+                Results.Ok(await c.ForTenant(AdminCaller.From(http.User).Tenant).PausesAsync(clock.GetUtcNow(), ct)))
             .RequireAuthorization(AdminAuth.AdminReadPolicy);
 
         // Lifting a pause turns an agent's calls back on: like releasing a kill switch, it needs a recent MFA sign-in
@@ -73,12 +75,13 @@ public static class RiskEndpoints
             var caller = AdminCaller.From(http.User);
             if (caller.NeedsStepUp(AdminEndpoints.OperatorPolicy(o.Value), clock.GetUtcNow()) is { } challenge)
                 return AdminEndpoints.StepUp(http, challenge, "Lifting a pause");
+            c = c.ForTenant(caller.Tenant);
             var id = GatewayPrincipal.IdOf(agent);
             if (await c.GetPauseAsync(id, subject, clock.GetUtcNow(), ct) is not { } pause) return Results.NotFound();
             try
             {
                 await audit.AppendAsync(RiskMonitor.PauseRecord(pause, "RISK.PAUSE_LIFTED", caller.Actor,
-                    string.IsNullOrWhiteSpace(reason) ? "lifted; no reason given" : reason.Trim()), ct);
+                    string.IsNullOrWhiteSpace(reason) ? "lifted; no reason given" : reason.Trim(), caller.Tenant), ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

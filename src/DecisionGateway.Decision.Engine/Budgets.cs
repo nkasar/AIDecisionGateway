@@ -11,7 +11,7 @@ namespace DecisionGateway.Decision.Engine;
 /// If the budget store fails, tier 0–1 tools fall back to a limiter local to this node, and tier 2–3 tools fail closed.
 /// </summary>
 public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger, DecisionMetrics? metrics = null, InMemoryBudgetStore? fallback = null,
-    IOwnerAlerts? alerts = null, IRiskCounters? once = null) : IDecisionStage
+    IOwnerAlerts? alerts = null, IRiskCounters? once = null, Microsoft.Extensions.Options.IOptions<TenantLimitOptions>? tenantLimits = null) : IDecisionStage
 {
     /// <summary>Share of a limit at which the agent's owner is warned (metric, log and email), once per window.</summary>
     public const double SoftLimitShare = 0.8;
@@ -25,7 +25,7 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
 
     public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
     {
-        var counters = BuildCounters(ctx);
+        var counters = BuildCounters(ctx, tenantLimits?.Value.For(ctx.Principal.TenantId));
         if (counters.Count == 0) return StageResult.Ok("no limits apply");
 
         var active = store;
@@ -102,8 +102,18 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
             """));
     }
 
-    /// <summary>The counters for one call, from the tool's effective limits and the agent's limits.</summary>
-    internal static List<BudgetCounter> BuildCounters(DecisionContext ctx)
+    /// <summary>
+    /// The counters for one call, from the tool's effective limits, the agent's limits and the tenant's. Keys start
+    /// with the tenant (<see cref="Tenancy.KeyPrefix"/>, P3.9), so agents and users with the same names in two tenants
+    /// never share a counter.
+    /// </summary>
+    internal static List<BudgetCounter> BuildCounters(DecisionContext ctx, TenantLimits? tenantLimits = null)
+    {
+        var prefix = Tenancy.KeyPrefix(ctx.Principal.TenantId);
+        return [.. Counters(ctx, tenantLimits).Select(c => c with { Key = prefix + c.Key })];
+    }
+
+    private static List<BudgetCounter> Counters(DecisionContext ctx, TenantLimits? tenantLimits)
     {
         var list = new List<BudgetCounter>();
         if (ctx.Tool is not { } tool || ctx.Agent is not { } agentDescriptor) return list;
@@ -127,6 +137,9 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
         if (agentLimits.RatePerMinute is > 0 and var agentRate)
             list.Add(Sliding($"arate:{agent}", 60, agentRate, now, BudgetCodes.Rate,
                 $"Rate limit: {agent} may make at most {agentRate} tool calls a minute."));
+        if (tenantLimits?.RatePerMinute is > 0 and var tenantRate)
+            list.Add(Sliding("trate", 60, tenantRate, now, BudgetCodes.Rate,
+                $"Rate limit: the agents of tenant {ctx.Principal.TenantId} may make at most {tenantRate} tool calls a minute."));
         if (limits.LoopMaxRepeats is > 0 and var repeats && limits.LoopWindowSeconds is > 0 and var window)
             list.Add(Sliding($"loop:{agent}:{subject}:{tool.Id}:{CanonicalJson.Hash(ctx.Request.Arguments)}", window, repeats, now, BudgetCodes.Loop,
                 $"Loop detected: {who} made the same {tool.Id} call more than {repeats} times in {window} seconds."));
@@ -141,6 +154,10 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
         if (cost > 0 && agentLimits.CostPerDayUsd is > 0 and var perDay)
             list.Add(new BudgetCounter($"cday:{agent}:{dayKey}", BudgetCodes.Cost, (long)(perDay * MicroUsd), cost, endOfDay, Refundable: true,
                 Label: $"Cost budget: {agent} may spend {Usd(perDay)} a day; this call costs {Usd(limits.CostUsd!.Value)}.") { RetryAt = endOfDay });
+
+        if (cost > 0 && tenantLimits?.CostPerDayUsd is > 0 and var tenantPerDay)
+            list.Add(new BudgetCounter($"tcday:{dayKey}", BudgetCodes.Cost, (long)(tenantPerDay * MicroUsd), cost, endOfDay, Refundable: true,
+                Label: $"Cost budget: the agents of tenant {ctx.Principal.TenantId} may spend {Usd(tenantPerDay)} a day; this call costs {Usd(limits.CostUsd!.Value)}.") { RetryAt = endOfDay });
 
         if (run is not null)
         {

@@ -69,6 +69,9 @@ public sealed record RiskSnapshot(long CallsLastMinute, long Errors, RiskPause? 
 /// </summary>
 public interface IRiskCounters
 {
+    /// <summary>One tenant's counters and pauses (P3.9). Without it, the default tenant's.</summary>
+    IRiskCounters ForTenant(string tenant) => this;
+
     /// <summary>
     /// What is known right now about the agent, for the subject, in one read: calls in the last minute, refusals and
     /// failures in <paramref name="errorWindow"/>, and a pause if there is one.

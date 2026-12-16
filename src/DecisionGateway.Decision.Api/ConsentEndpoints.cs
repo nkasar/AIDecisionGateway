@@ -105,7 +105,7 @@ public static partial class ConsentEndpoints
             var user = AdminCaller.From(http.User).Actor;
             var now = clock.GetUtcNow();
             // Tokens first: even if OpenFGA is slow, the agent's tokens for this user stop working now.
-            await tokens.RevokeAsync(user, $"agent:{agent}", now, ct);
+            await tokens.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, $"agent:{agent}", now, ct);
             var revoked = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, agent, null, ct);
             var audited = await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), user, agent, revoked, "CONSENT.AGENT_REVOKED",
                 string.IsNullOrWhiteSpace(body?.Reason) ? "revoked by the user, with the agent's tokens" : body.Reason.Trim(), DecisionOutcome.Deny, now), logs, ct);

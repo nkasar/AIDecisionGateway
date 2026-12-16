@@ -32,7 +32,7 @@ public sealed class RiskStage(IRiskCounters counters, RiskBaselines baselines, I
         var subject = ctx.Principal.Subject;
 
         RiskSnapshot? live = null;
-        try { live = await counters.SnapshotAsync(agent, subject, ctx.Now, o.ErrorWindow, ct); }
+        try { live = await counters.ForTenant(ctx.Principal.TenantId).SnapshotAsync(agent, subject, ctx.Now, o.ErrorWindow, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             logger.LogWarning(ex, "Risk counters unavailable; scoring {Agent} without live signals", agent);

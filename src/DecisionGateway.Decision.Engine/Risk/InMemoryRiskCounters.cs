@@ -9,6 +9,15 @@ namespace DecisionGateway.Decision.Engine.Risk;
 /// </summary>
 public sealed class InMemoryRiskCounters : IRiskCounters
 {
+    private readonly ConcurrentDictionary<string, InMemoryRiskCounters> _tenants;
+
+    public InMemoryRiskCounters() => _tenants = new(StringComparer.Ordinal) { [Tenancy.Default] = this };
+
+    private InMemoryRiskCounters(ConcurrentDictionary<string, InMemoryRiskCounters> tenants) => _tenants = tenants;
+
+    /// <summary>Each tenant has its own counters and pauses (P3.9).</summary>
+    public IRiskCounters ForTenant(string tenant) => _tenants.GetOrAdd(tenant, _ => new InMemoryRiskCounters(_tenants));
+
     private readonly ConcurrentDictionary<string, long> _buckets = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, RiskPause> _pauses = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _seen = new(StringComparer.Ordinal);

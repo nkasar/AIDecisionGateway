@@ -43,6 +43,53 @@ public sealed class BudgetTests
     private static Func<ToolDescriptor, ToolDescriptor> Limit(string id, ToolLimits limits) => t => t.Id == id ? t with { Limits = limits } : t;
     private static Func<AgentDescriptor, AgentDescriptor> Limit(string id, AgentLimits limits) => a => a.Id == id ? a with { Limits = limits } : a;
 
+    // ---- P3.9: tenants ----
+
+    private static DecisionContext Ctx(GatewayPrincipal p, decimal? cost = null) => new()
+    {
+        Request = Pay(10), Principal = p, Now = Noon,
+        Agent = new AgentDescriptor { Id = "invoice-assistant", Owner = "o", Limits = new AgentLimits { RatePerMinute = 100, CostPerDayUsd = 50 } },
+        Tool = new ToolDescriptor { Id = "payments.pay", RiskTier = 3, Limits = new ToolLimits { CostUsd = cost ?? 1 } }
+    };
+
+    [Fact]
+    public async Task Two_tenants_with_the_same_agent_and_user_names_never_share_a_counter()
+    {
+        var contoso = BudgetStage.BuildCounters(Ctx(Alice));
+        var fabrikam = BudgetStage.BuildCounters(Ctx(Alice with { TenantId = "fabrikam" }));
+        Assert.Contains(contoso, c => c.Key == "arate:invoice-assistant:s");       // the default tenant keeps its keys
+        Assert.All(fabrikam, c => Assert.StartsWith("t:fabrikam:", c.Key));
+        Assert.Empty(contoso.Select(c => c.Key).Intersect(fabrikam.Select(c => c.Key)));
+
+        // fabrikam's agent at its limit doesn't hold up contoso's agent of the same name.
+        var store = new InMemoryBudgetStore();
+        var one = BudgetStage.BuildCounters(Ctx(Alice with { TenantId = "fabrikam" }, cost: 50));
+        Assert.True((await store.TryConsumeAsync(one, Noon, Ct)).Allowed);
+        Assert.False((await store.TryConsumeAsync(one, Noon, Ct)).Allowed);
+        Assert.True((await store.TryConsumeAsync(BudgetStage.BuildCounters(Ctx(Alice, cost: 50)), Noon, Ct)).Allowed);
+    }
+
+    [Fact]
+    public async Task A_tenant_has_limits_across_all_its_agents()
+    {
+        var limits = new TenantLimitOptions { Tenants = { ["fabrikam"] = new TenantLimits { RatePerMinute = 2, CostPerDayUsd = 100 } } };
+        Assert.Null(limits.For("contoso"));
+        var counters = BudgetStage.BuildCounters(Ctx(Alice with { TenantId = "fabrikam" }), limits.For("fabrikam"));
+        Assert.Contains(counters, c => c.Key == "t:fabrikam:trate:s" && c.Limit == 2);
+        Assert.Contains(counters, c => c.Key.StartsWith("t:fabrikam:tcday:", StringComparison.Ordinal) && c.Limit == 100_000_000);
+
+        // Two agents of the tenant share the tenant's rate.
+        var store = new InMemoryBudgetStore();
+        var a = Ctx(Alice with { TenantId = "fabrikam" });
+        var b = Ctx(Bot with { TenantId = "fabrikam" });
+        b.Agent = b.Agent! with { Id = "report-bot" };
+        Assert.True((await store.TryConsumeAsync(BudgetStage.BuildCounters(a, limits.For("fabrikam")), Noon, Ct)).Allowed);
+        Assert.True((await store.TryConsumeAsync(BudgetStage.BuildCounters(b, limits.For("fabrikam")), Noon, Ct)).Allowed);
+        var third = await store.TryConsumeAsync(BudgetStage.BuildCounters(a, limits.For("fabrikam")), Noon, Ct);
+        Assert.Equal("t:fabrikam:trate:s", third.Exceeded?.Key);
+        Assert.Contains("tenant fabrikam", third.Exceeded!.Label);
+    }
+
     [Fact]
     public void Tools_get_tier_defaults_and_the_manifest_overrides_them()
     {

@@ -8,9 +8,12 @@ namespace DecisionGateway.Infrastructure.Consent;
 /// Revoked tokens in Redis, shared by every decision service node (P2.6): one key per user and agent holding the
 /// revocation time, expiring once every token issued before it would have expired anyway.
 /// </summary>
-public sealed class RedisTokenRevocations(IConnectionMultiplexer redis, IOptions<ConsentOptions> options) : ITokenRevocations
+/// <remarks>Each tenant's keys start with its <see cref="Tenancy.KeyPrefix"/> (P3.9).</remarks>
+public sealed class RedisTokenRevocations(IConnectionMultiplexer redis, IOptions<ConsentOptions> options, string tenant = Tenancy.Default) : ITokenRevocations
 {
-    private static RedisKey Key(string user, string agent) => $"dg:revoked:{user}|{agent}";
+    private RedisKey Key(string user, string agent) => $"dg:revoked:{Tenancy.KeyPrefix(tenant)}{user}|{agent}";
+
+    public ITokenRevocations ForTenant(string other) => other == tenant ? this : new RedisTokenRevocations(redis, options, other);
 
     public async ValueTask RevokeAsync(string user, string agent, DateTimeOffset before, CancellationToken ct = default)
     {

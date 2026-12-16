@@ -21,9 +21,9 @@ public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> op
         if (!o.Enabled || ctx.Agent is null) return;
         try
         {
-            counters.CountCall(ctx.Agent.Id, ctx.Now);
+            counters.ForTenant(ctx.Principal.TenantId).CountCall(ctx.Agent.Id, ctx.Now);
             if (response.Decision == DecisionOutcome.Deny && response.ShadowDecision is null && IsAgentError(response.Reasons))
-                await CountErrorAsync(ctx.Agent, ctx.Principal.Subject, ctx.Now, $"refused: {response.Reasons[0].Code}", ct);
+                await CountErrorAsync(ctx.Principal.TenantId, ctx.Agent, ctx.Principal.Subject, ctx.Now, $"refused: {response.Reasons[0].Code}", ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -32,11 +32,11 @@ public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> op
     }
 
     /// <summary>An enforcement point reports that a permitted call's tool failed (5xx, timeout, unreachable).</summary>
-    public async ValueTask ToolFailedAsync(AgentDescriptor agent, string subject, string tool, string? detail, CancellationToken ct)
+    public async ValueTask ToolFailedAsync(string tenant, AgentDescriptor agent, string subject, string tool, string? detail, CancellationToken ct)
     {
         if (!options.Value.Enabled) return;
         metrics?.ToolFailed(tool, agent);
-        await CountErrorAsync(agent, subject, clock.GetUtcNow(), $"{tool} failed{(detail is null ? "" : ": " + detail)}", ct);
+        await CountErrorAsync(tenant, agent, subject, clock.GetUtcNow(), $"{tool} failed{(detail is null ? "" : ": " + detail)}", ct);
     }
 
     /// <summary>
@@ -47,19 +47,20 @@ public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> op
         first.Code == RiskCodes.ErrorStorm || first.Code.EndsWith(".UNAVAILABLE", StringComparison.Ordinal) || first.Code.EndsWith("_UNAVAILABLE", StringComparison.Ordinal)
         || first.Code.StartsWith("ENGINE.", StringComparison.Ordinal) || first.Code == "POLICY.EVALUATION_ERROR");
 
-    private async ValueTask CountErrorAsync(AgentDescriptor agent, string subject, DateTimeOffset now, string what, CancellationToken ct)
+    private async ValueTask CountErrorAsync(string tenant, AgentDescriptor agent, string subject, DateTimeOffset now, string what, CancellationToken ct)
     {
         var o = options.Value;
-        var errors = await counters.CountErrorAsync(agent.Id, subject, now, o.ErrorWindow, ct);
+        var tenantCounters = counters.ForTenant(tenant);
+        var errors = await tenantCounters.CountErrorAsync(agent.Id, subject, now, o.ErrorWindow, ct);
         if (o.StormThreshold <= 0 || errors < o.StormThreshold || o.StormExempt.Contains(agent.Id, StringComparer.Ordinal)) return;
 
         var reason = $"{errors} refusals and failed tool calls in {o.ErrorWindow.TotalMinutes:0} minutes, the last {what}";
         var pause = new RiskPause(agent.Id, subject, reason, now, now + o.PauseFor);
-        if (!await counters.PauseAsync(pause, ct)) return; // already paused: tell the owner once
+        if (!await tenantCounters.PauseAsync(pause, ct)) return; // already paused: tell the owner once
 
         metrics?.ErrorStorm(agent);
         logger.LogWarning("Error storm: {Agent} paused for {Subject} until {Until} ({Reason})", agent.Id, subject, pause.Until, reason);
-        try { await audit.AppendAsync(PauseRecord(pause, "RISK.PAUSED", "system:risk"), ct); }
+        try { await audit.AppendAsync(PauseRecord(pause, "RISK.PAUSED", "system:risk", tenant: tenant), ct); }
         catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogError(ex, "Could not audit the pause of {Agent}", agent.Id); }
         alerts?.Send(new OwnerAlert(agent.Owner, agent.Id, "error_storm",
             $"{agent.Id} paused for {subject} after an error storm",
@@ -74,7 +75,8 @@ public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> op
     }
 
     /// <summary>The audit record of a pause or its lifting, in the decision audit's hash chain.</summary>
-    public static AuditRecord PauseRecord(RiskPause pause, string code, string actor, string? note = null)
+    /// <remarks>In the tenant's chain (P3.9).</remarks>
+    public static AuditRecord PauseRecord(RiskPause pause, string code, string actor, string? note = null, string tenant = Tenancy.Default)
     {
         var args = new Dictionary<string, JsonElement>
         {
@@ -85,7 +87,7 @@ public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> op
         {
             DecisionId = "adm_" + Guid.CreateVersion7().ToString("N"),
             Timestamp = code == "RISK.PAUSED" ? pause.Since : DateTimeOffset.UtcNow,
-            Tenant = "*",
+            Tenant = tenant,
             Subject = actor,
             Actors = [pause.Agent.StartsWith("agent:", StringComparison.Ordinal) ? pause.Agent : "agent:" + pause.Agent],
             Tool = AuditKinds.RiskTool,

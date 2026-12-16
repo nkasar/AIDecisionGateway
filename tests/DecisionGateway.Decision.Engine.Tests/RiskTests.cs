@@ -218,7 +218,7 @@ public sealed class RiskTests
     {
         var h = new TestHarness { Risk = new RiskOptions { StormThreshold = 3 }, Clock = new Clock(Day) };
         var agent = (await h.Registry.GetAgentAsync("invoice-assistant", Ct))!;
-        for (var i = 0; i < 3; i++) await h.Monitor!.ToolFailedAsync(agent, "user:alice", "invoices.get", "HTTP 503", Ct);
+        for (var i = 0; i < 3; i++) await h.Monitor!.ToolFailedAsync(Tenancy.Default, agent, "user:alice", "invoices.get", "HTTP 503", Ct);
 
         var r = await h.Engine.DecideAsync(Get(), Alice, Ct);
 
@@ -283,6 +283,34 @@ public sealed class RiskTests
         Assert.Equal((7L, 1L), (b.Hours[9], b.Hours[10]));
         Assert.Equal(5.5, b.PeakPerMinute, 2); // 95th percentile of [1, 1, 6]
         Assert.Equal(new AmountStats(2, 200, 290, 300), b.Amounts["payments.pay"]);
+    }
+
+    [Fact]
+    public async Task Each_tenant_has_its_own_risk_counters_and_pauses()
+    {
+        var counters = new InMemoryRiskCounters();
+        var fabrikam = counters.ForTenant("fabrikam");
+        Assert.Same(counters, counters.ForTenant(Tenancy.Default));
+        Assert.Same(fabrikam, counters.ForTenant("fabrikam").ForTenant("fabrikam"));
+
+        await fabrikam.CountErrorAsync("invoice-assistant", "user:alice", Day, TimeSpan.FromMinutes(5), Ct);
+        await fabrikam.PauseAsync(new RiskPause("invoice-assistant", "user:alice", "storm", Day, Day.AddMinutes(15)), Ct);
+        var contoso = await counters.SnapshotAsync("invoice-assistant", "user:alice", Day, TimeSpan.FromMinutes(5), Ct);
+        Assert.Equal((0L, (RiskPause?)null), (contoso.Errors, contoso.Pause));
+        Assert.Empty(await counters.PausesAsync(Day, Ct));
+        Assert.Single(await fabrikam.PausesAsync(Day, Ct));
+    }
+
+    [Fact]
+    public async Task Revoking_an_agent_in_one_tenant_leaves_the_same_names_in_another_alone()
+    {
+        var revocations = new InMemoryTokenRevocations(new Clock(Day));
+        await revocations.ForTenant("fabrikam").RevokeAsync("user:alice", "agent:invoice-assistant", Day, Ct);
+        Assert.NotNull(await revocations.ForTenant("fabrikam").RevokedBeforeAsync("user:alice", "agent:invoice-assistant", Ct));
+        Assert.Null(await revocations.RevokedBeforeAsync("user:alice", "agent:invoice-assistant", Ct));
+        var contosoAlice = Delegated("alice", "invoice-assistant") with { IssuedAt = Day.AddMinutes(-1) };
+        Assert.Null(await PrincipalStage.RevokedAsync(revocations, contosoAlice, Ct));
+        Assert.Equal("agent:invoice-assistant", await PrincipalStage.RevokedAsync(revocations, contosoAlice with { TenantId = "fabrikam" }, Ct));
     }
 
     private sealed class BrokenCounters : IRiskCounters

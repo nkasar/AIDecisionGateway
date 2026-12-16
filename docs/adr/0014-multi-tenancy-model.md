@@ -10,7 +10,7 @@ Doc 11 leaves open decision 7: a shared OpenFGA store with a tenant prefix on ev
 - **OpenFGA:** one store per tenant, created with the tenant; the PDP picks the store from the token's tenant. The decision cache key already starts with the store id.
 - **Registry and approvals:** one database, a tenant column on every table (approvals has one already), part of every unique key (agent and tool names are unique per tenant) and every query, enforced by an EF Core global query filter.
 - **Audit:** one hash chain per tenant (`PrevHash` is per tenant), so a tenant's chain can be verified and exported on its own.
-- **Redis:** the tenant is the first segment of every key (`{tenant}:rate:...`, `{tenant}:loop:...`, ledger keys from 0012).
+- **Redis:** the tenant is the first segment of every key (`{tenant}:rate:...`, `{tenant}:loop:...`, ledger keys from 0012). As built (P3.9): the default tenant keeps the keys it had before tenants, so an upgrade loses no rate counter, quota, error-storm pause or token revocation; every other tenant's keys start with `t:{tenant}:` (budget counters, risk counters and pauses, revocations), which no key of the default tenant does. A tenant can also have limits across all its agents (`Gateway:TenantLimits:{tenant}`: calls per minute, spend per day).
 - **Keys:** shared STS and approval signing keys, with the tenant in the signed claims; per-tenant keys are Phase 4.
 - **Admin roles:** an admin is scoped to their tenant; a separate platform-admin role manages tenants.
 

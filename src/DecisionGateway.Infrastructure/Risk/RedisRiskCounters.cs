@@ -8,18 +8,21 @@ namespace DecisionGateway.Infrastructure.Risk;
 /// Risk counters in Redis (P3.6), shared by every decision service replica. Per-minute buckets under <c>dg:risk:</c>
 /// that expire on their own; a snapshot is one <c>MGET</c>; counting a call is fire-and-forget.
 /// </summary>
-public sealed class RedisRiskCounters(IConnectionMultiplexer redis) : IRiskCounters
+/// <remarks>Each tenant's keys start with its <see cref="Tenancy.KeyPrefix"/> (P3.9).</remarks>
+public sealed class RedisRiskCounters(IConnectionMultiplexer redis, string tenant = Tenancy.Default) : IRiskCounters
 {
-    private const string Prefix = "dg:risk:";
+    private readonly string Prefix = "dg:risk:" + Tenancy.KeyPrefix(tenant);
+
+    public IRiskCounters ForTenant(string other) => other == tenant ? this : new RedisRiskCounters(redis, other);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private IDatabase Db => redis.GetDatabase();
 
     private static long Minute(DateTimeOffset t) => RiskWindows.Minute(t);
     private static int Minutes(TimeSpan window) => RiskWindows.Minutes(window);
-    private static RedisKey Calls(string agent, long m) => $"{Prefix}c:{agent}:{m}";
-    private static RedisKey Errors(string agent, string subject, long m) => $"{Prefix}e:{agent}:{subject}:{m}";
-    private static RedisKey Pause(string agent, string subject) => $"{Prefix}pause:{agent}|{subject}";
-    private const string PauseIndex = Prefix + "pauses";
+    private RedisKey Calls(string agent, long m) => $"{Prefix}c:{agent}:{m}";
+    private RedisKey Errors(string agent, string subject, long m) => $"{Prefix}e:{agent}:{subject}:{m}";
+    private RedisKey Pause(string agent, string subject) => $"{Prefix}pause:{agent}|{subject}";
+    private string PauseIndex => Prefix + "pauses";
 
     public async ValueTask<RiskSnapshot> SnapshotAsync(string agent, string subject, DateTimeOffset now, TimeSpan errorWindow, CancellationToken ct = default)
     {

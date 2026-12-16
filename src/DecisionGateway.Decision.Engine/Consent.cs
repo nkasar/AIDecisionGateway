@@ -21,6 +21,14 @@ public sealed class ConsentLinks(IOptions<ConsentOptions> options)
 public sealed class InMemoryTokenRevocations(TimeProvider clock, IOptions<ConsentOptions>? options = null) : ITokenRevocations
 {
     private readonly ConcurrentDictionary<(string, string), DateTimeOffset> _cutoffs = new();
+    private ConcurrentDictionary<string, InMemoryTokenRevocations>? _tenants;
+
+    /// <summary>Each tenant has its own revocations (P3.9).</summary>
+    public ITokenRevocations ForTenant(string tenant)
+    {
+        if (_tenants is null) Interlocked.CompareExchange(ref _tenants, new(StringComparer.Ordinal) { [Tenancy.Default] = this }, null);
+        return _tenants.GetOrAdd(tenant, _ => new InMemoryTokenRevocations(clock, options) { _tenants = _tenants });
+    }
     private TimeSpan Keep => TimeSpan.FromSeconds(options?.Value.RevokedTokenSeconds ?? 900);
 
     public ValueTask RevokeAsync(string user, string agent, DateTimeOffset before, CancellationToken ct = default)

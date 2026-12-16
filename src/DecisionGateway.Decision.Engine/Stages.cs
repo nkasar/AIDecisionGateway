@@ -123,6 +123,7 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
     public static async ValueTask<string?> RevokedAsync(ITokenRevocations? revocations, GatewayPrincipal p, CancellationToken ct)
     {
         if (revocations is null || !p.IsDelegated) return null;
+        revocations = revocations.ForTenant(p.TenantId);
         foreach (var actor in p.Actors)
         {
             if (await revocations.RevokedBeforeAsync(p.Subject, actor, ct) is { } cutoff

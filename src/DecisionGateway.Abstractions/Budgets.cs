@@ -71,6 +71,29 @@ public sealed record AgentLimits
     public int? MaxRunMinutes { get; init; }
 }
 
+/// <summary>
+/// Limits on one tenant across all its agents (P3.9), from the gateway's settings (<c>Gateway:TenantLimits:{tenant}</c>),
+/// on top of each agent's and tool's own. Unset means no limit.
+/// </summary>
+public sealed record TenantLimits
+{
+    /// <summary>Calls per minute across the tenant's agents, tools and users.</summary>
+    public int? RatePerMinute { get; init; }
+
+    /// <summary>Spend per UTC day across the tenant's agents, from the tools' <see cref="ToolLimits.CostUsd"/>.</summary>
+    public decimal? CostPerDayUsd { get; init; }
+}
+
+public sealed class TenantLimitOptions
+{
+    public const string Section = "Gateway:TenantLimits";
+
+    /// <summary>By tenant; <c>*</c> applies to tenants not listed.</summary>
+    public Dictionary<string, TenantLimits> Tenants { get; set; } = new(StringComparer.Ordinal);
+
+    public TenantLimits? For(string tenant) => Tenants.GetValueOrDefault(tenant) ?? Tenants.GetValueOrDefault("*");
+}
+
 public static class BudgetCodes
 {
     public const string Rate = "BUDGET.RATE";

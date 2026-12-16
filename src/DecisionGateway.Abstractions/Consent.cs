@@ -41,6 +41,9 @@ public sealed record ConsentNeeded(string User, string Agent, string Tool, strin
 /// </summary>
 public interface ITokenRevocations
 {
+    /// <summary>One tenant's revocations (P3.9). Without it, the default tenant's.</summary>
+    ITokenRevocations ForTenant(string tenant) => this;
+
     /// <summary>Refuse tokens for <paramref name="user"/> and <paramref name="agent"/> issued before <paramref name="before"/>.</summary>
     ValueTask RevokeAsync(string user, string agent, DateTimeOffset before, CancellationToken ct = default);
 

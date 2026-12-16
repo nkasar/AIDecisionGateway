@@ -180,6 +180,13 @@ public sealed record ToolDescriptor
 public static class Tenancy
 {
     public const string Default = "contoso";
+
+    /// <summary>
+    /// What a tenant's keys in a shared store (Redis) start with (P3.9). The default tenant keeps the keys it had before
+    /// tenants, so an upgrade loses no counter, pause or revocation; another tenant's start with <c>t:{tenant}:</c>,
+    /// which no key of the default tenant does.
+    /// </summary>
+    public static string KeyPrefix(string tenant) => tenant == Default ? "" : $"t:{tenant}:";
 }
 
 public interface IRegistry

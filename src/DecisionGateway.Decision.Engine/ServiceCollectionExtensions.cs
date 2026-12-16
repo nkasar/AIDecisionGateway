@@ -30,6 +30,7 @@ public static class ServiceCollectionExtensions
         services.AddOptions<FilterOptions>().BindConfiguration(FilterOptions.Section);
         services.AddSingleton<ObjectFilter>();
         services.AddSingleton<IDecisionStage, StepUpStage>();
+        services.AddOptions<TenantLimitOptions>().BindConfiguration(TenantLimitOptions.Section);
         services.AddSingleton<IDecisionStage, BudgetStage>();
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();
         services.TryAddSingleton<ITokenRevocations, InMemoryTokenRevocations>();
