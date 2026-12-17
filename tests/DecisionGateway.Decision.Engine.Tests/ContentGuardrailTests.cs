@@ -172,17 +172,25 @@ public sealed class ContentGuardrailTests
     }
 
     [Fact]
-    public async Task Long_texts_are_not_scored_inline()
+    public async Task Long_texts_are_scored_in_windows_and_unreadable_ones_flagged()
     {
         var audit = new InMemoryAuditSink();
-        var longBody = string.Join(' ', Enumerable.Repeat("The quarterly report covers each region.", 12)) + " " + Injected;
+        var padding = string.Join(' ', Enumerable.Repeat("The quarterly report covers each region.", 12));
+        var h = new TestHarness { Audit = audit };
 
-        var r = await new TestHarness { Audit = audit }.Engine.DecideAsync(Mail("ap@contoso.com", longBody), Alice, Ct);
-
-        Assert.Equal(DecisionOutcome.PermitWithObligations, r.Decision); // ADR 0009: scanned after the response from P3.3
+        // Past 64 tokens the text is read in windows (P3.10): padding no longer hides the instruction.
+        var r = await h.Engine.DecideAsync(Mail("ap@contoso.com", padding + " " + Injected), Alice, Ct);
+        Assert.Equal(DecisionOutcome.RequireApproval, r.Decision);
         var trace = (await audit.GetAsync(r.DecisionId, Ct))!.Guardrails!.Single(g => g.Provider == "injection");
-        Assert.Equal(GuardrailVerdict.Pass, trace.Verdict);
-        Assert.Equal("injection.deferred", trace.Findings.Single().Kind);
+        Assert.Equal("injection.detected", trace.Findings.Single().Kind);
+        Assert.Equal(DecisionOutcome.PermitWithObligations, (await h.Engine.DecideAsync(Mail("ap@contoso.com", padding), Alice, Ct)).Decision);
+
+        // Too long even for windows: nobody read it, so a person decides.
+        var huge = string.Join(' ', Enumerable.Repeat("ok", 4200));   // under the schema's 20,000 characters
+        var unread = await h.Engine.DecideAsync(Mail("ap@contoso.com", huge), Alice, Ct);
+        Assert.Equal(DecisionOutcome.RequireApproval, unread.Decision);
+        trace = (await audit.GetAsync(unread.DecisionId, Ct))!.Guardrails!.Single(g => g.Provider == "injection");
+        Assert.Equal((GuardrailVerdict.Flag, "injection.unscanned"), (trace.Verdict, trace.Findings.Single().Kind));
     }
 
     [Fact]

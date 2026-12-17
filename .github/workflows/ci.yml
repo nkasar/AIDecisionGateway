@@ -23,8 +23,10 @@ jobs:
         run: dotnet build DecisionGateway.sln --no-restore -c Release
       - name: Validate policy files (schemas, grants, FGA model, seed tuples)
         run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build -- --filter-trait "Category=Policy"
+      - name: Security regression suite (golden attack cases in tests/security, P3.10)
+        run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build -- --filter-trait "Category=Security"
       - name: Unit tests (no Docker needed)
-        run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build
+        run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build -- --filter-not-trait "Category=Security"
 
   policy:
     # Contextual policy (P2.7): validate the Cedar policies against the schema, run their tests, replay recorded
@@ -148,6 +150,16 @@ jobs:
         run: ./scripts/demo.ps1
       - name: Run the sample agent (pilot scenarios through the proxies, no route to the tools)
         run: docker compose --profile agent run --rm --build sample-agent
+      - name: Security suite (injection corpus against the real classifier, checked against its baseline)
+        shell: pwsh
+        run: ./scripts/security.ps1 -Report security-report.md
+      - name: Keep the security report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report
+          path: security-report.md
+          if-no-files-found: ignore
       - name: Logs on failure
         if: failure()
         run: docker compose logs --no-color

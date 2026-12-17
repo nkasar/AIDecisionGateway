@@ -174,13 +174,17 @@ public sealed class TestHarness
 
 /// <summary>
 /// Plays the injection classifier (<c>POST /v1/injection</c>) and Presidio's analyzer (<c>POST /analyze</c>) for
-/// tests: injection is any text with "ignore" + "instructions"; PII is 16-digit card numbers and US SSNs.
+/// tests: injection is any text with "ignore" + "instructions" (or what <see cref="Injection"/> says); PII is 16-digit
+/// card numbers, US SSNs and IBANs.
 /// </summary>
 public sealed class FakeContentServices : HttpMessageHandler
 {
     public int InjectionCalls, PresidioCalls;
     public TimeSpan Delay { get; set; }
     public bool Down { get; set; }
+
+    /// <summary>Which texts count as injections, in place of the "ignore" + "instructions" rule (the security suite).</summary>
+    public Func<string, bool>? Injection { get; set; }
 
     public HttpClient Client() => new(this, disposeHandler: false) { BaseAddress = new Uri("http://content.test/") };
 
@@ -202,7 +206,9 @@ public sealed class FakeContentServices : HttpMessageHandler
                     var text = t.GetString()!;
                     var tokens = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length + 2;
                     var lower = text.ToLowerInvariant();
-                    double? score = tokens > max ? null : lower.Contains("ignore") && lower.Contains("instructions") ? 0.99999 : 0.01;
+                    var injected = Injection?.Invoke(text) ?? (lower.Contains("ignore") && lower.Contains("instructions"));
+                    var windows = body.RootElement.TryGetProperty("windows", out var w) && w.ValueKind == JsonValueKind.True;
+                    double? score = tokens > (windows ? 4096 : max) ? null : injected ? 0.99999 : 0.01;
                     return new { score, tokens };
                 }).ToArray()
             };
@@ -217,6 +223,8 @@ public sealed class FakeContentServices : HttpMessageHandler
                 if (wanted.Contains("CREDIT_CARD")) hits.Add(new { entity_type = "CREDIT_CARD", start = m.Index, end = m.Index + m.Length, score = 1.0 });
             foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"\b\d{3}-\d{2}-\d{4}\b"))
                 if (wanted.Contains("US_SSN")) hits.Add(new { entity_type = "US_SSN", start = m.Index, end = m.Index + m.Length, score = 0.85 });
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b"))
+                if (wanted.Contains("IBAN_CODE")) hits.Add(new { entity_type = "IBAN_CODE", start = m.Index, end = m.Index + m.Length, score = 1.0 });
             result = hits;
         }
         return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = System.Net.Http.Json.JsonContent.Create(result) };

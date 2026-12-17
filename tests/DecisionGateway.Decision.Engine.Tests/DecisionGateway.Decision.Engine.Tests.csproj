@@ -33,5 +33,7 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\..\policies\**\*.json;..\..\policies\**\*.cedar;..\..\policies\**\*.cedarschema" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The security suite's golden cases (P3.10), shared with scripts/security.ps1. -->
+    <Content Include="..\security\*.jsonl" LinkBase="security" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

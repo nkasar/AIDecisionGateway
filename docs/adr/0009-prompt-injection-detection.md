@@ -41,3 +41,13 @@ injections caught at 0.5; `kb.search` keeps the provider default of 0.5 in shado
 stays 0.5 so that a tool which adds the provider without a threshold errs towards flagging. Indirect injection, the
 larger risk, is handled by taint tracking (P3.3), not by this classifier.
 
+## Addendum (P3.10, December 2026): long arguments are read in windows
+
+The decision above scored arguments of up to 64 tokens inline and left longer ones (`injection.deferred`) to a scan
+after the response, which was never built. The security suite's padding cases showed the consequence: an instruction
+behind a paragraph of ordinary text went through unread. Arguments over `maxTokens` are now scored in overlapping
+windows of 256 tokens in a second request to the classifier, as tool results are (P3.4), and the highest window counts.
+Text too long even for windows (over 4096 tokens) gets `injection.unscanned` and is **flagged**: on a tier-2+ tool a
+person decides instead of the call going through unread. A tool result too long to scan now taints the run in the same
+way. The cost is latency on long arguments only (a few windows of tens of milliseconds); short ones are scored as
+before. The corpus the alternatives were judged by is `tests/security`, and its live run pins what the model catches.

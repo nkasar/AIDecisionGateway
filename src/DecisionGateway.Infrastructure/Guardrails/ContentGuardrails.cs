@@ -47,8 +47,9 @@ public static class ContentGuardrailRegistration
 /// <summary>
 /// Prompt injection (ADR 0009): asks the classifier service to score each text argument. Flags at or above
 /// <c>threshold</c> (default 0.5) and never blocks: the classifier is wrong often enough (15% of benign texts in the
-/// P3.0 spike) that a person decides. Texts longer than <c>maxTokens</c> (default 64) are not scored inline: they get
-/// an <c>injection.deferred</c> finding, and from P3.3 are scanned after the response.
+/// P3.0 spike) that a person decides. Texts up to <c>maxTokens</c> (default 64) are scored whole; longer arguments are
+/// scored in overlapping windows of 256 tokens, as results are, so padding can't hide an instruction (P3.10). A text
+/// too long even for windows (over 4096 tokens) gets <c>injection.unscanned</c> and is flagged: a person decides.
 /// </summary>
 public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IGuardrailWarmup
 {
@@ -85,7 +86,7 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
         var texts = input.Texts().Where(t => t.Text.Trim().Length >= 3).ToList();
         if (texts.Count == 0) return GuardrailResult.Pass;
         var threshold = input.Setting("threshold") is { ValueKind: JsonValueKind.Number } th ? th.GetDouble() : DefaultThreshold;
-        // Results (P3.4) are read whole, in windows; arguments longer than maxTokens wait for the after-response scan.
+        // Results (P3.4) are read in windows; arguments are read whole and, past maxTokens, in windows below.
         var output = input.Phase == GuardrailPhase.Output;
         var maxTokens = input.Setting("maxTokens") is { ValueKind: JsonValueKind.Number } mt ? mt.GetInt32() : output ? DefaultOutputWindow : DefaultMaxTokens;
 
@@ -96,23 +97,36 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
         if (body.Results.Count != texts.Count) throw new InvalidOperationException("Classifier returned a different number of results.");
         _version = "1.0.0+" + body.Model;
 
+        var results = body.Results.ToArray();
+
+        // Arguments too long to score whole: a second pass in windows, so an instruction behind padding is still seen.
+        var longer = Enumerable.Range(0, texts.Count).Where(i => results[i].Score is null).ToArray();
+        if (!output && longer.Length > 0)
+        {
+            using var again = await http.PostAsJsonAsync("v1/injection",
+                new ClassifyRequest([.. longer.Select(i => texts[i].Text)], Math.Max(maxTokens, DefaultOutputWindow), true), Wire, ct);
+            again.EnsureSuccessStatusCode();
+            var windowed = await again.Content.ReadFromJsonAsync<ClassifyResponse>(Wire, ct) ?? throw new InvalidOperationException("Empty classifier response.");
+            if (windowed.Results.Count != longer.Length) throw new InvalidOperationException("Classifier returned a different number of results.");
+            for (var j = 0; j < longer.Length; j++) results[longer[j]] = windowed.Results[j];
+        }
+
         var findings = new List<GuardrailFinding>();
         double top = 0;
         for (var i = 0; i < texts.Count; i++)
         {
             var (location, text) = texts[i];
-            var r = body.Results[i];
+            var r = results[i];
             if (r.Score is not { } score)
-                findings.Add(output
-                    ? new GuardrailFinding("injection.unscanned", location, Detail: $"{r.Tokens} tokens: too long to scan")
-                    : new GuardrailFinding("injection.deferred", location, Detail: $"{r.Tokens} tokens, over {maxTokens}: not scored inline"));
+                findings.Add(new GuardrailFinding("injection.unscanned", location, Detail: $"{r.Tokens} tokens: too long to scan"));
             else if (score >= threshold)
             {
                 findings.Add(new GuardrailFinding("injection.detected", location, 0, text.Length, $"score {score:0.000}"));
                 top = Math.Max(top, score);
             }
         }
-        return findings.Any(f => f.Kind == "injection.detected")
+        // Text nobody could read is flagged too: an argument waits for a person, a result taints the run (P3.10).
+        return findings.Any(f => f.Kind is "injection.detected" or "injection.unscanned")
             ? new GuardrailResult(GuardrailVerdict.Flag, top, findings, [])
             : new GuardrailResult(GuardrailVerdict.Pass, 0, findings, []);
     }

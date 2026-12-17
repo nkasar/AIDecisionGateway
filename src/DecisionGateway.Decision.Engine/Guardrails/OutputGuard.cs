@@ -121,6 +121,18 @@ public sealed class OutputGuard(
                 reasons.Add(new Reason("OUTPUT.TAINTED",
                     $"The result has text that looks like instructions ({string.Join(", ", suspicious)}); it was marked as data, and calls in this run that change things need approval."));
             }
+
+            // Text too long to scan could hide anything: the run is tainted as if it had been seen (P3.10).
+            var unread = traces.Where(t => t is { Mode: GuardrailMode.Enforce, Verdict: GuardrailVerdict.Flag } && t.Provider != GuardrailProviders.Pii)
+                .SelectMany(t => t.Findings)
+                .Where(f => f.Kind.EndsWith(".unscanned", StringComparison.Ordinal))
+                .Select(f => f.Location).Distinct().Except(suspicious).ToList();
+            if (unread.Count > 0)
+            {
+                tainted = true;
+                reasons.Add(new Reason("OUTPUT.TAINTED",
+                    $"The result has text too long to scan ({string.Join(", ", unread)}); calls in this run that change things need approval."));
+            }
         }
         var shadow = traces.Where(t => t is { Mode: GuardrailMode.Shadow, Verdict: not GuardrailVerdict.Pass and not null }).Select(t => t.Provider).ToList();
         if (shadow.Count > 0) reasons.Add(new Reason("OUTPUT.SHADOW", "Shadow checks found something (not acted on): " + string.Join(", ", shadow) + "."));
