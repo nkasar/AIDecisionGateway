@@ -120,9 +120,14 @@ public static class RegistryEndpoints
         }).RequireAuthorization(RegistryAuth.Read);
 
         // ---- Change log ----
-        v1.MapGet("/events", (long? after, string? entityType, string? entityId, int? limit, string? order, RegistryService r, CancellationToken ct) =>
-            r.EventsAsync(after, entityType, entityId, limit ?? 100, ct, string.Equals(order, "asc", StringComparison.OrdinalIgnoreCase)))
-            .RequireAuthorization(RegistryAuth.Read);
+        // People read their own tenant's changes. Gateway services (the SIEM export) read every tenant's, each event naming
+        // its tenant: the hash chain spans every tenant, so a reader of one tenant's events would see holes in it.
+        v1.MapGet("/events", (long? after, string? entityType, string? entityId, int? limit, string? order, ClaimsPrincipal user, TenantScope scope,
+            RegistryService r, CancellationToken ct) =>
+        {
+            if (!user.IsPerson()) scope.UseAll();
+            return r.EventsAsync(after, entityType, entityId, limit ?? 100, ct, string.Equals(order, "asc", StringComparison.OrdinalIgnoreCase));
+        }).RequireAuthorization(RegistryAuth.Read);
         v1.MapGet("/events:verify", (RegistryService r, CancellationToken ct) => r.VerifyChainAsync(ct)).RequireAuthorization(RegistryAuth.Read);
 
         // ---- GitOps ----

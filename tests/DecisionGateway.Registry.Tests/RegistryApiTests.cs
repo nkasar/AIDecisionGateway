@@ -340,6 +340,12 @@ public sealed class RegistryApiTests(RegistryHost host)
         Assert.True((await Json(await alice.GetAsync("/v1/events:verify", Ct))).GetProperty("valid").GetBoolean());
         Assert.All((await Json(await erin.GetAsync("/v1/events", Ct))).EnumerateArray(),
             e => Assert.Equal("fabrikam", e.GetProperty("tenant").GetString()));
+
+        // Gateway services (the SIEM export) read every tenant's changes, so they can follow the one chain without holes.
+        var feed = (await Json(await host.ServiceOf(app).GetAsync("/v1/events?order=asc&limit=1000", Ct))).EnumerateArray().ToList();
+        Assert.Equal(["contoso", "fabrikam"], feed.Select(e => e.GetProperty("tenant").GetString()!).Distinct().Order());
+        for (var i = 1; i < feed.Count; i++)
+            Assert.Equal(feed[i - 1].GetProperty("hash").GetString(), feed[i].GetProperty("prevHash").GetString());
     }
 
     // ---- helpers ----
