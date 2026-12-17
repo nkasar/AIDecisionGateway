@@ -21,7 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <!-- Seed manifests and the FGA model (every write is validated against it). -->
-    <Content Include="..\..\policies\manifests\*.json" LinkBase="policies\manifests" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\policies\manifests\**\*.json" LinkBase="policies\manifests" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\policies\fga\model.json" LinkBase="policies\fga" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
