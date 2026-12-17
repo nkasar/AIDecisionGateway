@@ -330,6 +330,7 @@ public sealed partial class TokenService
         ValidAudiences = audiences,
         IssuerSigningKeys = _keys.All,
         ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+        ValidTypes = ["at+jwt"],   // only access tokens, as every enforcement point requires (RFC 9068; P3.10)
         ClockSkew = TimeSpan.FromSeconds(30)
     };
 

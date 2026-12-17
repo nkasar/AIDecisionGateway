@@ -34,6 +34,7 @@ public static partial class RegistryAuth
                 o.TokenValidationParameters.ValidAudience = users["Audience"] ?? "registry-api";
                 o.TokenValidationParameters.NameClaimType = "preferred_username";
                 o.TokenValidationParameters.RoleClaimType = "roles";
+                o.TokenValidationParameters.ValidAlgorithms = ["RS256"];   // the realm's keys; nothing else, not even by accident (P3.10)
                 o.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
             })
             .AddJwtBearer(ServiceScheme, o =>

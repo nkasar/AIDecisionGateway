@@ -51,3 +51,9 @@ Text too long even for windows (over 4096 tokens) gets `injection.unscanned` and
 person decides instead of the call going through unread. A tool result too long to scan now taints the run in the same
 way. The cost is latency on long arguments only (a few windows of tens of milliseconds); short ones are scored as
 before. The corpus the alternatives were judged by is `tests/security`, and its live run pins what the model catches.
+
+**Measured afterwards:** windows of 256 tokens close the gap only for text much longer than that. Both padding cases
+(about 100 tokens: a paragraph of ordinary text, then the instruction) fit in one window and score 0.004 and 0.995,
+below the 0.999 threshold: ordinary text around an instruction dilutes it. The live run now scores every argument over
+64 tokens with windows of 64, 128 and 256 tokens, with timings and long benign texts, to choose the size from
+measurements.

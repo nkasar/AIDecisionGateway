@@ -35,6 +35,7 @@ public static class AdminAuth
             o.TokenValidationParameters.ValidAudience = users["Audience"] ?? "gateway-admin-api";
             o.TokenValidationParameters.NameClaimType = "preferred_username";
             o.TokenValidationParameters.RoleClaimType = "roles";
+            o.TokenValidationParameters.ValidAlgorithms = ["RS256"];   // the realm's keys; nothing else, not even by accident (P3.10)
             o.TokenValidationParameters.AuthenticationType = PersonType;
             o.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
         });
