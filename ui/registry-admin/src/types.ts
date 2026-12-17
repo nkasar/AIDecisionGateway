@@ -128,6 +128,8 @@ export interface RegistryEvent {
 
 export interface Me {
   actor: string;
+  /** The signed-in person's tenant (P3.9): every list in the portal is this tenant's. */
+  tenant?: string;
   roles: string[];
 }
 
@@ -162,6 +164,7 @@ export interface ConsentGrant { agent: string; tools: string[]; kind: ConsentKin
 /** What the signed-in person may do with the audit and kill switches. */
 export interface AdminMe {
   actor: string;
+  tenant?: string;
   roles: string[];
   canReadAudit: boolean;
   canOperate: boolean;

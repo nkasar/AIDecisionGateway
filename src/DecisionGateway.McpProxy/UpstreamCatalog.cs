@@ -50,19 +50,23 @@ public sealed class UpstreamCatalog(
 {
     private readonly ILogger _logger = loggers.CreateLogger<UpstreamCatalog>();
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private (IReadOnlyDictionary<string, CatalogEntry> Entries, DateTimeOffset At, string Revision)? _snapshot;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (IReadOnlyDictionary<string, CatalogEntry> Entries, DateTimeOffset At, string Revision)> _snapshots =
+        new(StringComparer.Ordinal);
 
-    public async Task<IReadOnlyDictionary<string, CatalogEntry>> GetAsync(CancellationToken ct)
+    public Task<IReadOnlyDictionary<string, CatalogEntry>> GetAsync(CancellationToken ct) => GetAsync(Tenancy.Default, ct);
+
+    /// <summary>One tenant's catalog (P3.9): its registered MCP tools, pins checked; another tenant's tool of the same name is not in it.</summary>
+    public async Task<IReadOnlyDictionary<string, CatalogEntry>> GetAsync(string tenant, CancellationToken ct)
     {
         var ttl = TimeSpan.FromSeconds(options.Value.CatalogSeconds);
         // Refresh when it is old or the registry changed (a tool approved, suspended, re-pinned...).
-        if (_snapshot is { } s && clock.GetUtcNow() - s.At < ttl && s.Revision == feed.Revision) return s.Entries;
+        if (_snapshots.TryGetValue(tenant, out var s) && clock.GetUtcNow() - s.At < ttl && s.Revision == feed.Revision) return s.Entries;
         await _gate.WaitAsync(ct);
         try
         {
-            if (_snapshot is { } again && clock.GetUtcNow() - again.At < ttl && again.Revision == feed.Revision) return again.Entries;
+            if (_snapshots.TryGetValue(tenant, out var again) && clock.GetUtcNow() - again.At < ttl && again.Revision == feed.Revision) return again.Entries;
             var revision = feed.Revision;
-            var tools = await registry.ListToolsAsync(ct);
+            var tools = await registry.ForTenant(tenant).ListToolsAsync(ct);
             var entries = new Dictionary<string, CatalogEntry>();
             foreach (var group in tools.Where(t => t.Mcp is not null && t.Status == LifecycleStatus.Approved).GroupBy(t => t.Mcp!.Server))
             {
@@ -78,7 +82,7 @@ public sealed class UpstreamCatalog(
             }
             foreach (var e in entries.Values.Where(e => e.Status is PinStatus.Mismatch or PinStatus.Unpinned))
                 _logger.LogWarning("Hiding {Tool}: upstream {Name} is {Status} (current pin {Pin})", e.Tool.Id, e.Tool.Mcp!.Tool, e.Status, e.CurrentPin);
-            _snapshot = (entries, clock.GetUtcNow(), revision);
+            _snapshots[tenant] = (entries, clock.GetUtcNow(), revision);
             return entries;
         }
         finally { _gate.Release(); }

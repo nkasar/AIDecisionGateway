@@ -27,8 +27,12 @@ app.MapGet("/", (InMemoryConfigProvider routes, IRegistryChangeFeed feed) => Res
 app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
 {
     var route = http.GetReverseProxyFeature().Route.Config;
-    // Look the tool up again: the registry may have changed since this route was built.
-    var tool = await http.RequestServices.GetRequiredService<IRegistry>().GetToolAsync(route.Metadata![ToolRoutes.ToolMetadataKey], http.RequestAborted);
+    // Look the tool up again: the registry may have changed since this route was built. In the caller's tenant (P3.9):
+    // another tenant's agent finds no tool here, even one with the same name. The tenant is read before the enforcer
+    // checks the token; the decision is made on the checked token, so a forged tid gets nothing but a refusal.
+    var (_, agentToken) = Dpop.ParseAuthorization(http.Request.Headers.Authorization);
+    var tool = await http.RequestServices.GetRequiredService<IRegistry>().ForTenant(Tenancy.OfUncheckedToken(agentToken))
+        .GetToolAsync(route.Metadata![ToolRoutes.ToolMetadataKey], http.RequestAborted);
     if (tool is not { Status: LifecycleStatus.Approved, Http: not null })
     {
         await Results.NotFound().ExecuteAsync(http);

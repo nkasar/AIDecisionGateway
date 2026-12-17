@@ -109,6 +109,7 @@ export function App({ users, user, apiUrl, approvalsUrl, pdpUrl, traceUrl }: {
         </nav>
         <div className="who">
           <span title={me?.roles.join(", ")}>{me?.actor ?? "…"}</span>
+          {(me?.tenant ?? admin?.tenant) && <span className="tenant" title="Your tenant: everything here is this tenant's">{me?.tenant ?? admin?.tenant}</span>}
           <span className="muted small">{[...new Set([...(me?.roles ?? []), ...(admin?.roles ?? [])])].map(r => r.replace("registry.", "")).join(" · ")}</span>
           <button onClick={() => void users.signoutRedirect()}>Sign out</button>
         </div>

@@ -316,8 +316,12 @@ public sealed partial class TokenService
         var acrLevel = AuthStrength.FromIdp(ext.TryGetPayloadValue<string>("acr", out var idpAcr) ? idpAcr : null,
             AmrOf(ext), trusted.MfaAcrValues, trusted.MfaMethods);
         var authTime = ext.TryGetPayloadValue<long>("auth_time", out var extAuth) ? extAuth : new DateTimeOffset(ext.IssuedAt, TimeSpan.Zero).ToUnixTimeSeconds();
+        var tenant = ext.TryGetPayloadValue<string>(trusted.TenantClaim, out var tid) && !string.IsNullOrWhiteSpace(tid) ? tid
+            : trusted.Tenant ?? _options.Tenant;
+        if (!TenantPattern().IsMatch(tenant))
+            throw new TokenError("invalid_grant", $"subject_token has an unusable '{trusted.TenantClaim}' claim.");
         return new Subject($"user:{username}", ScopesOf(ext), StringsOf(ext, trusted.GroupsClaim),
-            trusted.Tenant ?? _options.Tenant, null, acrLevel, authTime);
+            tenant, null, acrLevel, authTime);
     }
 
     private TokenValidationParameters OwnParameters(IEnumerable<string> audiences) => new()
@@ -394,6 +398,10 @@ public sealed partial class TokenService
     // Identifiers become FGA object ids (user:<name>, group:<name>): no spaces, '#', ':' or '/'.
     [GeneratedRegex(@"^[A-Za-z0-9._@\-]{1,128}$")]
     private static partial Regex UsernamePattern();
+
+    /// <summary>As the registry checks a tenant (P3.9).</summary>
+    [GeneratedRegex(@"^[a-z0-9][a-z0-9-]{1,62}$")]
+    private static partial Regex TenantPattern();
 
     [GeneratedRegex(@"^[A-Za-z0-9_\-]{1,64}$")]
     private static partial Regex DecisionIdPattern();

@@ -11,6 +11,14 @@ using Microsoft.Extensions.Options;
 
 namespace DecisionGateway.Registry.Api.Domain;
 
+/// <summary>Where one tenant's manifests are, for the seed (P3.9).</summary>
+public sealed class TenantManifests
+{
+    public string AgentsPath { get; set; } = "";
+    public string ToolsPath { get; set; } = "";
+    public string? DomainsPath { get; set; }
+}
+
 public sealed class RegistryServiceOptions
 {
     public const string Section = "Registry";
@@ -27,6 +35,12 @@ public sealed class RegistryServiceOptions
 
     /// <summary>Shared domain lists (P3.2); optional.</summary>
     public string DomainsPath { get; set; } = "policies/manifests/domains.json";
+
+    /// <summary>
+    /// Other tenants' manifests (P3.9), each imported into that tenant's registry while it is empty. The paths above
+    /// are the default tenant's.
+    /// </summary>
+    public Dictionary<string, TenantManifests> Tenants { get; set; } = new(StringComparer.Ordinal);
 
     /// <summary>FGA model every write is validated against (relations named by tool resource bindings).</summary>
     public string ModelPath { get; set; } = "policies/fga/model.json";

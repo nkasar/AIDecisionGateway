@@ -27,6 +27,7 @@ header.top nav { display: flex; gap: 4px; flex: 1; }
 header.top nav a { padding: 6px 12px; border-radius: 6px; color: var(--ink); text-decoration: none; }
 header.top nav a.active { background: var(--shade); font-weight: 600; }
 .who { display: flex; gap: 10px; align-items: center; }
+.who .tenant { font-size: 12px; padding: 1px 8px; border: 1px solid var(--line); border-radius: 10px; color: var(--muted); }
 .status { margin: 12px 20px 0; padding: 8px 12px; border-radius: 6px; background: var(--ok-bg); color: var(--ok); }
 .status.error { background: var(--bad-bg); color: var(--bad); }
 main { padding: 16px 20px; }

@@ -101,6 +101,9 @@ services:
       ConnectionStrings__registrydb: Host=postgres;Port=5432;Database=registrydb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable
       Registry__Auth__Users__MetadataAddress: http://keycloak:8080/realms/gateway/.well-known/openid-configuration
       Registry__Auth__Services__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      # A second tenant (P3.9) with its own agents and tools, some with the same names as Contoso's.
+      Registry__Tenants__fabrikam__AgentsPath: policies/manifests/fabrikam/agents.json
+      Registry__Tenants__fabrikam__ToolsPath: policies/manifests/fabrikam/tools.json
     ports:
       - "5500:8080"   # registry API (admin UI and scripts)
     depends_on:
@@ -257,6 +260,9 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration
       Gateway__OpenFga__ApiUrl: http://openfga:8080
+      # P3.9: Fabrikam's relationships live in their own OpenFGA store, created at start-up; its agent grants come
+      # from its registry, like Contoso's.
+      Gateway__OpenFga__Tenants__fabrikam__StoreName: decision-gateway-fabrikam
       # The decision audit (hash chain) in PostgreSQL, searchable from the admin portal (P2.5).
       Gateway__Audit__Provider: Postgres
       ConnectionStrings__auditdb: Host=postgres;Port=5432;Database=auditdb;Username=gateway;Password=dev-only-password;GSS Encryption Mode=Disable

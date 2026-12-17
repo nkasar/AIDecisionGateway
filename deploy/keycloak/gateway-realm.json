@@ -141,6 +141,65 @@
         "registry.viewer",
         "audit.reader"
       ]
+    },
+    {
+      "username": "frank",
+      "enabled": true,
+      "email": "frank@fabrikam.test",
+      "emailVerified": true,
+      "firstName": "Frank",
+      "lastName": "Test",
+      "attributes": {
+        "tid": [
+          "fabrikam"
+        ]
+      },
+      "groups": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dev-only-frank",
+          "temporary": false
+        },
+        {
+          "type": "otp",
+          "userLabel": "dev-only authenticator",
+          "secretData": "{\"value\": \"dev-only-totp-frank-not-a-secret\"}",
+          "credentialData": "{\"subType\": \"totp\", \"digits\": 6, \"counter\": 0, \"period\": 30, \"algorithm\": \"HmacSHA1\"}"
+        }
+      ]
+    },
+    {
+      "username": "fiona",
+      "enabled": true,
+      "email": "fiona@fabrikam.test",
+      "emailVerified": true,
+      "firstName": "Fiona",
+      "lastName": "Test",
+      "attributes": {
+        "tid": [
+          "fabrikam"
+        ]
+      },
+      "groups": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "dev-only-fiona",
+          "temporary": false
+        },
+        {
+          "type": "otp",
+          "userLabel": "dev-only authenticator",
+          "secretData": "{\"value\": \"dev-only-totp-fiona-not-a-secret\"}",
+          "credentialData": "{\"subType\": \"totp\", \"digits\": 6, \"counter\": 0, \"period\": 30, \"algorithm\": \"HmacSHA1\"}"
+        }
+      ],
+      "realmRoles": [
+        "registry.viewer",
+        "audit.reader",
+        "gateway.operator"
+      ]
     }
   ],
   "clientScopes": [
@@ -295,6 +354,23 @@
             "id.token.claim": "true",
             "introspection.token.claim": "true"
           }
+        },
+        {
+          "name": "tid",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "tid",
+            "claim.name": "tid",
+            "jsonType.label": "String",
+            "multivalued": "false",
+            "aggregate.attrs": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
         }
       ]
     },
@@ -416,6 +492,23 @@
             "access.token.claim": "true",
             "id.token.claim": "true",
             "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "tid",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "tid",
+            "claim.name": "tid",
+            "jsonType.label": "String",
+            "multivalued": "false",
+            "aggregate.attrs": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true"
           }
         }
       ],
@@ -542,6 +635,23 @@
             "id.token.claim": "true",
             "introspection.token.claim": "true"
           }
+        },
+        {
+          "name": "tid",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "tid",
+            "claim.name": "tid",
+            "jsonType.label": "String",
+            "multivalued": "false",
+            "aggregate.attrs": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
         }
       ],
       "authenticationFlowBindingOverrides": {
@@ -662,6 +772,23 @@
             "access.token.claim": "true",
             "id.token.claim": "true",
             "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "tid",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "tid",
+            "claim.name": "tid",
+            "jsonType.label": "String",
+            "multivalued": "false",
+            "aggregate.attrs": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true",
+            "userinfo.token.claim": "true"
           }
         }
       ]
@@ -888,5 +1015,18 @@
     "cibaExpiresIn": "300",
     "cibaInterval": "2",
     "cibaAuthRequestedUserHint": "login_hint"
+  },
+  "components": {
+    "org.keycloak.userprofile.UserProfileProvider": [
+      {
+        "providerId": "declarative-user-profile",
+        "subComponents": {},
+        "config": {
+          "kc.user.profile.config": [
+            "{\"attributes\":[{\"name\":\"username\",\"displayName\":\"${username}\",\"validations\":{\"length\":{\"min\":3,\"max\":255},\"username-prohibited-characters\":{},\"up-username-not-idn-homograph\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"email\",\"displayName\":\"${email}\",\"validations\":{\"email\":{},\"length\":{\"max\":255}},\"required\":{\"roles\":[\"user\"]},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"firstName\",\"displayName\":\"${firstName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"required\":{\"roles\":[\"user\"]},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"lastName\",\"displayName\":\"${lastName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"required\":{\"roles\":[\"user\"]},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"tid\",\"displayName\":\"Tenant\",\"validations\":{\"pattern\":{\"pattern\":\"^[a-z0-9][a-z0-9-]{1,62}$\",\"error-message\":\"A tenant is lower-case letters, digits and hyphens.\"}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\"]},\"multivalued\":false}],\"groups\":[{\"name\":\"user-metadata\",\"displayHeader\":\"User metadata\",\"displayDescription\":\"Attributes, which refer to user metadata\"}]}"
+          ]
+        }
+      }
+    ]
   }
 }

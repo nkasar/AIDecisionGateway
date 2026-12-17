@@ -33,6 +33,7 @@ $Secrets = @{
     "invoice-assistant" = "dev-only-invoice-assistant-secret"
     "support-copilot"   = "dev-only-support-copilot-secret"
     "report-bot"        = "dev-only-report-bot-secret"
+    "fabrikam.report-bot" = "dev-only-fabrikam-report-bot-secret"   # P3.9: another tenant's agent with the same name
     "gateway-admin"     = "dev-only-gateway-admin-secret"
     "gateway-proxy"     = "dev-only-gateway-proxy-secret"
 }
@@ -943,6 +944,38 @@ if (-not $UseDevLogin) {
     Add-Check "consent: alice may not review others' consents" (Invoke-Admin Get "/v1/admin/consents" "alice").Status "403"
     $consentLog = @((Invoke-Admin Get "/v1/audit/decisions?tool=gateway.consent&user=bob&limit=2" "carol").Body.items)
     Add-Check "consent: changes are in the audit" (($consentLog | ForEach-Object { $_.reasons[0].code }) -join "; ") "CONSENT.GRANTED; CONSENT.AGENT_REVOKED"
+}
+
+# ---- Tenants (P3.9): Fabrikam shares the gateway with Contoso. Its report-bot has the same name as Contoso's, but
+# it is another tenant's agent: its token carries tid fabrikam, and every lookup (registry, OpenFGA store, limits,
+# kill switches, audit chain) is Fabrikam's. It sees and calls only Fabrikam's tools, and Contoso's records are
+# not found for Fabrikam's admins.
+Write-Host "Checking that a second tenant can't see or call the first tenant's tools..." -ForegroundColor Cyan
+$fabBot = Get-AgentToken "fabrikam.report-bot"
+$fabVisible = Invoke-RestMethod "$Pdp/v1/tools/visible" -Headers (Add-Auth @{} $fabBot "GET" "$Pdp/v1/tools/visible")
+Add-Check "tenants: fabrikam's report-bot sees only fabrikam's tools" (@($fabVisible.tools) -join ",") "kb.search"
+$fabSearch = Invoke-Decision "tenants: fabrikam's report-bot searches its own KB" $fabBot "kb.search" @{ query = "quarterly numbers" } "Permit"
+Invoke-Decision "tenants: fabrikam's report-bot reads contoso's INV-42" $fabBot "invoices.get" @{ invoiceId = "INV-42" } "Deny" | Out-Null
+Invoke-Decision "tenants: contoso's report-bot still reads INV-42" $reportBot "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
+Invoke-Tool "tenants: proxy has no INV-42 route for fabrikam" GET "/tools/invoices/INV-42" $fabBot $null 404 | Out-Null
+$fabList = (Invoke-Mcp $fabBot "tools/list" @{}).tools.name -join ","
+Add-Check "tenants: mcp tools/list for fabrikam's report-bot" $(if ($fabList) { $fabList } else { "(none)" }) "(none)"
+Invoke-McpTool "tenants: fabrikam's report-bot calls contoso's payments.pay" $fabBot "payments.pay" @{ invoiceId = "INV-42"; amount = 10; currency = "USD" } "demo-fab-1-$run" "tool_unavailable" | Out-Null
+if (-not $UseDevLogin) {
+    # People: frank and fiona sign in with Keycloak; the tid claim comes from their user attribute.
+    $status = 0
+    try { Get-DelegatedToken "frank" "invoice-assistant" | Out-Null; $status = 200 }
+    catch { $status = [int]$_.Exception.Response.StatusCode }
+    Add-Check "tenants: frank (fabrikam) can't hand his token to contoso's agent" "HTTP $status" "HTTP 400"
+    $fabAgent = Invoke-Registry Get "/v1/agents/report-bot" @{ Authorization = "Bearer $(Get-UserToken 'fiona')" }
+    Add-Check "tenants: fiona's registry has fabrikam's report-bot" "$($fabAgent.Status) $($fabAgent.Body.owner)" "200 group:fabrikam-analytics"
+    Add-Check "tenants: fiona reads fabrikam's audit record" (Invoke-Admin Get "/v1/audit/decisions/$($fabSearch.decisionId)" "fiona").Status "200"
+    Add-Check "tenants: fiona can't read contoso's audit record" (Invoke-Admin Get "/v1/audit/decisions/$($viaPep.decisionId)" "fiona").Status "404"
+    Add-Check "tenants: carol (contoso) can't read fabrikam's audit record" (Invoke-Admin Get "/v1/audit/decisions/$($fabSearch.decisionId)" "carol").Status "404"
+    $fabAudit = @((Invoke-Admin Get "/v1/audit/decisions?agent=report-bot&limit=200" "fiona").Body.items)
+    Add-Check "tenants: fiona's search finds only fabrikam's report-bot" (($fabAudit | ForEach-Object { $_.tenant } | Sort-Object -Unique) -join ",") "fabrikam"
+    $fabChain = (Invoke-Admin Get "/v1/audit/verify" "fiona").Body
+    Add-Check "tenants: fabrikam's own audit chain verifies" "$($fabChain.valid)" "True"
 }
 
 $verify = Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers $adminHeaders

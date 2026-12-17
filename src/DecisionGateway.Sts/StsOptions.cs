@@ -68,7 +68,14 @@ public sealed class TrustedIssuer
 
     public string UsernameClaim { get; set; } = "preferred_username";
     public string GroupsClaim { get; set; } = "groups";
+
+    /// <summary>
+    /// The user's tenant (P3.9): the provider's <see cref="TenantClaim"/> when the token has one (a Keycloak user
+    /// attribute), else this issuer's <see cref="Tenant"/>, else the STS's.
+    /// </summary>
     public string? Tenant { get; set; }
+
+    public string TenantClaim { get; set; } = "tid";
 
     /// <summary>Provider <c>acr</c> values that mean MFA (mapped to the gateway's <c>mfa</c>).</summary>
     public List<string> MfaAcrValues { get; set; } = ["mfa"];

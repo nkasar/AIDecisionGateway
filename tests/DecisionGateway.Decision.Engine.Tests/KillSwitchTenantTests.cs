@@ -71,4 +71,18 @@ public sealed class KillSwitchTenantTests
         Assert.Equal("contoso", Switch(KillSwitchScope.Tool, "payments.pay").Stops);
         Assert.Equal("*", Switch(KillSwitchScope.Global, "*").Stops);
     }
+
+    [Theory]
+    [InlineData("{\"sub\":\"agent:report-bot\",\"tid\":\"fabrikam\"}", "fabrikam")]
+    [InlineData("{\"sub\":\"agent:report-bot\"}", "contoso")]
+    [InlineData("{\"tid\":42}", "contoso")]
+    [InlineData("not json", "contoso")]
+    public void Enforcement_points_find_the_callers_tenant_in_its_token(string payload, string tenant)
+    {
+        // An enforcement point routes a call to its tenant's tools before the decision service checks the token.
+        static string B64(string s) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(s)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        Assert.Equal(tenant, Tenancy.OfUncheckedToken($"{B64("{\"alg\":\"ES256\"}")}.{B64(payload)}.sig"));
+        Assert.Equal(Tenancy.Default, Tenancy.OfUncheckedToken(null));
+        Assert.Equal(Tenancy.Default, Tenancy.OfUncheckedToken("opaque-token"));
+    }
 }

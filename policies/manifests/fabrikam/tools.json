@@ -1,0 +1,23 @@
+[
+  {
+    "id": "kb.search",
+    "description": "Searches Fabrikam's knowledge base: the same name as Contoso's tool, but another tenant's.",
+    "owner": "group:fabrikam-analytics",
+    "riskTier": 0,
+    "sideEffect": "None",
+    "classification": "Public",
+    "requiredScopes": [
+      "kb.search"
+    ],
+    "requiredArguments": [
+      "query"
+    ],
+    "argumentRules": [
+      {
+        "argument": "query",
+        "type": "string",
+        "onViolation": "Deny"
+      }
+    ]
+  }
+]

@@ -187,6 +187,26 @@ public static class Tenancy
     /// which no key of the default tenant does.
     /// </summary>
     public static string KeyPrefix(string tenant) => tenant == Default ? "" : $"t:{tenant}:";
+
+    /// <summary>
+    /// The <c>tid</c> of a JWT, read without checking it: only for finding which tenant's registry to look a tool up
+    /// in before the token is checked (an enforcement point routing a call). The decision is still made on the checked
+    /// token, so a forged <c>tid</c> only finds another tenant's tool to be refused for. Default when there is none.
+    /// </summary>
+    public static string OfUncheckedToken(string? jwt)
+    {
+        var parts = jwt?.Split('.');
+        if (parts is not { Length: 3 }) return Default;
+        try
+        {
+            var payload = parts[1].Replace('-', '+').Replace('_', '/');
+            payload = payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=');
+            using var doc = System.Text.Json.JsonDocument.Parse(Convert.FromBase64String(payload));
+            return doc.RootElement.TryGetProperty("tid", out var tid) && tid.ValueKind == System.Text.Json.JsonValueKind.String
+                && tid.GetString() is { Length: > 0 } t ? t : Default;
+        }
+        catch (Exception ex) when (ex is FormatException or System.Text.Json.JsonException) { return Default; }
+    }
 }
 
 public interface IRegistry

@@ -1,0 +1,14 @@
+[
+  {
+    "id": "report-bot",
+    "description": "Fabrikam's own nightly reporting agent: the same name as Contoso's, but another tenant's agent (P3.9).",
+    "owner": "group:fabrikam-analytics",
+    "autonomy": "Autonomous",
+    "riskTier": 1,
+    "maxClassification": "Internal",
+    "status": "Approved",
+    "tools": [
+      "kb.search"
+    ]
+  }
+]

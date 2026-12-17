@@ -27,7 +27,7 @@ public sealed class GatewayMcpHandlers(
     public async ValueTask<ListToolsResult> ListToolsAsync(RequestContext<ListToolsRequestParams> request, CancellationToken ct)
     {
         var agentToken = AgentToken();
-        var entries = await catalog.GetAsync(ct);
+        var entries = await catalog.GetAsync(Tenancy.OfUncheckedToken(agentToken), ct);   // checked already: see AgentToken
         IReadOnlyList<string> visible;
         try { visible = await decisions.VisibleToolsAsync(agentToken, ct); }
         catch (AgentUnauthorizedException) { throw new McpException("The agent token was not accepted."); }
@@ -78,7 +78,7 @@ public sealed class GatewayMcpHandlers(
     private async Task<CallToolResult> CallCoreAsync(RequestContext<CallToolRequestParams> request, string name, CallTelemetry call, CancellationToken ct)
     {
         var agentToken = AgentToken();
-        var entries = await catalog.GetAsync(ct);
+        var entries = await catalog.GetAsync(Tenancy.OfUncheckedToken(agentToken), ct);   // the caller's tenant's tools only (P3.9)
         if (!entries.TryGetValue(name, out var entry) || !entry.Offered)
             return Refused(call, "tool_unavailable", $"Tool '{name}' is not offered by this gateway.");
         call.Tool = entry.Tool.Id;

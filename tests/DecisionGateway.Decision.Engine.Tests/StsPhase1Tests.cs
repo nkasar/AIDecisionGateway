@@ -85,6 +85,29 @@ public sealed class StsPhase1Tests
         Assert.Equal(1, idp.JwksCalls);
     }
 
+    [Fact]
+    public async Task The_users_tenant_comes_from_the_providers_tid_claim()
+    {
+        var (sts, idp) = WithKeycloak();
+        // contoso's invoice-assistant may not act for a fabrikam user (P3.9): the tenant is read from the provider's token.
+        var fabrikamUser = KeycloakClaims("frank");
+        fabrikamUser["tid"] = "fabrikam";
+        var cross = await Assert.ThrowsAsync<TokenError>(() => sts.ExchangeAsync(sts.AuthenticateClient("invoice-assistant", "s1"),
+            idp.Token(fabrikamUser), TokenService.AccessTokenType, null, null));
+        Assert.Contains("different tenants", cross.Message);
+
+        // Without the claim, the user is the issuer's (here the STS's default) tenant, as before.
+        var own = await sts.ExchangeAsync(sts.AuthenticateClient("invoice-assistant", "s1"), idp.Token(KeycloakClaims()), TokenService.AccessTokenType, null, null);
+        Assert.Equal("contoso", new JsonWebToken(own.AccessToken).GetPayloadValue<string>("tid"));
+
+        // A tid that is not a tenant name is refused, not passed on.
+        var odd = KeycloakClaims();
+        odd["tid"] = "Contoso Ltd";
+        var bad = await Assert.ThrowsAsync<TokenError>(() => sts.ExchangeAsync(sts.AuthenticateClient("invoice-assistant", "s1"),
+            idp.Token(odd), TokenService.AccessTokenType, null, null));
+        Assert.Equal("invalid_grant", bad.Error);
+    }
+
     [Theory]
     [InlineData("untrusted-issuer")]
     [InlineData("wrong-audience")]

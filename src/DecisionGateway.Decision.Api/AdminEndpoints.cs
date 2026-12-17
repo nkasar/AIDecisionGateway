@@ -132,7 +132,7 @@ public static class AdminEndpoints
             var c = AdminCaller.From(user);
             return Results.Ok(new
             {
-                actor = c.Actor, roles = c.Roles.Order(StringComparer.Ordinal), canReadAudit = c.CanReadAudit, canOperate = c.CanOperate,
+                actor = c.Actor, tenant = c.Tenant, roles = c.Roles.Order(StringComparer.Ordinal), canReadAudit = c.CanReadAudit, canOperate = c.CanOperate,
                 // Whether engaging or releasing a switch would first ask this person to sign in again.
                 stepUpToOperate = c.CanOperate && c.NeedsStepUp(OperatorPolicy(o.Value), clock.GetUtcNow()) is not null
             });

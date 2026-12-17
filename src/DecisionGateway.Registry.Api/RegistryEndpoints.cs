@@ -138,6 +138,7 @@ public static class RegistryEndpoints
         app.MapGet("/v1/me", (ClaimsPrincipal user) => new
         {
             actor = user.Actor(),
+            tenant = user.Tenant(),   // P3.9: the portal shows whose registry this is
             roles = user.FindAll("roles").Select(c => c.Value).Where(r => r.StartsWith("registry.")).Distinct()
         }).RequireAuthorization(RegistryAuth.Read);
     }
@@ -190,7 +191,10 @@ public sealed record AgentSpecBody(string Description, string Owner, AgentAutono
 
 public static class RegistryStartup
 {
-    /// <summary>Applies migrations and, on an empty database, imports the git manifests. Retries while PostgreSQL starts.</summary>
+    /// <summary>
+    /// Applies migrations and imports the git manifests into each tenant's registry that is still empty (the default
+    /// tenant's, and those in <see cref="RegistryServiceOptions.Tenants"/>). Retries while PostgreSQL starts.
+    /// </summary>
     public static async Task MigrateAndSeedAsync(IServiceProvider services, ILogger logger, CancellationToken ct)
     {
         var o = services.GetRequiredService<IOptions<RegistryServiceOptions>>().Value;
@@ -199,19 +203,30 @@ public static class RegistryStartup
         {
             try
             {
-                await using var scope = services.CreateAsyncScope();
-                var db = scope.ServiceProvider.GetRequiredService<RegistryDbContext>();
-                if (o.MigrateOnStartup) await db.Database.MigrateAsync(ct);
-                var registry = scope.ServiceProvider.GetRequiredService<RegistryService>();
-                if (o.SeedFromManifests && await registry.IsEmptyAsync(ct))
+                await using (var scope = services.CreateAsyncScope())
                 {
+                    var db = scope.ServiceProvider.GetRequiredService<RegistryDbContext>();
+                    if (o.MigrateOnStartup) await db.Database.MigrateAsync(ct);
+                }
+                if (!o.SeedFromManifests) return;
+                var seeds = new List<(string Tenant, TenantManifests Paths)>
+                {
+                    (Tenancy.Default, new TenantManifests { AgentsPath = o.AgentsPath, ToolsPath = o.ToolsPath, DomainsPath = o.DomainsPath })
+                };
+                seeds.AddRange(o.Tenants.Where(t => t.Key != Tenancy.Default).Select(t => (t.Key, t.Value)));
+                foreach (var (tenant, paths) in seeds)
+                {
+                    await using var scope = services.CreateAsyncScope();
+                    scope.ServiceProvider.GetRequiredService<TenantScope>().Use(tenant);
+                    var registry = scope.ServiceProvider.GetRequiredService<RegistryService>();
+                    if (!await registry.IsEmptyAsync(ct)) continue;
+                    string Path(string p) => JsonFileRegistry.Resolve(env.ContentRootPath, p);
                     var set = new ManifestSet(
-                        JsonFileRegistry.Load<AgentDescriptor>(JsonFileRegistry.Resolve(env.ContentRootPath, o.AgentsPath)),
-                        JsonFileRegistry.Load<ToolDescriptor>(JsonFileRegistry.Resolve(env.ContentRootPath, o.ToolsPath)),
-                        File.Exists(JsonFileRegistry.Resolve(env.ContentRootPath, o.DomainsPath))
-                            ? JsonFileRegistry.Load<DomainList>(JsonFileRegistry.Resolve(env.ContentRootPath, o.DomainsPath)) : null);
+                        JsonFileRegistry.Load<AgentDescriptor>(Path(paths.AgentsPath)),
+                        JsonFileRegistry.Load<ToolDescriptor>(Path(paths.ToolsPath)),
+                        paths.DomainsPath is { } d && File.Exists(Path(d)) ? JsonFileRegistry.Load<DomainList>(Path(d)) : null);
                     var result = await registry.ApplyAsync(set, "gitops:seed", ct);
-                    logger.LogInformation("Registry seeded from manifests: {Result}", result);
+                    logger.LogInformation("Registry of tenant {Tenant} seeded from manifests: {Result}", tenant, result);
                 }
                 return;
             }
