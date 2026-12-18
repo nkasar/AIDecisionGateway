@@ -381,6 +381,8 @@ services:
       Gateway__Enforcement__PdpUrl: http://pdp:8080
       Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
       Gateway__Enforcement__ClientSecret: dev-only-gateway-proxy-secret   # throwaway test value
+      Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration   # the proxy checks token signatures too (P3.10)
+      Gateway__Auth__RequireHttpsMetadata: "false"
       Gateway__Registry__Provider: Http
       Gateway__Registry__Url: http://registry:8080
       Gateway__Registry__TokenUrl: http://sts:8080/connect/token

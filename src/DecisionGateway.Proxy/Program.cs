@@ -1,4 +1,6 @@
 using DecisionGateway.Abstractions;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using DecisionGateway.Enforcement.Core;
 using DecisionGateway.Proxy;
 using DecisionGateway.Registry.Client;
@@ -15,6 +17,31 @@ builder.Services.AddGatewayRegistry(builder.Configuration);
 builder.Services.AddReverseProxy().LoadFromMemory([], []);
 builder.Services.AddHostedService<ToolRouteUpdater>();
 
+// The agent token's signature is checked here before its tenant picks the tool (P3.10): a forged tid must get the
+// same 401 as any bad token, not a 404 that tells an outsider which tools another tenant has. The DPoP proof and
+// the decision are still checked by the enforcer, and the decision service validates the token again.
+var auth = builder.Configuration.GetSection("Gateway:Auth");
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+{
+    o.MapInboundClaims = false;
+    o.MetadataAddress = auth["MetadataAddress"] ?? "http://localhost:5100/.well-known/openid-configuration";
+    o.RequireHttpsMetadata = auth.GetValue("RequireHttpsMetadata", true);
+    o.TokenValidationParameters.ValidIssuer = auth["Issuer"] ?? "https://sts.decision-gateway.local";
+    o.TokenValidationParameters.ValidAudience = "decision-gateway";
+    o.TokenValidationParameters.ValidTypes = ["at+jwt"];
+    o.TokenValidationParameters.ValidAlgorithms = ["RS256"];
+    o.Events = new JwtBearerEvents
+    {
+        // DPoP-bound tokens (P2.8) come as "DPoP <token>"; the handler itself only reads Bearer.
+        OnMessageReceived = m =>
+        {
+            var (scheme, token) = Dpop.ParseAuthorization(m.Request.Headers.Authorization);
+            if (scheme == Dpop.Scheme) m.Token = token;
+            return Task.CompletedTask;
+        }
+    };
+});
+
 var app = builder.Build();
 app.MapDefaultEndpoints();
 app.MapGet("/", (InMemoryConfigProvider routes, IRegistryChangeFeed feed) => Results.Ok(new
@@ -27,11 +54,18 @@ app.MapGet("/", (InMemoryConfigProvider routes, IRegistryChangeFeed feed) => Res
 app.MapReverseProxy(proxy => proxy.Use(async (http, next) =>
 {
     var route = http.GetReverseProxyFeature().Route.Config;
+    // Only a token with a valid signature names a tenant; anything else is refused before the lookup.
+    var caller = await http.AuthenticateAsync(JwtBearerDefaults.AuthenticationScheme);
+    if (!caller.Succeeded)
+    {
+        http.Response.Headers.WWWAuthenticate = $"Bearer error=\"invalid_token\", {Dpop.Scheme} algs=\"{Dpop.Algorithm}\"";
+        await Results.Json(new { error = "invalid_token", message = "The agent token was not accepted." }, statusCode: StatusCodes.Status401Unauthorized).ExecuteAsync(http);
+        return;
+    }
     // Look the tool up again: the registry may have changed since this route was built. In the caller's tenant (P3.9):
-    // another tenant's agent finds no tool here, even one with the same name. The tenant is read before the enforcer
-    // checks the token; the decision is made on the checked token, so a forged tid gets nothing but a refusal.
-    var (_, agentToken) = Dpop.ParseAuthorization(http.Request.Headers.Authorization);
-    var tool = await http.RequestServices.GetRequiredService<IRegistry>().ForTenant(Tenancy.OfUncheckedToken(agentToken))
+    // another tenant's agent finds no tool here, even one with the same name.
+    var tenant = caller.Principal.FindFirst("tid")?.Value is { Length: > 0 } tid ? tid : Tenancy.Default;
+    var tool = await http.RequestServices.GetRequiredService<IRegistry>().ForTenant(tenant)
         .GetToolAsync(route.Metadata![ToolRoutes.ToolMetadataKey], http.RequestAborted);
     if (tool is not { Status: LifecycleStatus.Approved, Http: not null })
     {

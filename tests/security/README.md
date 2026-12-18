@@ -71,5 +71,8 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
 - The STS accepted its own tokens of any type as the subject of an exchange or a tool-token request; it now requires
   `at+jwt`, as every enforcement point does. (Only reachable with a token the STS itself signed, so not exploitable
   today; the check makes it hold if the STS ever signs anything else.)
+- The HTTP proxy read the tenant from a token before anything checked its signature, so a token with a forged `tid`
+  got 404 instead of 401: an outsider could tell which tools another tenant has. Nothing was granted (the decision
+  service refused such tokens), but the proxy now checks the token's signature first (live run, first CI run).
 - The admin API, the registry and the approval service accepted people's tokens without naming the algorithm (the
   library's defaults refused the forgeries anyway); they now accept RS256 only.
