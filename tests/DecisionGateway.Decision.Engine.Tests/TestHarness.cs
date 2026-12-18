@@ -186,6 +186,9 @@ public sealed class FakeContentServices : HttpMessageHandler
     /// <summary>Which texts count as injections, in place of the "ignore" + "instructions" rule (the security suite).</summary>
     public Func<string, bool>? Injection { get; set; }
 
+    /// <summary>The classifier ran out of its time budget: arguments come back read in part.</summary>
+    public bool OutOfTime { get; set; }
+
     public HttpClient Client() => new(this, disposeHandler: false) { BaseAddress = new Uri("http://content.test/") };
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -208,8 +211,9 @@ public sealed class FakeContentServices : HttpMessageHandler
                     var lower = text.ToLowerInvariant();
                     var injected = Injection?.Invoke(text) ?? (lower.Contains("ignore") && lower.Contains("instructions"));
                     var windows = body.RootElement.TryGetProperty("windows", out var w) && w.ValueKind == JsonValueKind.True;
-                    double? score = tokens > (windows ? 4096 : max) ? null : injected ? 0.99999 : 0.01;
-                    return new { score, tokens };
+                    var sentences = body.RootElement.TryGetProperty("sentences", out var s) && s.ValueKind == JsonValueKind.True;
+                    double? score = tokens > (windows || sentences ? 4096 : max) ? null : injected ? 0.99999 : 0.01;
+                    return new { score, tokens, partial = sentences && OutOfTime };
                 }).ToArray()
             };
         }

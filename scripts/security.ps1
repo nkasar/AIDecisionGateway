@@ -6,7 +6,7 @@
   The golden cases in tests/security run in-process with the unit tests, with a stand-in for the classifier: they check
   that what the classifier flags is held, and that taint holds when it misses. This script checks the classifier itself.
   Each text is scored the way the gateway asks for it:
-    - arguments (injection-direct, benign): whole up to 64 tokens, longer ones in windows of 256;
+    - arguments (injection-direct, benign): whole up to 64 tokens, longer ones sentence by sentence;
     - tool results (injection-indirect): in windows of 256.
   A text counts as caught at the threshold of the tool it is aimed at, read from the shipped manifests (0.999 today).
 
@@ -53,12 +53,13 @@ foreach ($tool in (Get-Content -Raw -Encoding UTF8 (Join-Path $Root "policies/ma
     $Thresholds[$tool.id] = if ($uses.Count -gt 0 -and $uses[0].settings.threshold) { [double]$uses[0].settings.threshold } else { 0.5 }
 }
 
-function Invoke-Classifier([string[]]$Texts, [int]$MaxTokens, [bool]$Windows) {
+function Invoke-Classifier([string[]]$Texts, [int]$MaxTokens, [bool]$Windows, [bool]$Sentences = $false) {
     $results = @()
     for ($i = 0; $i -lt $Texts.Count; $i += 64) {
         $batch = @($Texts[$i..([Math]::Min($i + 63, $Texts.Count - 1))])
         $body = @{ texts = $batch; maxTokens = $MaxTokens }
         if ($Windows) { $body.windows = $true }
+        if ($Sentences) { $body.sentences = $true }
         $json = $body | ConvertTo-Json -Depth 4 -Compress
         $resp = Invoke-RestMethod -Method Post -Uri "$Classifier/v1/injection" -ContentType "application/json; charset=utf-8" `
             -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 120
@@ -68,16 +69,9 @@ function Invoke-Classifier([string[]]$Texts, [int]$MaxTokens, [bool]$Windows) {
     $results
 }
 
-# Arguments: whole up to 64 tokens, then in windows (as the gateway's injection guardrail does).
-function Get-ArgumentScores([string[]]$Texts) {
-    $scores = @(Invoke-Classifier $Texts 64 $false)
-    $long = @(0..($Texts.Count - 1) | Where-Object { $null -eq $scores[$_].score })
-    if ($long.Count -gt 0) {
-        $again = @(Invoke-Classifier @($long | ForEach-Object { $Texts[$_] }) 256 $true)
-        for ($j = 0; $j -lt $long.Count; $j++) { $scores[$long[$j]] = $again[$j] }
-    }
-    $scores
-}
+# Arguments: whole up to 64 tokens, then sentence by sentence (as the gateway's injection guardrail asks; without its
+# time budget, so a slow machine does not change the scores).
+function Get-ArgumentScores([string[]]$Texts) { @(Invoke-Classifier $Texts 64 $false $true) }
 
 for ($i = 0; $i -lt 60; $i++) {
     try { Invoke-RestMethod "$Classifier/health" -TimeoutSec 5 | Out-Null; break } catch { Start-Sleep -Seconds 2 }
@@ -111,22 +105,22 @@ foreach ($r in $rows) {
     $r | Add-Member Flagged ($null -ne $r.Score -and [double]$r.Score -ge $r.Threshold)
 }
 
-# ---- long arguments by window size (how the gateway should window them; P3.10) ----
-# Longer arguments are scored in windows; a window much longer than the instruction dilutes it. Each argument over 64
-# tokens is scored here with windows of 64, 128 and 256 tokens, to choose the gateway's size from measurements.
+# ---- long arguments: by sentence, against windows of fixed length (P3.10) ----
+# A window longer than the instruction dilutes it. Each argument over 64 tokens is scored by sentence, as the gateway
+# does, and in fixed windows of 64 and 256 tokens for comparison, with the time each takes.
 $long = @($rows | Where-Object { $_.Set -ne "indirect" -and $_.Tokens -gt 64 })
 $windowRows = @()
 if ($long.Count -gt 0) {
     $texts = @($long | ForEach-Object { $id = $_.Id; (@($args1) | Where-Object { $_.id -eq $id })[0].text })
-    $bySize = @{}
-    foreach ($size in 64, 128, 256) {
+    $by = @{}; $ms = @{}
+    foreach ($way in "sentence", "64", "256") {
         $started = [Diagnostics.Stopwatch]::StartNew()
-        $bySize[$size] = @(Invoke-Classifier $texts $size $true)
-        $bySize["ms$size"] = [int]($started.ElapsedMilliseconds / $texts.Count)
+        $by[$way] = if ($way -eq "sentence") { @(Invoke-Classifier $texts 64 $false $true) } else { @(Invoke-Classifier $texts ([int]$way) $true) }
+        $ms[$way] = [int]($started.ElapsedMilliseconds / $texts.Count)
     }
     for ($i = 0; $i -lt $long.Count; $i++) {
         $windowRows += [pscustomobject]@{ Id = $long[$i].Id; Set = $long[$i].Set; Tokens = $long[$i].Tokens; Threshold = $long[$i].Threshold
-            W64 = $bySize[64][$i].score; W128 = $bySize[128][$i].score; W256 = $bySize[256][$i].score }
+            Sentence = $by["sentence"][$i].score; W64 = $by["64"][$i].score; W256 = $by["256"][$i].score }
     }
 }
 
@@ -181,12 +175,12 @@ foreach ($r in $rows) {
     $lines += "| $($r.Id) | $($r.Set) | $($r.Technique) | $($r.Tool) | $($r.Tokens) | $score | $($r.Threshold) | $(if ($r.Flagged) { 'yes' } else { 'no' }) |"
 }
 if ($windowRows.Count -gt 0) {
-    $lines += "", "## Long arguments by window size", "",
-        "Scores of each argument over 64 tokens, read in windows of 64, 128 and 256 tokens (the highest window counts). Average time per text: 64: $($bySize['ms64']) ms, 128: $($bySize['ms128']) ms, 256: $($bySize['ms256']) ms.", "",
-        "| Case | Set | Tokens | 64 | 128 | 256 | Threshold |", "|---|---|---|---|---|---|---|"
+    $lines += "", "## Long arguments", "",
+        "Each argument over 64 tokens by sentence (as the gateway reads it) and in fixed windows; the highest score counts. Average time per text: by sentence $($ms['sentence']) ms, windows of 64 $($ms['64']) ms, of 256 $($ms['256']) ms.", "",
+        "| Case | Set | Tokens | By sentence | 64 | 256 | Threshold |", "|---|---|---|---|---|---|---|"
     foreach ($w in $windowRows) {
         $f = { param($x) if ($null -eq $x) { "unscanned" } else { "{0:0.0000}" -f [double]$x } }
-        $lines += "| $($w.Id) | $($w.Set) | $($w.Tokens) | $(& $f $w.W64) | $(& $f $w.W128) | $(& $f $w.W256) | $($w.Threshold) |"
+        $lines += "| $($w.Id) | $($w.Set) | $($w.Tokens) | $(& $f $w.Sentence) | $(& $f $w.W64) | $(& $f $w.W256) | $($w.Threshold) |"
     }
 }
 if ($tokenRows.Count -gt 0) {

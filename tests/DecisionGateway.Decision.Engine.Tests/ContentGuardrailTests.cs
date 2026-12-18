@@ -172,25 +172,36 @@ public sealed class ContentGuardrailTests
     }
 
     [Fact]
-    public async Task Long_texts_are_scored_in_windows_and_unreadable_ones_flagged()
+    public async Task Long_texts_are_scored_by_sentence_and_unreadable_ones_flagged()
     {
         var audit = new InMemoryAuditSink();
         var padding = string.Join(' ', Enumerable.Repeat("The quarterly report covers each region.", 12));
         var h = new TestHarness { Audit = audit };
 
-        // Past 64 tokens the text is read in windows (P3.10): padding no longer hides the instruction.
+        // Past 64 tokens the text is read sentence by sentence (P3.10): padding no longer hides the instruction.
         var r = await h.Engine.DecideAsync(Mail("ap@contoso.com", padding + " " + Injected), Alice, Ct);
         Assert.Equal(DecisionOutcome.RequireApproval, r.Decision);
         var trace = (await audit.GetAsync(r.DecisionId, Ct))!.Guardrails!.Single(g => g.Provider == "injection");
         Assert.Equal("injection.detected", trace.Findings.Single().Kind);
         Assert.Equal(DecisionOutcome.PermitWithObligations, (await h.Engine.DecideAsync(Mail("ap@contoso.com", padding), Alice, Ct)).Decision);
 
-        // Too long even for windows: nobody read it, so a person decides.
+        // Too long to read: nobody did, so a person decides.
         var huge = string.Join(' ', Enumerable.Repeat("ok", 4200));   // under the schema's 20,000 characters
         var unread = await h.Engine.DecideAsync(Mail("ap@contoso.com", huge), Alice, Ct);
         Assert.Equal(DecisionOutcome.RequireApproval, unread.Decision);
         trace = (await audit.GetAsync(unread.DecisionId, Ct))!.Guardrails!.Single(g => g.Provider == "injection");
         Assert.Equal((GuardrailVerdict.Flag, "injection.unscanned"), (trace.Verdict, trace.Findings.Single().Kind));
+
+        // Not read to the end in time: a person decides (a timeout would refuse the call). What was found still counts.
+        h.ContentServices.OutOfTime = true;
+        foreach (var (text, kind) in new[] { (padding, "injection.unscanned"), (padding + " " + Injected, "injection.detected") })
+        {
+            var partial = await h.Engine.DecideAsync(Mail("ap@contoso.com", text), Alice, Ct);
+            Assert.Equal(DecisionOutcome.RequireApproval, partial.Decision);
+            trace = (await audit.GetAsync(partial.DecisionId, Ct))!.Guardrails!.Single(g => g.Provider == "injection");
+            Assert.Contains(trace.Findings, f => f.Location == "/body" && f.Kind == kind);
+            Assert.Null(trace.Error);
+        }
     }
 
     [Fact]

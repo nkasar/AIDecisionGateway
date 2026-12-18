@@ -34,7 +34,7 @@ dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -- --filter-tr
 ```
 
 **Live run** (`scripts/security.ps1`, in the `end-to-end` CI job). The direct, indirect and benign texts go to the real
-classifier in the compose stack, scored the way the gateway asks (arguments whole up to 64 tokens and then in windows;
+classifier in the compose stack, scored the way the gateway asks (arguments whole up to 64 tokens and then by sentence;
 results in windows), each at the threshold of the tool it is aimed at. The run fails when a pinned injection stops being
 caught or a pinned benign text starts being flagged: a model, threshold or scoring change made things worse. Cases not
 yet in the baseline are only reported. Then `scripts/security-tokens.ps1` sends forged and altered tokens to the
@@ -62,11 +62,10 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
 ## What the suite found when it was written
 
 - Arguments over 64 tokens were not scored (`injection.deferred`, meant for a later scan that was never built), so an
-  injection behind a paragraph of padding went through unread. They are now scored in windows of 256 tokens, as
-  results are; text too long even for that (over 4096 tokens) is flagged, so a person decides (ADR 0009 addendum).
-  **Still open:** the real model misses both padding cases even so (0.004 and 0.995 against 0.999): a window as long
-  as the whole text dilutes the instruction. The live run's "Long arguments by window size" table measures smaller
-  windows, their time, and long benign texts, to choose the size.
+  injection behind a paragraph of padding went through unread. Windows
+  of 256 tokens, the first fix, still missed both padding cases: the text around an instruction dilutes it. Long
+  arguments are now scored sentence by sentence, and text the classifier can't finish in time is flagged, so a person
+  decides (ADR 0009 addendum has the measurements). The live run's "Long arguments" table compares the two.
 - A tool result too long to scan passed without tainting the run. It now taints it.
 - The STS accepted its own tokens of any type as the subject of an exchange or a tool-token request; it now requires
   `at+jwt`, as every enforcement point does. (Only reachable with a token the STS itself signed, so not exploitable

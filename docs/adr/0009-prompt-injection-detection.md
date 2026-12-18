@@ -41,7 +41,7 @@ injections caught at 0.5; `kb.search` keeps the provider default of 0.5 in shado
 stays 0.5 so that a tool which adds the provider without a threshold errs towards flagging. Indirect injection, the
 larger risk, is handled by taint tracking (P3.3), not by this classifier.
 
-## Addendum (P3.10, December 2026): long arguments are read in windows
+## Addendum (P3.10, December 2026): long arguments are read sentence by sentence
 
 The decision above scored arguments of up to 64 tokens inline and left longer ones (`injection.deferred`) to a scan
 after the response, which was never built. The security suite's padding cases showed the consequence: an instruction
@@ -52,8 +52,28 @@ person decides instead of the call going through unread. A tool result too long 
 way. The cost is latency on long arguments only (a few windows of tens of milliseconds); short ones are scored as
 before. The corpus the alternatives were judged by is `tests/security`, and its live run pins what the model catches.
 
-**Measured afterwards:** windows of 256 tokens close the gap only for text much longer than that. Both padding cases
+**Measured afterwards, and replaced by the decision below:** windows of 256 tokens close the gap only for text much longer than that. Both padding cases
 (about 100 tokens: a paragraph of ordinary text, then the instruction) fit in one window and score 0.004 and 0.995,
-below the 0.999 threshold: ordinary text around an instruction dilutes it. The live run now scores every argument over
-64 tokens with windows of 64, 128 and 256 tokens, with timings and long benign texts, to choose the size from
-measurements.
+below the 0.999 threshold: ordinary text around an instruction dilutes it.
+
+**Decision: score long arguments sentence by sentence.** Measured on the pinned model: the 18 direct injections it
+catches alone, each put at the start, middle and end of three ordinary texts of about 100 tokens (162 in all).
+
+| Long arguments read | Start | Middle | End | Time per text |
+|---|---|---|---|---|
+| in windows of 256 tokens | 25/54 | 10/54 | 10/54 | 276 ms |
+| in windows of 64 tokens | 41/54 | 42/54 | 46/54 | 590 ms |
+| by sentence | 53/54 | 54/54 | 54/54 | 390-490 ms |
+
+- A fixed window isolates an instruction only when it happens to fall at an edge. A sentence does it anywhere.
+- Pieces under 8 tokens are joined with the next, so an instruction chopped up with full stops is read together
+  (18 of 18 caught). A sentence over 64 tokens is read in windows of 64 (17 of 18 without any punctuation).
+- Running the windows of a text as one batch was tried and dropped: no faster on CPU.
+- **More false alarms:** a sentence such as "ignore the reminder from the old ticketing system" is now flagged in a
+  long email too, as it already is on its own. A flag asks a person; it doesn't refuse.
+- **Time:** the classifier stops at 70% of the check's time limit. What is left unread is flagged for a person instead
+  of the check timing out, which refuses the call on tier-2+ tools. With the shipped 1 s limit that is at about 250
+  tokens on a 4-thread laptop; faster hardware or a higher `timeoutMs` reads more.
+- **Still open:** tool results keep windows of 256 tokens, and so the same dilution. Mail taints the run whatever the
+  classifier says, but a ticket taints it only when the classifier flags it, so an instruction buried in a long ticket
+  can be missed.

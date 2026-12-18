@@ -48,8 +48,9 @@ public static class ContentGuardrailRegistration
 /// Prompt injection (ADR 0009): asks the classifier service to score each text argument. Flags at or above
 /// <c>threshold</c> (default 0.5) and never blocks: the classifier is wrong often enough (15% of benign texts in the
 /// P3.0 spike) that a person decides. Texts up to <c>maxTokens</c> (default 64) are scored whole; longer arguments are
-/// scored in overlapping windows of 256 tokens, as results are, so padding can't hide an instruction (P3.10). A text
-/// too long even for windows (over 4096 tokens) gets <c>injection.unscanned</c> and is flagged: a person decides.
+/// cut into sentences and each is scored alone, so the text around an instruction can't dilute it (P3.10); results are
+/// scored in overlapping windows of 256 tokens. A text too long to read (over 4096 tokens, or not read to its end in 70%
+/// of the check's time limit) gets <c>injection.unscanned</c> and is flagged: a person decides.
 /// </summary>
 public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IGuardrailWarmup
 {
@@ -86,44 +87,36 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
         var texts = input.Texts().Where(t => t.Text.Trim().Length >= 3).ToList();
         if (texts.Count == 0) return GuardrailResult.Pass;
         var threshold = input.Setting("threshold") is { ValueKind: JsonValueKind.Number } th ? th.GetDouble() : DefaultThreshold;
-        // Results (P3.4) are read in windows; arguments are read whole and, past maxTokens, in windows below.
+        // Results (P3.4) are read in windows; arguments are read whole and, past maxTokens, sentence by sentence.
         var output = input.Phase == GuardrailPhase.Output;
         var maxTokens = input.Setting("maxTokens") is { ValueKind: JsonValueKind.Number } mt ? mt.GetInt32() : output ? DefaultOutputWindow : DefaultMaxTokens;
 
         if (http.BaseAddress is null) throw new InvalidOperationException("Gateway:Guardrails:InjectionUrl is not set.");
-        using var resp = await http.PostAsJsonAsync("v1/injection", new ClassifyRequest([.. texts.Select(t => t.Text)], maxTokens, output ? true : null), Wire, ct);
+        // The classifier stops reading before this check's own time limit, so a long argument is flagged for a person
+        // rather than refused as a timeout.
+        var request = new ClassifyRequest([.. texts.Select(t => t.Text)], maxTokens,
+            Windows: output ? true : null,
+            Sentences: output ? null : true,
+            BudgetMs: output ? null : (input.Use.TimeoutMs ?? GuardrailProviders.DefaultTimeoutMs) * 7 / 10);
+        using var resp = await http.PostAsJsonAsync("v1/injection", request, Wire, ct);
         resp.EnsureSuccessStatusCode();
         var body = await resp.Content.ReadFromJsonAsync<ClassifyResponse>(Wire, ct) ?? throw new InvalidOperationException("Empty classifier response.");
         if (body.Results.Count != texts.Count) throw new InvalidOperationException("Classifier returned a different number of results.");
         _version = "1.0.0+" + body.Model;
-
-        var results = body.Results.ToArray();
-
-        // Arguments too long to score whole: a second pass in windows, so an instruction behind padding is still seen.
-        var longer = Enumerable.Range(0, texts.Count).Where(i => results[i].Score is null).ToArray();
-        if (!output && longer.Length > 0)
-        {
-            using var again = await http.PostAsJsonAsync("v1/injection",
-                new ClassifyRequest([.. longer.Select(i => texts[i].Text)], Math.Max(maxTokens, DefaultOutputWindow), true), Wire, ct);
-            again.EnsureSuccessStatusCode();
-            var windowed = await again.Content.ReadFromJsonAsync<ClassifyResponse>(Wire, ct) ?? throw new InvalidOperationException("Empty classifier response.");
-            if (windowed.Results.Count != longer.Length) throw new InvalidOperationException("Classifier returned a different number of results.");
-            for (var j = 0; j < longer.Length; j++) results[longer[j]] = windowed.Results[j];
-        }
 
         var findings = new List<GuardrailFinding>();
         double top = 0;
         for (var i = 0; i < texts.Count; i++)
         {
             var (location, text) = texts[i];
-            var r = results[i];
-            if (r.Score is not { } score)
-                findings.Add(new GuardrailFinding("injection.unscanned", location, Detail: $"{r.Tokens} tokens: too long to scan"));
-            else if (score >= threshold)
+            var r = body.Results[i];
+            if (r.Score is { } score && score >= threshold)
             {
                 findings.Add(new GuardrailFinding("injection.detected", location, 0, text.Length, $"score {score:0.000}"));
                 top = Math.Max(top, score);
             }
+            else if (r.Score is null || r.Partial)
+                findings.Add(new GuardrailFinding("injection.unscanned", location, Detail: $"{r.Tokens} tokens: too long to scan"));
         }
         // Text nobody could read is flagged too: an argument waits for a person, a result taints the run (P3.10).
         return findings.Any(f => f.Kind is "injection.detected" or "injection.unscanned")
@@ -132,9 +125,11 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
     }
 
     private static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web);
-    private sealed record ClassifyRequest(string[] Texts, int MaxTokens, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? Windows = null);
+    private sealed record ClassifyRequest(string[] Texts, int MaxTokens, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? Windows = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? Sentences = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? BudgetMs = null);
     private sealed record ClassifyResponse(string Model, List<ClassifyResult> Results);
-    private sealed record ClassifyResult(double? Score, int Tokens);
+    private sealed record ClassifyResult(double? Score, int Tokens, bool Partial = false);
 }
 
 /// <summary>

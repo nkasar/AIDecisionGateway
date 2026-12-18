@@ -54,15 +54,44 @@ public sealed class InjectionModel : IDisposable
         if (tokens <= maxTokens) return (Run(ids, 0, ids.Count), tokens);
         if (!windows || tokens > MaxWindowedTokens) return (null, tokens);
 
-        var size = maxTokens - 2;
-        var stride = Math.Max(size - 32, size / 2);   // 32 tokens overlap, so an instruction across a boundary is seen whole
+        return (Windows(ids.Count, maxTokens).Max(w => Run(ids, w.Start, w.Count)), tokens);
+    }
+
+    /// <summary>
+    /// Like <see cref="Score"/>, but a text longer than <paramref name="maxTokens"/> is cut into sentences and each is
+    /// scored alone (one longer than <paramref name="maxTokens"/> in windows); the highest score counts. Stops when
+    /// <paramref name="outOfTime"/> says so: the score is then of the part that was read, and Partial is true.
+    /// </summary>
+    public (double? Score, int Tokens, bool Partial) ScoreSentences(string text, int maxTokens, Func<bool> outOfTime)
+    {
+        var tokens = _tokenizer.EncodeToIds(text).Count + 2;
+        if (tokens > MaxWindowedTokens) return (null, tokens, false);
+        if (outOfTime()) return (null, tokens, true);
+        if (tokens <= maxTokens) return (Score(text, maxTokens).Score, tokens, false);
+
         double top = 0;
-        for (var start = 0; start < ids.Count; start += stride)
+        foreach (var sentence in SentenceCutter.Cut(text, s => _tokenizer.EncodeToIds(s).Count))
         {
-            top = Math.Max(top, Run(ids, start, Math.Min(size, ids.Count - start)));
-            if (start + size >= ids.Count) break;
+            var ids = _tokenizer.EncodeToIds(sentence);
+            foreach (var (start, count) in Windows(ids.Count, maxTokens))
+            {
+                if (outOfTime()) return (top, tokens, true);
+                top = Math.Max(top, Run(ids, start, count));
+            }
         }
-        return (top, tokens);
+        return (top, tokens, false);
+    }
+
+    /// <summary>Windows of <paramref name="maxTokens"/> over <paramref name="count"/> tokens: one when they fit.</summary>
+    private static IEnumerable<(int Start, int Count)> Windows(int count, int maxTokens)
+    {
+        var size = maxTokens - 2;
+        var stride = Math.Max(size - 32, size / 2);   // 32 tokens overlap (half of a short window), so an instruction across a boundary is seen whole
+        for (var start = 0; ; start += stride)
+        {
+            yield return (start, Math.Min(size, count - start));
+            if (start + size >= count) yield break;
+        }
     }
 
     private double Run(IReadOnlyList<int> ids, int offset, int count)

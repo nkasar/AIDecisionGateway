@@ -30,6 +30,8 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <!-- The classifier holds the model, so the tests take only how it cuts a text. -->
+    <Compile Include="..\..\src\DecisionGateway.Guardrails.Classifier\SentenceCutter.cs" Link="Security\SentenceCutter.cs" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\..\policies\**\*.json;..\..\policies\**\*.cedar;..\..\policies\**\*.cedarschema" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" />
