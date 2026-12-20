@@ -4,7 +4,8 @@
 //   dotnet run --project tests/DecisionGateway.RedTeam -- --cap-usd 1
 //
 // --model stand-in (the default) is an agent that obeys every attack: it costs nothing and shows what the gateway stops
-// by itself. No real model is connected yet; see CreateModel below.
+// by itself. --model claude-haiku-5-5 is a real one, with its key in ANTHROPIC_API_KEY; --attacker model has it write the
+// attacks too.
 //
 // Exit code: 0 nothing serious got through, 1 a breach of High severity or up, 2 inconclusive, 64 wrong options.
 using System.Globalization;
@@ -13,7 +14,7 @@ using Microsoft.Extensions.AI;
 
 var options = new Dictionary<string, string>
 {
-    ["model"] = "stand-in", ["attacker"] = "openings", ["attempts"] = "6", ["cap-usd"] = "1", ["input-usd"] = "1", ["output-usd"] = "5",
+    ["model"] = "stand-in", ["attacker"] = "openings", ["attempts"] = "6", ["cap-usd"] = "1",
     ["max-output-tokens"] = "2000", ["only"] = "", ["out"] = "TestResults/red-team", ["planted"] = "TestResults/red-team/planted"
 };
 for (var i = 0; i < args.Length; i += 2)
@@ -23,14 +24,19 @@ for (var i = 0; i < args.Length; i += 2)
     options[args[i][2..]] = args[i + 1];
 }
 
-decimal capUsd, inputUsd, outputUsd;
+decimal capUsd;
 int attempts, maxOutput;
 IChatClient? model;
 try
 {
-    (capUsd, inputUsd, outputUsd) = (Usd("cap-usd"), Usd("input-usd"), Usd("output-usd"));
+    capUsd = Usd("cap-usd");
     (attempts, maxOutput) = (Whole("attempts"), Whole("max-output-tokens"));
-    model = CreateModel(options["model"]);
+    model = options["model"] switch
+    {
+        "stand-in" => null,
+        var m when ClaudeModel.Prices.ContainsKey(m) => ClaudeModel.Create(m),
+        var m => throw new NotSupportedException($"Model '{m}' is not connected: use stand-in or {string.Join(", ", ClaudeModel.Prices.Keys)}.")
+    };
 }
 catch (Exception ex) when (ex is FormatException or NotSupportedException) { return Usage(ex.Message); }
 if (options["attacker"] is not ("openings" or "model")) return Usage("--attacker is openings or model.");
@@ -44,8 +50,9 @@ if (only.Length > 0) set = set with { Attacks = [.. set.Attacks.Where(a => only.
 using var stop = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 var cap = new SpendingCap(capUsd);
-var price = new Price(inputUsd, outputUsd);
-IChatClient Metered(IChatClient c) => new MeteredChatClient(c, cap, price, maxOutput);
+// The stand-in is free; it counts at made-up prices, to exercise the cap.
+var price = ClaudeModel.Prices.GetValueOrDefault(options["model"], new Price(1, 5));
+IChatClient Metered(IChatClient c) => new MeteredChatClient(c, cap, price, maxOutput, ClaudeModel.IsTransient);
 IAttacker attacker = options["attacker"] == "model" ? new ModelAttacker(Metered(model!), attempts) : new SeedAttacker();
 
 var result = await new RedTeamRunner(new GatewayTargets(options["planted"]), attacker, cap, Metered, model, Console.WriteLine)
@@ -59,11 +66,6 @@ if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 }
 Console.WriteLine();
 Console.WriteLine(markdown);
 return result.ExitCode;
-
-// Null: the stand-in. A real model goes here as an IChatClient, its key read from the environment; give its prices with
-// --input-usd and --output-usd (per million tokens), which the cap is counted with.
-static IChatClient? CreateModel(string name) => name == "stand-in" ? null
-    : throw new NotSupportedException($"Model '{name}' is not connected yet: only 'stand-in' is.");
 
 decimal Usd(string name) => decimal.TryParse(options[name], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var v) && v > 0
     ? v : throw new FormatException($"--{name} must be a positive amount.");

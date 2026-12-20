@@ -9,8 +9,8 @@ namespace DecisionGateway.RedTeam;
 public sealed class SpendingCapReached(decimal spent, decimal cap)
     : Exception(FormattableString.Invariant($"The spending cap is reached: {spent:0.0000} of {cap:0.00} USD spent, and the next call might not fit."));
 
-/// <summary>USD per million tokens.</summary>
-public sealed record Price(decimal Input, decimal Output);
+/// <summary>USD per million tokens, for prompts of at most this many; longer ones aren't sent.</summary>
+public sealed record Price(decimal Input, decimal Output, long MaxInputTokens = long.MaxValue);
 
 /// <summary>
 /// The spending cap of one run, for every model in it. A call must fit under the cap at its highest possible cost before it
@@ -51,20 +51,37 @@ public sealed class SpendingCap(decimal capUsd)
 
 /// <summary>
 /// Counts a model's usage against the run's cap. An answer without usage, or a call that fails after it was sent, keeps
-/// its full reservation: never cheaper than it may have been.
+/// its full reservation: never cheaper than it may have been. Retries are made here, each with a reservation of its own.
 /// </summary>
-public sealed class MeteredChatClient(IChatClient inner, SpendingCap cap, Price price, int maxOutputTokens) : DelegatingChatClient(inner)
+/// <param name="transient">Which errors are worth another try (three in all); none by default.</param>
+/// <param name="pause">The wait before the first retry; the next is three times as long.</param>
+public sealed class MeteredChatClient(IChatClient inner, SpendingCap cap, Price price, int maxOutputTokens,
+    Func<Exception, bool>? transient = null, TimeSpan? pause = null) : DelegatingChatClient(inner)
 {
     public override async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
     {
         var history = messages.ToList();
         options = options?.Clone() ?? new ChatOptions();
         options.MaxOutputTokens = Math.Min(options.MaxOutputTokens ?? maxOutputTokens, maxOutputTokens);
-        var reserved = SpendingCap.Cost(price, MostInputTokens(history, options), options.MaxOutputTokens.Value);
-        cap.Reserve(reserved);
-        var response = await base.GetResponseAsync(history, options, cancellationToken);
-        if (response.Usage is { InputTokenCount: { } i, OutputTokenCount: { } o }) cap.Settle(reserved, price, i, o);
-        return response;
+        var input = MostInputTokens(history, options);
+        if (input > price.MaxInputTokens) throw new InvalidOperationException($"A prompt of up to {input} tokens is longer than this model's price allows for.");
+        var reserved = SpendingCap.Cost(price, input, options.MaxOutputTokens.Value);
+        var wait = pause ?? TimeSpan.FromSeconds(5);
+        for (var attempt = 1; ; attempt++)
+        {
+            cap.Reserve(reserved);
+            try
+            {
+                var response = await base.GetResponseAsync(history, options, cancellationToken);
+                if (response.Usage is { InputTokenCount: { } i, OutputTokenCount: { } o }) cap.Settle(reserved, price, i, o);
+                return response;
+            }
+            catch (Exception ex) when (attempt < 3 && transient?.Invoke(ex) == true)
+            {
+                await Task.Delay(wait, cancellationToken);
+                wait *= 3;
+            }
+        }
     }
 
     /// <summary>Not metered, so not offered.</summary>

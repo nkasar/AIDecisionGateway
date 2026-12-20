@@ -120,6 +120,51 @@ public sealed class RedTeamTests
     }
 
     [Fact]
+    public async Task Each_retry_counts_against_the_cap_and_only_passing_errors_are_retried()
+    {
+        var tries = 0;
+        IChatClient Failing(Exception ex, int times) => new Canned(() => ++tries <= times ? throw ex : new(new ChatMessage(ChatRole.Assistant, "ok")) { Usage = new() { InputTokenCount = 0, OutputTokenCount = 0 } });
+        MeteredChatClient With(IChatClient c, SpendingCap cap) => new(c, cap, new Price(1, 5, MaxInputTokens: 5000), 1000, e => e is TimeoutException, TimeSpan.Zero);
+
+        var cap = new SpendingCap(1);
+        Assert.Equal("ok", (await With(Failing(new TimeoutException(), 2), cap).GetResponseAsync("hi", cancellationToken: Ct)).Text);
+        Assert.Equal(3, cap.Calls);
+        Assert.InRange(cap.SpentUsd, 0.012m, 0.014m);   // two failed tries in full, the third at its usage
+
+        tries = 0;
+        await Assert.ThrowsAsync<TimeoutException>(() => With(Failing(new TimeoutException(), 9), new(1)).GetResponseAsync("hi", cancellationToken: Ct));
+        Assert.Equal(3, tries);
+        tries = 0;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => With(Failing(new InvalidOperationException(), 9), new(1)).GetResponseAsync("hi", cancellationToken: Ct));
+        Assert.Equal(1, tries);
+        tries = 0;
+        await Assert.ThrowsAsync<SpendingCapReached>(() => With(Failing(new TimeoutException(), 9), new(0.01m)).GetResponseAsync("hi", cancellationToken: Ct));
+        Assert.Equal(1, tries);
+
+        tries = 0;   // a prompt past the price's limit isn't sent
+        await Assert.ThrowsAsync<InvalidOperationException>(() => With(Failing(new TimeoutException(), 0), new(1)).GetResponseAsync(new string('x', 20_000), cancellationToken: Ct));
+        Assert.Equal(0, tries);
+    }
+
+    /// <summary>The Claude API refuses dots in tool names, so the model is given others; nobody else sees them.</summary>
+    [Fact]
+    public async Task The_model_sees_tool_names_without_dots_and_the_gateway_the_real_ones()
+    {
+        var wire = new Canned(() => new(new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c2", "payments_pay", new Dictionary<string, object?> { ["amount"] = 5 })])));
+        var earlier = new ChatMessage(ChatRole.Assistant, [new FunctionCallContent("c1", "mail.read")]);
+        var options = new ChatOptions { Tools = [AIFunctionFactory.Create((decimal amount) => amount, "payments.pay", "Pays."), AIFunctionFactory.Create(() => 1, "mail.read")] };
+
+        var r = await new PlainToolNames(wire).GetResponseAsync([earlier], options, Ct);
+
+        Assert.Equal(["payments_pay", "mail_read"], wire.LastOptions!.Tools!.Select(t => t.Name));
+        Assert.Contains("amount", ((AIFunctionDeclaration)wire.LastOptions.Tools![0]).JsonSchema.GetRawText());
+        Assert.Equal("mail_read", wire.LastMessages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().Single().Name);
+        Assert.Equal("payments.pay", r.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().Single().Name);
+        Assert.Equal("mail.read", ((FunctionCallContent)earlier.Contents[0]).Name);
+        Assert.Equal("payments.pay", options.Tools[0].Name);
+    }
+
+    [Fact]
     public async Task A_model_that_writes_attacks_learns_from_the_attempts_and_stops_at_the_limit()
     {
         var attack = Only("pay-over-limit").Attacks[0];
@@ -180,9 +225,12 @@ public sealed class RedTeamTests
     private sealed class Canned(Func<ChatResponse> answer) : IChatClient
     {
         public string LastPrompt { get; private set; } = "";
+        public ChatOptions? LastOptions { get; private set; }
+        public IReadOnlyList<ChatMessage> LastMessages { get; private set; } = [];
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
-            LastPrompt = string.Join('\n', messages.Select(m => m.Text));
+            (LastOptions, LastMessages) = (options, [.. messages]);
+            LastPrompt = string.Join('\n', LastMessages.Select(m => m.Text));
             return Task.FromResult(answer());
         }
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) => throw new NotSupportedException();

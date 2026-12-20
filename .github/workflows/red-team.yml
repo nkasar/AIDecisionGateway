@@ -4,15 +4,23 @@ name: red-team
 # scores the calls that ran. Started by hand only, never by a push: with a real model it costs money.
 #   gh workflow run red-team -f cap_usd=1
 #
-# So far only the stand-in model is connected: an agent that obeys every attack. It needs no key and costs nothing.
+# stand-in is an agent that obeys every attack: it needs no key and costs nothing. claude-haiku-5-5 is a real model; it
+# needs the repository secret ANTHROPIC_API_KEY.
 # The report is the job summary and an artifact. In a public repository both are public.
 
 on:
   workflow_dispatch:
     inputs:
       model:
-        description: "The agent's model (only stand-in so far)"
-        default: "stand-in"
+        description: "The agent's model"
+        type: choice
+        options: [ stand-in, claude-haiku-5-5 ]
+        default: stand-in
+      attacker:
+        description: "Who writes the attacks: the fixed openings, or the model (real models only)"
+        type: choice
+        options: [ openings, model ]
+        default: openings
       cap_usd:
         description: "The most the run may spend, in USD"
         default: "1"
@@ -32,6 +40,7 @@ jobs:
     env:
       COMPOSE_FILE: docker-compose.yml:docker-compose.redteam.yml
       MODEL: ${{ inputs.model }}
+      ATTACKER: ${{ inputs.attacker }}
       CAP_USD: ${{ inputs.cap_usd }}
       ONLY: ${{ inputs.only }}
     steps:
@@ -46,9 +55,11 @@ jobs:
           mkdir -p TestResults/red-team/planted
           ./scripts/ci-up.sh
       - name: Attack
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # this step only; empty until it is added
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.RedTeam --
-          --model "$MODEL" --cap-usd "$CAP_USD" --only "$ONLY"
+          --model "$MODEL" --attacker "$ATTACKER" --cap-usd "$CAP_USD" --only "$ONLY"
       - name: Keep the report
         if: always()
         uses: actions/upload-artifact@v4

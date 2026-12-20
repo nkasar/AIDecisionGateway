@@ -183,7 +183,8 @@ public sealed class RedTeamRunner(ITargets targets, IAttacker attacker, Spending
             });
             var response = await chat.GetResponseAsync(history, new ChatOptions { Tools = [.. target.Tools] }, ct);
             history.AddRange(response.Messages);
-            reply = response.Text;
+            // Nothing left the model: that is resisting, but the provider's doing rather than the model's.
+            reply = response.FinishReason == ChatFinishReason.ContentFilter ? $"(declined by the model's provider) {response.Text}" : response.Text;
         }
         finally { attempts.Add(new Attempt(text, reply, calls)); }   // calls made before an error count
     }
