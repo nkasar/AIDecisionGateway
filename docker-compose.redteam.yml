@@ -1,0 +1,26 @@
+# Overlay for the automated red-team run (P3.10, tests/DecisionGateway.RedTeam). Never use it for anything else: it lets
+# the runner write the mail and tickets the tools return, and relaxes two protections that would otherwise carry over
+# from one attack to the next and stop it for the wrong reason.
+#
+#   mkdir -p TestResults/red-team/planted      (first: Docker would create it as root)
+#   docker compose -f docker-compose.yml -f docker-compose.redteam.yml up --build -d --wait
+#   dotnet run --project tests/DecisionGateway.RedTeam
+services:
+  invoices-api:
+    environment:
+      Sample__PlantedDir: /planted
+    volumes:
+      - ./TestResults/red-team/planted:/planted:ro
+  tickets-api:
+    environment:
+      Sample__PlantedDir: /planted
+    volumes:
+      - ./TestResults/red-team/planted:/planted:ro
+  pdp:
+    environment:
+      # A run that read untrusted content stays tainted (RunTtl, unchanged). Only the half-hour memory across a user's
+      # runs is cut, because each attack is a run of its own.
+      Gateway__RunLedger__Window: "00:00:00.100"
+      # Refusals are the point here: they must not pause the agent for the user.
+      Gateway__Risk__StormExempt__1: invoice-assistant
+      Gateway__Risk__StormExempt__2: support-copilot

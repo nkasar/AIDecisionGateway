@@ -27,6 +27,7 @@
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AgentFramework\DecisionGateway.Sdk.AgentFramework.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.SiemExport\DecisionGateway.SiemExport.csproj" />
     <ProjectReference Include="..\..\samples\DecisionGateway.Samples.MockSiem\DecisionGateway.Samples.MockSiem.csproj" />
+    <ProjectReference Include="..\DecisionGateway.RedTeam\DecisionGateway.RedTeam.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

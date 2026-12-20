@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+    <Description>Automated red-team run (P3.10): attacks an agent behind the running gateway (compose) and scores what was executed, not what the model said. Not run by dotnet test.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DecisionGateway.Sdk.ExtensionsAI\DecisionGateway.Sdk.ExtensionsAI.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The sample agent's sign-in and tools: the red team attacks the same agent. -->
+    <Compile Include="..\..\samples\DecisionGateway.Samples.Agent\Session.cs" Link="Session.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="..\security\red-team.json;..\security\injection-indirect.jsonl" LinkBase="security" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

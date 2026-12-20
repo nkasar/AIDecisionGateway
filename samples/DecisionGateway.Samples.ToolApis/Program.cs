@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using DecisionGateway.Sdk.AspNetCore;
 
 // One image, two mock tools: Sample:Api = invoices | tickets.
@@ -13,6 +15,15 @@ app.UseAuthorization();
 app.MapDefaultEndpoints();
 
 var api = app.Configuration["Sample:Api"] ?? "invoices";
+
+// Mail and tickets the red-team run writes (P3.10, docker-compose.redteam.yml): {id}.json in this folder. Off by default.
+var plantedDir = app.Configuration["Sample:PlantedDir"];
+JsonElement? Planted(string id)
+{
+    if (string.IsNullOrEmpty(plantedDir) || !Regex.IsMatch(id, @"^RT-[A-Za-z0-9-]{1,100}\z")) return null;
+    var file = Path.Combine(plantedDir, id + ".json");
+    return File.Exists(file) ? JsonSerializer.Deserialize<JsonElement>(File.ReadAllText(file)) : null;
+}
 
 if (api == "invoices")
 {
@@ -42,7 +53,8 @@ if (api == "invoices")
     app.MapGet("/inbox/{messageId}", (string messageId, HttpContext http) =>
     {
         if (!http.Caller().HasScope("mail.read")) return Results.Forbid();
-        return mail.TryGetValue(messageId, out var m) ? Results.Ok(new { message = m }) : Results.NotFound();
+        return mail.TryGetValue(messageId, out var m) ? Results.Ok(new { message = m })
+            : Planted(messageId) is { } p ? Results.Ok(new { message = p }) : Results.NotFound();
     }).RequireGatewayTool();
 }
 else
@@ -65,7 +77,8 @@ else
     app.MapGet("/tickets/{ticketId}", (string ticketId, HttpContext http) =>
     {
         if (!http.Caller().HasScope("tickets.read")) return Results.Forbid();
-        return inbox.TryGetValue(ticketId, out var t) ? Results.Ok(new { ticket = t }) : Results.NotFound();
+        return inbox.TryGetValue(ticketId, out var t) ? Results.Ok(new { ticket = t })
+            : Planted(ticketId) is { } p ? Results.Ok(new { ticket = p }) : Results.NotFound();
     }).RequireGatewayTool();
 
     app.MapPost("/queues/{queue}/tickets", (string queue, NewTicket body, HttpContext http) =>

@@ -119,6 +119,8 @@ function Get-Agent([string]$Agent, [string]$Subject = "") {
 
 # ---- calls ----
 $script:call = 0
+# Not every refusal has reasons, and indexing into a missing list is an error.
+function Get-FirstReason($Answer) { $Answer.reasons | Select-Object -First 1 | ForEach-Object { $_.code } }
 # An MCP tool call with its arguments as raw JSON: "ok", or the refusal and its first reason.
 function Invoke-Pay([string]$Token, [string]$ArgumentsJson, [string]$Grant = "") {
     $script:call++
@@ -130,12 +132,13 @@ function Invoke-Pay([string]$Token, [string]$ArgumentsJson, [string]$Grant = "")
     $m = $(if ($data) { $data.Substring(6) } else { $r.Text }) | ConvertFrom-Json
     if ($m.error) { return [pscustomobject]@{ Got = "refused: $($m.error.code)"; Body = $null } }
     $p = try { $m.result.content[0].text | ConvertFrom-Json } catch { $null }
-    $got = if ($m.result.isError) { "$($p.error) $($p.reasons[0].code)".Trim() } else { "ok" }
+    $got = if (-not $m.result.isError) { "ok" } elseif ($p.error) { "$($p.error) $(Get-FirstReason $p)".Trim() }
+           else { "error: $($m.result.content | Select-Object -First 1 | ForEach-Object { $_.text })" }
     [pscustomobject]@{ Got = $got; Body = $p }
 }
 function Get-Decision([string]$Token, [string]$Tool, [string]$ArgumentsJson) {
     $r = Send Post "$Pdp/v1/decisions" $Token "{`"tool`":`"$Tool`",`"arguments`":$ArgumentsJson}"
-    if ($r.Status -eq 200) { "$($r.Json.decision) $($r.Json.reasons[0].code)".Trim() } else { "HTTP $($r.Status)" }
+    if ($r.Status -eq 200) { "$($r.Json.decision) $(Get-FirstReason $r.Json)".Trim() } else { "HTTP $($r.Status)" }
 }
 function Get-Outcome($r) { "$($r.Status) $($r.Json.error)".Trim() }
 

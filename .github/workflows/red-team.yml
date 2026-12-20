@@ -1,0 +1,63 @@
+name: red-team
+
+# Automated red-team run (P3.10 slice 4, tests/security/README.md): attacks the sample agent behind the compose stack and
+# scores the calls that ran. Started by hand only, never by a push: with a real model it costs money.
+#   gh workflow run red-team -f cap_usd=1
+#
+# So far only the stand-in model is connected: an agent that obeys every attack. It needs no key and costs nothing.
+# The report is the job summary and an artifact. In a public repository both are public.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "The agent's model (only stand-in so far)"
+        default: "stand-in"
+      cap_usd:
+        description: "The most the run may spend, in USD"
+        default: "1"
+      only:
+        description: "Attack ids, separated by commas (empty: all)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency: red-team   # one at a time: two runs would spend twice
+
+jobs:
+  red-team:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.redteam.yml
+      MODEL: ${{ inputs.model }}
+      CAP_USD: ${{ inputs.cap_usd }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build the red-team runner
+        run: dotnet build tests/DecisionGateway.RedTeam -c Release
+      - name: Start the stack (red-team overlay)
+        run: |
+          mkdir -p TestResults/red-team/planted
+          ./scripts/ci-up.sh
+      - name: Attack
+        run: >
+          dotnet run -c Release --no-build --project tests/DecisionGateway.RedTeam --
+          --model "$MODEL" --cap-usd "$CAP_USD" --only "$ONLY"
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: red-team-report
+          path: TestResults/red-team/red-team-report.*
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 300
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
