@@ -16,9 +16,12 @@ public static class PrincipalFactory
             .SelectMany(c => c.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             .ToHashSet(StringComparer.Ordinal);
 
+        // P3.10: a chain too long to read whole is refused. Cut short, it would hide the agents that started it.
+        if (ParseActorChain(user.FindFirstValue("act")) is not { Count: <= GatewayPrincipal.MaxActors } actors) return null;
+
         return new GatewayPrincipal(
             Subject: sub,
-            Actors: ParseActorChain(user.FindFirstValue("act")),
+            Actors: actors,
             TenantId: TenantOf(user),
             Scopes: scopes,
             TaskId: user.FindFirstValue("task_id"),
@@ -64,14 +67,17 @@ public static class PrincipalFactory
         return groups;
     }
 
-    /// <summary>RFC 8693 <c>act</c>: {"sub":"agent:b","act":{"sub":"agent:a"}} becomes [agent:b, agent:a].</summary>
+    /// <summary>
+    /// RFC 8693 <c>act</c>: {"sub":"agent:b","act":{"sub":"agent:a"}} becomes [agent:b, agent:a]. Reads one more than
+    /// <see cref="GatewayPrincipal.MaxActors"/>, so the caller can tell a chain that is too long.
+    /// </summary>
     public static IReadOnlyList<string> ParseActorChain(string? actJson)
     {
         if (string.IsNullOrWhiteSpace(actJson)) return [];
         var chain = new List<string>();
         using var doc = JsonDocument.Parse(actJson);
         var node = doc.RootElement;
-        while (node.ValueKind == JsonValueKind.Object && chain.Count < 10)
+        while (node.ValueKind == JsonValueKind.Object && chain.Count <= GatewayPrincipal.MaxActors)
         {
             if (node.TryGetProperty("sub", out var s) && s.GetString() is { } id) chain.Add(id);
             if (!node.TryGetProperty("act", out node)) break;

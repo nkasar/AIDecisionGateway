@@ -67,6 +67,7 @@ public sealed class GrantSigner
         {
             ["jti"] = row.GrantJti!,
             ["approval_id"] = row.Id,
+            ["tid"] = row.Tenant,
             ["sub"] = row.Subject,
             ["agents"] = row.Actors,
             ["tool"] = row.Tool,

@@ -107,13 +107,16 @@ public sealed class ApprovalsHost : IAsyncLifetime
     /// portal's sign-in does for users with an authenticator; <paramref name="mfa"/> false is a password-only sign-in.
     /// </summary>
     public HttpClient User(string name, string[] roles, string[]? groups = null, WebApplicationFactory<Program>? app = null,
-                           bool mfa = true, DateTimeOffset? signedInAt = null) =>
-        Client(UserToken(name, roles, groups, mfa, signedInAt), app);
+                           bool mfa = true, DateTimeOffset? signedInAt = null, string? tenant = null) =>
+        Client(UserToken(name, roles, groups, mfa, signedInAt, tenant), app);
+
+    /// <summary>An approver of another tenant (their token carries <c>tid</c>).</summary>
+    public HttpClient ApproverOf(string tenant, string name) => User(name, [ApprovalsAuth.ApproverRole], tenant: tenant);
 
     public HttpClient Approver(string name, params string[] groups) => User(name, [ApprovalsAuth.ApproverRole], groups);
 
-    public string UserToken(string name, string[] roles, string[]? groups = null, bool mfa = true, DateTimeOffset? signedInAt = null) =>
-        Sign(new Dictionary<string, object>
+    public string UserToken(string name, string[] roles, string[]? groups = null, bool mfa = true, DateTimeOffset? signedInAt = null, string? tenant = null) =>
+        Sign(new Dictionary<string, object>(tenant is null ? [] : [new("tid", tenant)])
         {
             ["sub"] = Guid.NewGuid().ToString(), ["preferred_username"] = name, ["roles"] = roles, ["groups"] = groups ?? [],
             ["amr"] = mfa ? new[] { "pwd", "otp" } : new[] { "pwd" },

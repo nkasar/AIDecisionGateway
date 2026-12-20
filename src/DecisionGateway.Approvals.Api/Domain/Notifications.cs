@@ -26,12 +26,14 @@ public sealed class NotificationOptions
 
 public sealed class RecipientList
 {
+    /// <summary>The tenant whose requests go to these addresses; another tenant's never do (P3.10).</summary>
+    public string Tenant { get; set; } = DecisionGateway.Abstractions.Tenancy.Default;
     public string Approver { get; set; } = "";
     public string[] Emails { get; set; } = [];
 }
 
 /// <summary>One message about an approval request. Teams or Slack would be other <see cref="INotifier"/>s.</summary>
-public sealed record ApprovalNotice(string ApprovalId, string Summary, string Tool, string Subject, string Agent,
+public sealed record ApprovalNotice(string ApprovalId, string Tenant, string Summary, string Tool, string Subject, string Agent,
     int RiskTier, string[] Approvers, DateTimeOffset ExpiresAt, IReadOnlyList<string> Reasons);
 
 public interface INotifier
@@ -71,12 +73,15 @@ public sealed class NotificationService(NotificationQueue queue, IEnumerable<INo
 /// <summary>Email to the addresses configured for the request's approvers.</summary>
 public sealed class EmailNotifier(IOptions<NotificationOptions> options, ILogger<EmailNotifier> logger) : INotifier
 {
+    internal static List<string> RecipientsOf(NotificationOptions o, ApprovalNotice n) =>
+        [.. o.Recipients.Where(r => r.Tenant == n.Tenant && n.Approvers.Contains(r.Approver, StringComparer.Ordinal))
+            .SelectMany(r => r.Emails).Distinct(StringComparer.OrdinalIgnoreCase)];
+
     public async Task NotifyAsync(ApprovalNotice n, CancellationToken ct)
     {
         var o = options.Value;
         if (string.IsNullOrWhiteSpace(o.SmtpHost)) return;
-        var to = o.Recipients.Where(r => n.Approvers.Contains(r.Approver, StringComparer.Ordinal))
-            .SelectMany(r => r.Emails).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var to = RecipientsOf(o, n);
         if (to.Count == 0) return;
 
         var link = o.PortalUrl.Replace("{id}", Uri.EscapeDataString(n.ApprovalId));

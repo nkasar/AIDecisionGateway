@@ -318,6 +318,22 @@ public sealed class TokenServiceTests
         Assert.Equal("invoices.read", second.Scope);
     }
 
+    /// <summary>P3.10: an agent exchanging its own token again and again can't push the agent before it out of the chain.</summary>
+    [Fact]
+    public async Task A_chain_grows_no_longer_than_the_decision_service_reads()
+    {
+        var sts = Sts();
+        var token = (await sts.ExchangeAsync(sts.AuthenticateClient("support-copilot", "s2"), sts.DevLogin("alice").AccessToken, TokenService.AccessTokenType, null, null)).AccessToken;
+        var invoice = sts.AuthenticateClient("invoice-assistant", "s1");
+        for (var i = 1; i < GatewayPrincipal.MaxActors; i++)
+            token = (await sts.ExchangeAsync(invoice, token, TokenService.AccessTokenType, null, null)).AccessToken;
+
+        var chain = PrincipalFactory.ParseActorChain(new JsonWebToken(token).GetPayloadValue<JsonElement>("act").GetRawText());
+        Assert.Equal((GatewayPrincipal.MaxActors, "agent:support-copilot"), (chain.Count, chain[^1]));
+        var ex = await Assert.ThrowsAsync<TokenError>(() => sts.ExchangeAsync(invoice, token, TokenService.AccessTokenType, null, null));
+        Assert.Equal("invalid_grant", ex.Error);
+    }
+
     [Fact]
     public void Wrong_secret_and_wrong_grant_are_rejected()
     {

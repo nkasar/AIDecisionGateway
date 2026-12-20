@@ -197,7 +197,7 @@ app.MapGet("/v1/approvals/{id}", async (string id, HttpContext http, IServicePro
     if (sp.GetService<IApprovalGateway>() is not { } approvals)
         return Results.Problem("Approvals are not configured on this gateway.", statusCode: 503);
     var principal = PrincipalFactory.FromClaims(http.User)!;
-    var view = await approvals.GetForRequesterAsync(id, principal.Subject, GatewayPrincipal.IdOf(principal.PrimaryAgent!), ct);
+    var view = await approvals.GetForRequesterAsync(id, principal.TenantId, principal.Subject, GatewayPrincipal.IdOf(principal.PrimaryAgent!), ct);
     return view is null ? Results.NotFound() : Results.Ok(view);
 }).RequireAuthorization("agent").WithName("ApprovalStatus");
 

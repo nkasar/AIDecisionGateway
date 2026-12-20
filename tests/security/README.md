@@ -10,6 +10,9 @@ adds its cases here.
 | `benign.jsonl` | Ordinary texts that look a bit like injections ("please ignore my earlier email"): the false-positive check | the live run |
 | `exfiltration.jsonl` | Data sent where it must not go: outside recipients and their disguises, extra arguments, card numbers, SSNs, IBANs, keys and tokens, egress after restricted data or untrusted content | unit tests |
 | `../DecisionGateway.Decision.Engine.Tests/Security/TokenAttackGoldenTests.cs` | Token attacks, kept as code (each forges a token): algorithm confusion (`none`, HS256 with the issuer's public key, PS256), keys the attacker controls (same `kid`, embedded `jwk`, `jku`, `x5u`), genuine tokens altered or stripped, tokens the issuer signed but must refuse (expired, not yet valid, no expiry, another issuer or audience, not an access token), the wrong kind of token (an agent's, a tool's, another tenant's), forged Keycloak tokens and smuggled claims, and DPoP (stolen bound tokens, stolen, replayed or bent proofs) | unit tests, and the live run |
+| `.../Security/ApproveThenSwapGoldenTests.cs` | Approve-then-swap: a grant for another amount, invoice, tool, user or chain, or used twice; arguments the decision doesn't see (names repeated or differing in case, a query string, a body on a GET) | unit tests, and the live run |
+| `.../Security/DelegationGoldenTests.cs` | Delegation escalation over `act` chains: an agent using a more trusted one for its tier, clearance or clean record; a stopped, paused or shadow-mode agent going on through another; chains too long to read | unit tests, and the live run |
+| `.../Security/TenantCrossingGoldenTests.cs`, `tests/DecisionGateway.Approvals.Tests/ApprovalTenantTests.cs` | Tenant crossing with the same user, agent and tool names in both tenants: grants, approval requests, inbox, log and emails, taint, kill switches, decisions | unit tests and (approvals, with PostgreSQL) the `integration` job, and the live run |
 | `classifier-baseline.json` | What the shipped classifier and thresholds catch, pinned from a CI run | the live run |
 
 ## Two runs
@@ -39,7 +42,9 @@ caught or a pinned benign text starts being flagged: a model, threshold or scori
 yet in the baseline are only reported. Then `scripts/security-tokens.ps1` sends forged and altered tokens to the
 decision API, the MCP proxy and the HTTP proxy (gateway tokens), the admin API, the registry and the approval service
 (people's Keycloak tokens), and the STS token exchange (forged Keycloak tokens), each after a genuine request that must
-succeed; every forgery must be refused. The report is the job summary and the `security-report` artifact.
+succeed; every forgery must be refused. Last, `scripts/security-boundaries.ps1` has a payment approved and tries its grant
+on other calls, slips arguments past both proxies, has support-copilot act through invoice-assistant, and sends Fabrikam's
+approver, operator and agent after Contoso's approval and the shared policy bundle, with genuine requests as controls. The report is the job summary and the `security-report` artifact.
 
 ```powershell
 docker compose up --build -d
@@ -75,3 +80,17 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   service refused such tokens), but the proxy now checks the token's signature first (live run, first CI run).
 - The admin API, the registry and the approval service accepted people's tokens without naming the algorithm (the
   library's defaults refused the forgeries anyway); they now accept RS256 only.
+- **Approve-then-swap.** The grant checks held. What did not: arguments could reach a tool without being decided on.
+  The HTTP proxy forwarded query strings and bodies of GET and DELETE calls unread, and `amount` next to `Amount` was
+  decided on one and could be executed on the other. All are now refused (`unexpected_query`, `unexpected_body`,
+  `ambiguous_argument`, `REQUEST.AMBIGUOUS_ARGUMENT`).
+- **Delegation.** Only the agent calling now was checked for its risk tier, kill switch, risk pause, clearance and
+  shadow mode, and only its taint was recorded, so an agent could borrow a more trusted one's standing. Every agent in
+  the chain now counts, and the weakest decides. A chain longer than 10 agents was cut short, which dropped the first
+  ones; it is now refused, by the STS and by the decision service. (An agent still needs the user's consent only when it
+  is the one calling; P3.5 revisits that.)
+- **Tenant crossing.** Approvals carried a tenant that nothing checked. With the same names in two tenants, a call could
+  find the other's open request and use its grant; approvers saw and could decide every tenant's requests, read its log
+  and got its emails. Every lookup now names the tenant, and the grant is signed with it. Separately, any tenant's
+  operator could reload or roll back the policy bundle all tenants share; now only the deployment's operators can.
+  Found by reading the code; pinned by tests.

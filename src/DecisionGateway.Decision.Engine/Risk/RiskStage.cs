@@ -37,9 +37,17 @@ public sealed class RiskStage(IRiskCounters counters, RiskBaselines baselines, I
         {
             logger.LogWarning(ex, "Risk counters unavailable; scoring {Agent} without live signals", agent);
         }
-        if (live?.Pause is { } pause)
+        var (paused, stop) = (agent, live?.Pause);
+        foreach (var other in ctx.Principal.Chain.Skip(1).Select(GatewayPrincipal.IdOf))
+        {
+            // P3.10: a paused agent doesn't go on through another. Unreadable counters don't stop calls (as above).
+            if (stop is not null) break;
+            try { (paused, stop) = (other, await counters.ForTenant(ctx.Principal.TenantId).GetPauseAsync(other, subject, ctx.Now, ct)); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogWarning(ex, "Could not read whether {Agent} is paused", other); }
+        }
+        if (stop is { } pause)
             return StageResult.Deny(RiskCodes.ErrorStorm,
-                $"{agent}'s calls for {subject} are paused until {pause.Until.UtcDateTime.ToString("u", CultureInfo.InvariantCulture)} after an error storm ({pause.Reason}). An operator can lift the pause.");
+                $"{paused}'s calls for {subject} are paused until {pause.Until.UtcDateTime.ToString("u", CultureInfo.InvariantCulture)} after an error storm ({pause.Reason}). An operator can lift the pause.");
 
         // The run ledger (P3.4), read here for the tainted-run signal; the Policy stage reuses it.
         if (ledger is not null && ctx.Run is null)

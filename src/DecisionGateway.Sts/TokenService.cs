@@ -204,7 +204,12 @@ public sealed partial class TokenService
         // The agent's name, which tenants may share; the client id is unique across tenants.
         var act = new Dictionary<string, object> { ["sub"] = $"agent:{AgentIdOf(actor) ?? actor.ClientId}" };
         if (subject.Act is { } previousAct)
+        {
+            // P3.10: no longer than the decision service reads; it refuses a longer chain.
+            if (DepthOf(previousAct) >= GatewayPrincipal.MaxActors)
+                throw new TokenError("invalid_grant", $"The delegation chain already has {GatewayPrincipal.MaxActors} agents.");
             act["act"] = previousAct; // nested chain, current actor outermost
+        }
 
         var claims = new Dictionary<string, object>
         {
@@ -335,6 +340,14 @@ public sealed partial class TokenService
     };
 
     private TimeSpan Lifetime => TimeSpan.FromMinutes(_options.TokenLifetimeMinutes);
+
+    private static int DepthOf(JsonElement act)
+    {
+        var depth = 0;
+        for (var node = act; node.ValueKind == JsonValueKind.Object; depth++)
+            if (!node.TryGetProperty("act", out node)) return depth + 1;
+        return depth;
+    }
 
     private static List<string> ScopesOf(JsonWebToken jwt) =>
         jwt.TryGetPayloadValue<string>("scope", out var s) ? s.Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList() : [];

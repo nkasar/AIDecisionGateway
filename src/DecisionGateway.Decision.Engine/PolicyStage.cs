@@ -113,10 +113,11 @@ public sealed class PolicyStage(IPolicyEngine engine, IOptions<BusinessHoursOpti
         var agentAttrs = new JsonObject
         {
             ["autonomy"] = agent.Autonomy.ToString().ToLowerInvariant(),
-            ["riskTier"] = agent.RiskTier,
+            // The weakest in the chain (P3.10): an agent gets nothing more through one that is trusted further.
+            ["riskTier"] = ctx.Chain.Count > 0 ? ctx.Chain.Min(a => a.RiskTier) : agent.RiskTier,
             ["owner"] = agent.Owner
         };
-        if (agent.MaxClassification is { } max) agentAttrs["maxClassification"] = (int)max;
+        if ((ctx.Chain.Count > 0 ? ctx.ChainCeiling : agent.MaxClassification) is { } max) agentAttrs["maxClassification"] = (int)max;
         var toolAttrs = new JsonObject
         {
             ["riskTier"] = tool.RiskTier,

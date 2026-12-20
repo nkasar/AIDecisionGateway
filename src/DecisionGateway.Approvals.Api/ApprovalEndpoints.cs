@@ -25,8 +25,8 @@ public static class ApprovalEndpoints
             var created = await s.CreateAsync(draft, user.ServiceActor(), ct);
             return created.Existing ? Results.Ok(created) : Results.Created($"/v1/approvals/{created.Id}", created);
         }).RequireAuthorization(ApprovalsAuth.Service);
-        v1.MapGet("/{id}/requester", async (string id, string subject, string agent, ApprovalService s, CancellationToken ct) =>
-            await s.ForRequesterAsync(id, subject, agent, ct) is { } view ? Results.Ok(view) : Results.NotFound())
+        v1.MapGet("/{id}/requester", async (string id, string tenant, string subject, string agent, ApprovalService s, CancellationToken ct) =>
+            await s.ForRequesterAsync(id, tenant, subject, agent, ct) is { } view ? Results.Ok(view) : Results.NotFound())
             .RequireAuthorization(ApprovalsAuth.Service);
         v1.MapPost("/{id}:redeem", async (string id, RedeemBody body, ClaimsPrincipal user, ApprovalService s, CancellationToken ct) =>
             await s.RedeemAsync(id, body.Jti, body.DecisionId, user.ServiceActor(), ct)
@@ -44,8 +44,8 @@ public static class ApprovalEndpoints
         v1.MapPost("/{id}:reject", (string id, NoteBody? body, ClaimsPrincipal user, ApprovalService s, CancellationToken ct) =>
             s.DecideAsync(id, false, user.Approver(), body?.Note, ct)).RequireAuthorization(ApprovalsAuth.Inbox);
 
-        app.MapGet("/v1/events", (string? approvalId, int? limit, long? after, string? order, ApprovalService s, CancellationToken ct) =>
-                s.EventsAsync(approvalId, limit ?? 100, ct, after, string.Equals(order, "asc", StringComparison.OrdinalIgnoreCase)))
+        app.MapGet("/v1/events", (string? approvalId, int? limit, long? after, string? order, ClaimsPrincipal user, ApprovalService s, CancellationToken ct) =>
+                s.EventsAsync(user.EventsTenant(), approvalId, limit ?? 100, ct, after, string.Equals(order, "asc", StringComparison.OrdinalIgnoreCase)))
             .RequireAuthorization(ApprovalsAuth.EventsRead);
         app.MapGet("/v1/events:verify", (ApprovalService s, CancellationToken ct) => s.VerifyChainAsync(ct))
             .RequireAuthorization(ApprovalsAuth.Inbox);

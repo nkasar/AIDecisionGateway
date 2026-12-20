@@ -21,6 +21,8 @@ public static class ApprovalsAuth
     public const string UserScheme = "user", ServiceScheme = "service";
     public const string Inbox = "approvals.inbox", Service = "approvals.service", EventsRead = "approvals.events";
     public const string ApproverRole = "gateway.approver";
+    /// <summary>The authentication type of identities from <see cref="UserScheme"/>, to tell people from services.</summary>
+    public const string PersonType = "keycloak";
 
     public static IServiceCollection AddApprovalsAuth(this IServiceCollection services, IConfiguration configuration)
     {
@@ -36,6 +38,7 @@ public static class ApprovalsAuth
                 o.TokenValidationParameters.ValidAudience = users["Audience"] ?? "approvals-api";
                 o.TokenValidationParameters.NameClaimType = "preferred_username";
                 o.TokenValidationParameters.RoleClaimType = "roles";
+                o.TokenValidationParameters.AuthenticationType = PersonType;
                 o.TokenValidationParameters.ValidAlgorithms = ["RS256"];   // the realm's keys; nothing else, not even by accident (P3.10)
                 o.TokenValidationParameters.ClockSkew = TimeSpan.FromSeconds(30);
             })
@@ -66,14 +69,20 @@ public static class ApprovalsAuth
     /// <summary>
     /// The signed-in person: <c>user:bob</c>, with realm roles and Keycloak groups (<c>/finance</c> → <c>finance</c>), and
     /// how strongly they signed in: <c>mfa</c> when Keycloak's <c>acr</c> or <c>amr</c> (e.g. <c>otp</c>) says so, when
-    /// from <c>auth_time</c> (or the token's issue time when Keycloak sends none, as with the password grant).
+    /// from <c>auth_time</c> (or the token's issue time when Keycloak sends none, as with the password grant). Their tenant
+    /// is the token's <c>tid</c>; without one, the default tenant (P3.9).
     /// </summary>
     public static Approver Approver(this ClaimsPrincipal user) => new(
         user.FindFirstValue("preferred_username") is { Length: > 0 } name ? $"user:{name}" : user.FindFirstValue("sub") ?? "unknown",
         user.FindAll("roles").Select(c => c.Value).ToHashSet(StringComparer.Ordinal),
         user.FindAll("groups").Select(c => c.Value.TrimStart('/')).ToHashSet(StringComparer.Ordinal),
         AuthStrength.FromIdp(user.FindFirstValue("acr"), user.FindAll("amr").Select(c => c.Value)),
-        long.TryParse(user.FindFirstValue("auth_time") ?? user.FindFirstValue("iat"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null);
+        long.TryParse(user.FindFirstValue("auth_time") ?? user.FindFirstValue("iat"), out var at) ? DateTimeOffset.FromUnixTimeSeconds(at) : null,
+        user.FindFirstValue("tid") is { Length: > 0 } tid ? tid : Tenancy.Default);
+
+    /// <summary>Whose log this caller reads: a person their own tenant's; a service (the SIEM export) every tenant's (null).</summary>
+    public static string? EventsTenant(this ClaimsPrincipal user) =>
+        user.Identities.Any(i => i.AuthenticationType == PersonType) ? user.Approver().Tenant : null;
 
     public static string ServiceActor(this ClaimsPrincipal user) => user.FindFirstValue("sub") ?? "service:unknown";
 }

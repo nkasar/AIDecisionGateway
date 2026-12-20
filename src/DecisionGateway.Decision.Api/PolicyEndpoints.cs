@@ -10,7 +10,8 @@ public sealed record PolicyRollbackRequest(string? Reason);
 
 /// <summary>
 /// The active policy bundle (P2.7): its status, a forced reload and an instant rollback to the previous bundle.
-/// Reload and rollback need <c>gateway.operator</c> (with a recent MFA sign-in) or the STS admin scope, like the kill switch.
+/// Reload and rollback need <c>gateway.operator</c> (with a recent MFA sign-in) or the STS admin scope, like the kill switch;
+/// and, since every tenant's calls are decided by the one bundle, only the deployment's operators may (P3.10).
 /// Every bundle change is written to the decision audit chain.
 /// </summary>
 public static class PolicyEndpoints
@@ -29,6 +30,7 @@ public static class PolicyEndpoints
         group.MapPost("/reload", (HttpContext http, IOptions<AdminOptions> o, TimeProvider clock) =>
         {
             var caller = AdminCaller.From(http.User);
+            if (!caller.IsDeploymentOperator) return NotTheirs();
             if (caller.NeedsStepUp(AdminEndpoints.OperatorPolicy(o.Value), clock.GetUtcNow()) is { } challenge)
                 return AdminEndpoints.StepUp(http, challenge, "Reloading the policy bundle");
             var outcome = store.ReloadFromSource(force: true, actor: caller.Actor);
@@ -41,6 +43,7 @@ public static class PolicyEndpoints
         group.MapPost("/rollback", (PolicyRollbackRequest body, HttpContext http, IOptions<AdminOptions> o, TimeProvider clock) =>
         {
             var caller = AdminCaller.From(http.User);
+            if (!caller.IsDeploymentOperator) return NotTheirs();
             if (caller.NeedsStepUp(AdminEndpoints.OperatorPolicy(o.Value), clock.GetUtcNow()) is { } challenge)
                 return AdminEndpoints.StepUp(http, challenge, "Rolling back the policy bundle");
             if (string.IsNullOrWhiteSpace(body.Reason)) return Results.Problem("Say why the bundle is rolled back (reason).", statusCode: 400);
@@ -51,6 +54,9 @@ public static class PolicyEndpoints
                 : Results.Problem(outcome.Error, statusCode: 409);
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
     }
+
+    private static IResult NotTheirs() =>
+        Results.Problem("Every tenant shares this policy bundle; only the deployment's operators can change it.", statusCode: 403);
 
     /// <summary>Writes each bundle change to the audit chain (best effort: a reload by polling has no caller to tell).</summary>
     public static void AuditPolicyChanges(this WebApplication app)

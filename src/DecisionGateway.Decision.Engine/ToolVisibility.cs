@@ -19,10 +19,13 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
     {
         var tenantRegistry = registry.ForTenant(p.TenantId);   // P3.9: the caller's tenant's agents and tools only
         if (p.PrimaryAgent is null) return [];
-        var chain = p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent];
-        foreach (var actor in chain)
-            if (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct) is not { Status: LifecycleStatus.Approved }) return [];
-        var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
+        var chain = new List<AgentDescriptor>();   // each agent in it limits what is offered, as on a call (P3.10)
+        foreach (var actor in p.Chain)
+        {
+            if (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct) is not { Status: LifecycleStatus.Approved } a) return [];
+            chain.Add(a);
+        }
+        var agent = chain[0];
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated) return [];
         // Revocations unreadable (P3.7): list as usual; each call is still decided, and tier 2+ calls fail closed.
         try { if (await PrincipalStage.RevokedAsync(revocations, p, ct) is not null) return []; }
@@ -31,9 +34,9 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
         var candidates = new List<ToolDescriptor>();
         foreach (var tool in await tenantRegistry.ListToolsAsync(ct))
         {
-            if (tool.Status != LifecycleStatus.Approved || agent.RiskTier < tool.RiskTier) continue;
+            if (tool.Status != LifecycleStatus.Approved || chain.Any(a => a.RiskTier < tool.RiskTier)) continue;
             if (!tool.RequiredScopes.All(p.Scopes.Contains)) continue;
-            if (await killSwitch.FindActiveAsync(p.TenantId, agent.Id, tool.Id, ct) is not null) continue;
+            if (await KillSwitchStage.FindAsync(killSwitch, p, tool.Id, ct) is not null) continue;
             candidates.Add(tool);
         }
         if (candidates.Count == 0) return [];
@@ -46,14 +49,15 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
             Principal = p,
             Now = now,
             Tool = t,
-            Agent = agent
+            Agent = agent,
+            Chain = chain
         }, includeConsent: false));
         var all = perTool.Values.SelectMany(c => c).DistinctBy(c => c.ToString()).ToList();
         var results = (await fga.ForTenant(p.TenantId).CheckAsync(all, FgaConsistency.MinimizeLatency, ct))
             .ToDictionary(r => r.Check.ToString(), r => r.Allowed && r.Error is null);
 
         return candidates
-            .Where(t => t.Enforcement == EnforcementMode.Shadow || agent.Enforcement == EnforcementMode.Shadow
+            .Where(t => t.Enforcement == EnforcementMode.Shadow || chain.All(a => a.Enforcement == EnforcementMode.Shadow)
                         || perTool[t.Id].All(c => results.GetValueOrDefault(c.ToString())))
             .Select(t => t.Id)
             .ToList();

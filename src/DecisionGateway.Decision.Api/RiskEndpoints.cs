@@ -29,7 +29,7 @@ public static class RiskEndpoints
 
             var principal = PrincipalFactory.FromClaims(http.User)!;
             var decision = await audit.GetAsync(id, ct);
-            if (decision is null || decision.Kind is not null || decision.Subject != principal.Subject
+            if (decision is null || decision.Kind is not null || decision.Tenant != principal.TenantId || decision.Subject != principal.Subject
                 || AuditKinds.AgentOf(decision) != principal.PrimaryAgent
                 || decision.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
                 return Results.NotFound(new { error = "unknown_decision", error_description = "No permitted decision with this id for this agent." });

@@ -50,7 +50,7 @@ public sealed class ApprovalApiTests(ApprovalsHost host)
 
     private async Task<ApprovalStatusView> Status(string id, string subject = "user:alice", string agent = "invoice-assistant")
     {
-        var resp = await host.Service().GetAsync($"/v1/approvals/{id}/requester?subject={subject}&agent={agent}", Ct);
+        var resp = await host.Service().GetAsync($"/v1/approvals/{id}/requester?tenant=contoso&subject={subject}&agent={agent}", Ct);
         resp.EnsureSuccessStatusCode();
         return (await resp.Content.ReadFromJsonAsync<ApprovalStatusView>(Json, Ct))!;
     }
@@ -177,8 +177,8 @@ public sealed class ApprovalApiTests(ApprovalsHost host)
         var status = await Status(id);
         Assert.Equal(ApprovalStatus.Approved, status.Status);
         Assert.NotNull(status.Grant);
-        Assert.Equal(HttpStatusCode.NotFound, (await host.Service().GetAsync($"/v1/approvals/{id}/requester?subject=user:alice&agent=report-bot", Ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.NotFound, (await host.Service().GetAsync($"/v1/approvals/{id}/requester?subject=user:bob&agent=invoice-assistant", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await host.Service().GetAsync($"/v1/approvals/{id}/requester?tenant=contoso&subject=user:alice&agent=report-bot", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await host.Service().GetAsync($"/v1/approvals/{id}/requester?tenant=contoso&subject=user:bob&agent=invoice-assistant", Ct)).StatusCode);
 
         var twice = await Decide(host.Approver("frank"), id, "reject");
         Assert.Equal("NOT_PENDING", (await Problem(twice, HttpStatusCode.Conflict)).GetProperty("code").GetString());
@@ -224,8 +224,8 @@ public sealed class ApprovalApiTests(ApprovalsHost host)
         var draft = Draft();
         var id = await gateway.RequestAsync(draft, Ct);
         Assert.Equal(id, await gateway.RequestAsync(draft, Ct));
-        Assert.Equal(ApprovalStatus.Pending, (await gateway.GetForRequesterAsync(id, "user:alice", "invoice-assistant", Ct))!.Status);
-        Assert.Null(await gateway.GetForRequesterAsync(id, "user:mallory", "invoice-assistant", Ct));
+        Assert.Equal(ApprovalStatus.Pending, (await gateway.GetForRequesterAsync(id, "contoso", "user:alice", "invoice-assistant", Ct))!.Status);
+        Assert.Null(await gateway.GetForRequesterAsync(id, "contoso", "user:mallory", "invoice-assistant", Ct));
     }
 
     [Fact]

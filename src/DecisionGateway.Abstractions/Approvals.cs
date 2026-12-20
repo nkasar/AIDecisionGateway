@@ -69,8 +69,9 @@ public sealed record ApprovalStatusView(string ApprovalId, ApprovalStatus Status
 /// <summary>
 /// The verified content of a signed approval grant. <paramref name="Kind"/> says what it proves: a person's approval,
 /// or the user's confirmation on their device. <paramref name="StepUp"/>: the grant also satisfies step-up for the call.
+/// <paramref name="Tenant"/>: whose call was approved; tenants may share user, agent and tool names (P3.10).
 /// </summary>
-public sealed record ApprovalGrant(string ApprovalId, string Jti, string Tool, string ArgumentsHash, string Subject, IReadOnlyList<string> Actors,
+public sealed record ApprovalGrant(string ApprovalId, string Jti, string Tenant, string Tool, string ArgumentsHash, string Subject, IReadOnlyList<string> Actors,
     DateTimeOffset ExpiresAt, ApprovalKind Kind = ApprovalKind.Approval, bool StepUp = false);
 
 /// <summary>
@@ -87,8 +88,8 @@ public interface IApprovalGateway
     /// <summary>Marks the grant used for this decision. False when it was already used, revoked or expired.</summary>
     Task<bool> RedeemAsync(ApprovalGrant grant, string decisionId, CancellationToken ct = default);
 
-    /// <summary>The request's status for the agent and user that asked (null when it is not theirs or not found).</summary>
-    Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string subject, string agent, CancellationToken ct = default);
+    /// <summary>The request's status for the tenant's agent and user that asked (null when it is not theirs or not found).</summary>
+    Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string tenant, string subject, string agent, CancellationToken ct = default);
 }
 
 /// <summary>

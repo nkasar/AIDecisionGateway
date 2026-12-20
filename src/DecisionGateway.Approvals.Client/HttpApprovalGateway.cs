@@ -46,9 +46,9 @@ public sealed class HttpApprovalGateway(IHttpClientFactory httpFactory, IApprova
         return true;
     }
 
-    public async Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string subject, string agent, CancellationToken ct = default)
+    public async Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string tenant, string subject, string agent, CancellationToken ct = default)
     {
-        var q = $"?subject={Uri.EscapeDataString(subject)}&agent={Uri.EscapeDataString(agent)}";
+        var q = $"?tenant={Uri.EscapeDataString(tenant)}&subject={Uri.EscapeDataString(subject)}&agent={Uri.EscapeDataString(agent)}";
         using var resp = await SendAsync(HttpMethod.Get, $"/v1/approvals/{Uri.EscapeDataString(approvalId)}/requester{q}", null, ct);
         if (resp.StatusCode == HttpStatusCode.NotFound) return null;
         resp.EnsureSuccessStatusCode();
@@ -84,7 +84,7 @@ public sealed class HttpApprovalGateway(IHttpClientFactory httpFactory, IApprova
             var actors = t.TryGetPayloadValue<string[]>("agents", out var a) ? a : [];
             var kind = t.TryGetPayloadValue<string>("kind", out var k) && k == "confirmation" ? ApprovalKind.Confirmation : ApprovalKind.Approval;
             var stepUp = kind == ApprovalKind.Confirmation || t.TryGetPayloadValue<bool>("step_up", out var su) && su;
-            return (new ApprovalGrant(Claim("approval_id"), Claim("jti"), Claim("tool"), Claim("args_hash"), Claim("sub"), actors,
+            return (new ApprovalGrant(Claim("approval_id"), Claim("jti"), Claim("tid"), Claim("tool"), Claim("args_hash"), Claim("sub"), actors,
                 new DateTimeOffset(t.ValidTo, TimeSpan.Zero), kind, stepUp), null);
         }
         catch (SecurityTokenException e) { return (null, e.Message); }

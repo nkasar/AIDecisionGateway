@@ -7,7 +7,15 @@ public sealed class DecisionContext
     public required GatewayPrincipal Principal { get; init; }
     public required DateTimeOffset Now { get; init; }
 
+    /// <summary>The agent calling now.</summary>
     public AgentDescriptor? Agent { get; set; }
+
+    /// <summary>Every agent in the chain, <see cref="Agent"/> first (<see cref="GatewayPrincipal.Chain"/>), set by the Principal stage.</summary>
+    public IReadOnlyList<AgentDescriptor> Chain { get; set; } = [];
+
+    /// <summary>The lowest data ceiling declared in the chain; null when no agent declares one.</summary>
+    public DataClassification? ChainCeiling => Chain.Min(a => a.MaxClassification);
+
     public ToolDescriptor? Tool { get; set; }
 
     /// <summary>FGA object the call acts on, e.g. <c>invoice:INV-42</c>.</summary>

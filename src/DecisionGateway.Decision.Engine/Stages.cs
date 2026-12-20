@@ -6,7 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DecisionGateway.Decision.Engine;
 
-/// <summary>Stage 1: global, tenant, agent and tool kill switches.</summary>
+/// <summary>Stage 1: global, tenant, agent and tool kill switches. A stopped agent stops every chain it is in (P3.10).</summary>
 public sealed class KillSwitchStage(IKillSwitch killSwitch) : IDecisionStage
 {
     public string Name => "KillSwitch";
@@ -14,16 +14,24 @@ public sealed class KillSwitchStage(IKillSwitch killSwitch) : IDecisionStage
 
     public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
     {
-        var agent = ctx.Principal.PrimaryAgent is { } a ? GatewayPrincipal.IdOf(a) : null;
-        var hit = await killSwitch.FindActiveAsync(ctx.Principal.TenantId, agent, ctx.Request.Tool, ct);
+        var hit = await FindAsync(killSwitch, ctx.Principal, ctx.Request.Tool, ct);
         return hit is null
             ? StageResult.Continue
             : StageResult.Deny($"KILLSWITCH.{hit.Scope.ToString().ToUpperInvariant()}",
                 $"Kill switch active for {hit.Scope} '{hit.Target}': {hit.Reason}");
     }
+
+    /// <summary>The first switch that stops this tool for any agent in the chain.</summary>
+    internal static async ValueTask<KillSwitchEntry?> FindAsync(IKillSwitch killSwitch, GatewayPrincipal p, string tool, CancellationToken ct)
+    {
+        if (p.Chain.Count == 0) return await killSwitch.FindActiveAsync(p.TenantId, null, tool, ct);
+        foreach (var agent in p.Chain.Distinct(StringComparer.Ordinal))
+            if (await killSwitch.FindActiveAsync(p.TenantId, GatewayPrincipal.IdOf(agent), tool, ct) is { } hit) return hit;
+        return null;
+    }
 }
 
-/// <summary>Stage 2: the tool exists, is approved, and required arguments are present.</summary>
+/// <summary>Stage 2: the tool exists, is approved, its arguments can be read only one way, and the required ones are present.</summary>
 public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
 {
     public string Name => "RequestValidation";
@@ -34,6 +42,8 @@ public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
         var tool = await registry.ForTenant(ctx.Principal.TenantId).GetToolAsync(ctx.Request.Tool, ct);
         if (tool is null) return StageResult.Deny("REQUEST.UNKNOWN_TOOL", $"Tool '{ctx.Request.Tool}' is not registered.");
         if (tool.Status != LifecycleStatus.Approved) return StageResult.Deny("REQUEST.TOOL_NOT_APPROVED", $"Tool '{tool.Id}' is {tool.Status}.");
+
+        if (Ambiguous(tool, ctx.Request.Arguments) is { } ambiguous) return StageResult.Deny("REQUEST.AMBIGUOUS_ARGUMENT", ambiguous);
 
         var required = tool.RequiredArguments.Concat(tool.Resource is { } r ? [r.IdArgument] : []).Distinct();
         foreach (var arg in required)
@@ -52,6 +62,41 @@ public sealed class RequestValidationStage(IRegistry registry) : IDecisionStage
             ctx.ResourceObject = $"{binding.Type}:{idText}";
         }
         return StageResult.Ok($"tool tier {tool.RiskTier}");
+    }
+
+    /// <summary>
+    /// Many tools read argument names ignoring case and take the last of a repeated name (P3.10): with both <c>amount</c>
+    /// and <c>Amount</c>, the gateway checks one and the tool pays the other. So names that differ only in case, names
+    /// repeated inside an object, and another spelling of an argument the manifest checks are refused.
+    /// </summary>
+    private static string? Ambiguous(ToolDescriptor tool, IReadOnlyDictionary<string, JsonElement> args)
+    {
+        var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, value) in args)
+        {
+            if (!seen.TryAdd(name, name)) return $"Arguments '{seen[name]}' and '{name}' differ only in case.";
+            if (Repeated(value) is { } inner) return $"'{inner}' is given more than once inside '{name}'.";
+        }
+        var known = tool.RequiredArguments
+            .Concat(tool.ArgumentRules.Select(r => r.Argument))
+            .Concat(tool.Resource is { } r ? [r.IdArgument, .. r.ConditionArguments.Values] : [])
+            .Concat((tool.Guardrails?.Input ?? []).SelectMany(g => g.Arguments));
+        foreach (var name in known)
+            if (seen.TryGetValue(name, out var sent) && sent != name) return $"Argument '{sent}' must be spelled '{name}'.";
+        return null;
+    }
+
+    /// <summary>A name that occurs twice (ignoring case) in one object, at any depth.</summary>
+    private static string? Repeated(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Array)
+            return value.EnumerateArray().Select(Repeated).FirstOrDefault(n => n is not null);
+        if (value.ValueKind != JsonValueKind.Object) return null;
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in value.EnumerateObject())
+            if (!names.Add(p.Name)) return p.Name;
+            else if (Repeated(p.Value) is { } inner) return inner;
+        return null;
     }
 }
 
@@ -72,15 +117,18 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
             return StageResult.Deny("PRINCIPAL.NO_AGENT", "Requests must come from an agent; a plain user token is not accepted.");
 
         // Every agent in the chain must be registered and approved.
-        foreach (var actor in p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent])
+        var chain = new List<AgentDescriptor>();
+        foreach (var actor in p.Chain)
         {
             var a = await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct);
             if (a is null) return StageResult.Deny("PRINCIPAL.UNKNOWN_AGENT", $"{actor} is not registered.");
             if (a.Status != LifecycleStatus.Approved) return StageResult.Deny("PRINCIPAL.AGENT_NOT_APPROVED", $"{actor} is {a.Status}.");
+            chain.Add(a);
         }
 
-        var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent), ct))!;
+        var agent = chain[0];   // the one calling now
         ctx.Agent = agent;
+        ctx.Chain = chain;
         var tool = ctx.Tool!;
 
         string? revoked;
@@ -106,8 +154,9 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)
             return StageResult.Deny("PRINCIPAL.DELEGATION_REQUIRED", $"{agent.Id} is a delegated agent and must act on behalf of a user.");
 
-        if (agent.RiskTier < tool.RiskTier)
-            return StageResult.Deny("PRINCIPAL.AGENT_TIER_TOO_LOW", $"{agent.Id} is approved for tier {agent.RiskTier}; {tool.Id} is tier {tool.RiskTier}.");
+        // P3.10: every agent in the chain, so a lower-tier agent gets nothing more by asking a higher-tier one.
+        if (chain.FirstOrDefault(a => a.RiskTier < tool.RiskTier) is { } low)
+            return StageResult.Deny("PRINCIPAL.AGENT_TIER_TOO_LOW", $"{low.Id} is approved for tier {low.RiskTier}; {tool.Id} is tier {tool.RiskTier}.");
 
         if (policy is null && !p.IsDelegated && tool.SideEffect == SideEffect.Irreversible)
             return new StageResult.EscalateResult(DecisionOutcome.RequireApproval,
@@ -205,7 +254,7 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
         var checks = new List<FgaCheck>();
 
         // Agent-side grant, for every agent in the chain (attenuation: never more than the weakest link).
-        foreach (var actor in p.Actors.Count > 0 ? p.Actors : [p.PrimaryAgent!])
+        foreach (var actor in p.Chain)
             checks.Add(new FgaCheck(actor, "allowed_agent", toolObj, Cacheable: cacheable));
 
         var principalForResource = p.PrimaryAgent!;
@@ -327,6 +376,8 @@ public sealed class ApprovalStage(IApprovalGateway? approvals = null) : IDecisio
             return StageResult.Deny("APPROVAL.GRANT_MISMATCH", $"The grant approves {grant.Tool}, not {ctx.Tool.Id}.");
         if (grant.ArgumentsHash != CanonicalJson.Hash(ctx.Request.Arguments))
             return StageResult.Deny("APPROVAL.GRANT_MISMATCH", "The arguments differ from the ones that were approved.");
+        if (grant.Tenant != p.TenantId)
+            return StageResult.Deny("APPROVAL.GRANT_MISMATCH", "The grant was issued in a different tenant.");
         if (grant.Subject != p.Subject || !grant.Actors.SequenceEqual(actors, StringComparer.Ordinal))
             return StageResult.Deny("APPROVAL.GRANT_MISMATCH", "The grant was issued for a different user or agent.");
 

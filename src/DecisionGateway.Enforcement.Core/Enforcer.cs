@@ -135,18 +135,31 @@ public static class Arguments
 {
     /// <summary>
     /// Decision arguments = route values + top-level properties of a JSON object body. A body property
-    /// that repeats a route value is refused, so the decision and the upstream call cannot disagree.
+    /// that repeats a route value is refused, so the decision and the upstream call cannot disagree. So is anything else
+    /// that would reach the tool without being decided on (P3.10): a query string, a body on a GET or DELETE, and names that
+    /// differ only in case (many tools ignore case and take the last).
     /// </summary>
     public static async Task<(Dictionary<string, JsonElement>? Args, EnforcementResult? Failure)> ExtractAsync(
         HttpRequest request, IEnumerable<string> routeParameters, int maxBodyBytes, CancellationToken ct)
     {
+        if (request.QueryString.HasValue && request.QueryString.Value is { Length: > 1 })
+            return (null, EnforcementResult.Stop(StatusCodes.Status400BadRequest, "unexpected_query",
+                "Tool calls take their arguments from the path and the JSON body; a query string is not accepted."));
+
         var args = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in routeParameters)
             if (request.RouteValues.TryGetValue(name, out var v) && v is not null)
+            {
                 args[name] = JsonSerializer.SerializeToElement(v.ToString());
+                names.Add(name);
+            }
 
-        if (request.ContentLength is 0 || !HttpMethods.IsPost(request.Method) && !HttpMethods.IsPut(request.Method) && !HttpMethods.IsPatch(request.Method))
-            return (args, null);
+        if (request.ContentLength is 0) return (args, null);
+        if (!HttpMethods.IsPost(request.Method) && !HttpMethods.IsPut(request.Method) && !HttpMethods.IsPatch(request.Method))
+            return HasBody(request)
+                ? (null, EnforcementResult.Stop(StatusCodes.Status400BadRequest, "unexpected_body", $"A {request.Method} tool call takes no body."))
+                : (args, null);
         if (request.ContentLength > maxBodyBytes)
             return (null, EnforcementResult.Stop(StatusCodes.Status413PayloadTooLarge, "body_too_large", $"Bodies over {maxBodyBytes} bytes are not accepted."));
         if (request.ContentType?.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) != true)
@@ -160,8 +173,9 @@ public static class Arguments
                 return (null, EnforcementResult.Stop(StatusCodes.Status400BadRequest, "invalid_body", "The JSON body must be an object."));
             foreach (var p in doc.RootElement.EnumerateObject())
             {
-                if (args.ContainsKey(p.Name))
-                    return (null, EnforcementResult.Stop(StatusCodes.Status400BadRequest, "ambiguous_argument", $"'{p.Name}' is set in both the path and the body."));
+                if (!names.Add(p.Name))
+                    return (null, EnforcementResult.Stop(StatusCodes.Status400BadRequest, "ambiguous_argument",
+                        $"'{p.Name}' is set more than once (in the path or the body, ignoring case)."));
                 args[p.Name] = p.Value.Clone();
             }
         }
@@ -179,6 +193,11 @@ public static class Arguments
         }
         return (args, null);
     }
+
+    /// <summary>A body may follow: by its length, its transfer encoding, or (HTTP/2 needs neither) what the server saw.</summary>
+    private static bool HasBody(HttpRequest request) =>
+        request.ContentLength > 0 || request.Headers.TransferEncoding.Count > 0
+        || request.HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true;
 }
 
 /// <summary>

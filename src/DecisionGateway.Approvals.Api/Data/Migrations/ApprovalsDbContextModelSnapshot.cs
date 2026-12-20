@@ -137,7 +137,7 @@ namespace DecisionGateway.Approvals.Api.Data.Migrations
 
                     b.HasIndex("Status", "ExpiresAt");
 
-                    b.HasIndex("Kind", "Subject", "Agent", "Tool", "ArgumentsHash")
+                    b.HasIndex("Tenant", "Kind", "Subject", "Agent", "Actors", "Tool", "ArgumentsHash")
                         .IsUnique()
                         .HasDatabaseName("ux_approvals_open_call")
                         .HasFilter("\"Status\" = 'Pending'");

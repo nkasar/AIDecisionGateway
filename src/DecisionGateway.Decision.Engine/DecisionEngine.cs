@@ -259,7 +259,8 @@ public sealed class DecisionEngine(
     {
         if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations) return false;
         if (ctx.Tool is null || ctx.Agent is null) return false;
-        if (ctx.Tool.Enforcement != EnforcementMode.Shadow && ctx.Agent.Enforcement != EnforcementMode.Shadow) return false;
+        // P3.10: an enforced agent stays enforced behind one on trial, so every agent in the chain must be in shadow mode.
+        if (ctx.Tool.Enforcement != EnforcementMode.Shadow && ctx.Chain.Any(a => a.Enforcement != EnforcementMode.Shadow)) return false;
         return !reasons.Any(r => r.Code.StartsWith("KILLSWITCH.", StringComparison.Ordinal) ||
                                  r.Code.StartsWith("ENGINE.", StringComparison.Ordinal) ||
                                  // A user's "no" (or no "yes" yet) is theirs, not a rollout setting: shadow mode never overrides it.
@@ -296,6 +297,11 @@ public sealed class DecisionEngine(
         }
     }
 
+    /// <summary>What any agent in the chain may not see (P3.10): the result can reach all of them.</summary>
+    private static IEnumerable<string> RedactForChain(IEnumerable<string> entities, DecisionContext ctx) =>
+        ctx.Chain.Select(a => a.MaxClassification).DefaultIfEmpty(null)
+            .SelectMany(max => OutputObligations.RedactFor(entities, max)).Distinct().Order(StringComparer.Ordinal);
+
     private static void AddDefaultObligations(DecisionContext ctx, DecisionOutcome outcome)
     {
         if (ctx.Tool is null || outcome is DecisionOutcome.Deny) return;
@@ -325,7 +331,7 @@ public sealed class DecisionEngine(
                         ? e.EnumerateArray().Where(x => x.ValueKind == System.Text.Json.JsonValueKind.String).Select(x => x.GetString()!)
                         : PiiEntities.Default;
                     // Only what this agent isn't cleared for is masked; the rest is still looked for and recorded.
-                    ctx.Obligations.Add(new Obligation(OutputObligations.Redact, string.Join(',', OutputObligations.RedactFor(entities, ctx.Agent?.MaxClassification))));
+                    ctx.Obligations.Add(new Obligation(OutputObligations.Redact, string.Join(',', RedactForChain(entities, ctx))));
                     break;
                 case GuardrailProviders.Injection:
                     ctx.Obligations.Add(new Obligation(OutputObligations.Scan, GuardrailProviders.Injection));

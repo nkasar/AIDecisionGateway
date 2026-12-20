@@ -41,7 +41,8 @@ public sealed class ApprovalException(int status, string code, string message, S
 }
 
 /// <summary>A signed-in person, as the approval rules see them, with how strongly (pwd or mfa) and when they signed in.</summary>
-public sealed record Approver(string Actor, IReadOnlySet<string> Roles, IReadOnlySet<string> Groups, string? Acr = null, DateTimeOffset? AuthTime = null);
+public sealed record Approver(string Actor, IReadOnlySet<string> Roles, IReadOnlySet<string> Groups, string? Acr = null, DateTimeOffset? AuthTime = null,
+    string Tenant = Tenancy.Default);
 
 public sealed record ApprovalView(
     string Id, ApprovalStatus Status, string Summary, string Subject, string[] Actors, string Agent, string? AgentOwner,
@@ -60,6 +61,8 @@ public sealed record ChainVerification(bool Valid, long Events, long? BrokenAt, 
 ///    │ reject / expire      │ expire
 ///    ▼                      ▼
 /// Rejected | Expired     Expired</code>
+/// Approvals belong to a tenant (ADR 0014): tenants may share user, agent and tool names, so every lookup names the tenant,
+/// and an approver sees and decides only their own tenant's; another's is "not found".
 /// Every transition appends to a hash-chained log under one advisory lock, so the chain stays linear.
 /// </summary>
 public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, GrantSigner signer, IOptions<ApprovalServiceOptions> options,
@@ -81,8 +84,8 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
     /// <summary>Opens a request for this exact call, or returns the one already open for it.</summary>
     public async Task<CreatedApproval> CreateAsync(ApprovalDraft d, string actor, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(d.Tool) || string.IsNullOrWhiteSpace(d.Subject) || d.Actors.Count == 0)
-            throw new ApprovalException(400, "INVALID_REQUEST", "tool, subject and actors are required.");
+        if (string.IsNullOrWhiteSpace(d.Tenant) || string.IsNullOrWhiteSpace(d.Tool) || string.IsNullOrWhiteSpace(d.Subject) || d.Actors.Count == 0)
+            throw new ApprovalException(400, "INVALID_REQUEST", "tenant, tool, subject and actors are required.");
         if (d.ArgumentsHash != CanonicalJson.Hash(d.Arguments))
             throw new ApprovalException(400, "HASH_MISMATCH", "argumentsHash does not match the arguments.");
         if (d.Kind == ApprovalKind.Confirmation) return await CreateConfirmationAsync(d, actor, ct);
@@ -92,8 +95,7 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         var created = await WriteAsync(async () =>
         {
             var now = Now();
-            var open = await db.Approvals.FirstOrDefaultAsync(a => a.Kind == ApprovalKind.Approval && a.Status == ApprovalStatus.Pending && a.Subject == d.Subject
-                && a.Agent == d.Agent && a.Tool == d.Tool && a.ArgumentsHash == d.ArgumentsHash, ct);
+            var open = await PendingFor(db.Approvals, d).FirstOrDefaultAsync(ct);
             if (open is not null && open.ExpiresAt > now) return new CreatedApproval(open.Id, open.Status, open.ExpiresAt, true);
             if (open is not null) Transition(open, ApprovalStatus.Expired, System, "approval.expired", null);
 
@@ -114,9 +116,20 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         }, ct);
         // Only after the commit, and only for a new request (a retried call doesn't email everyone again).
         if (!created.Existing)
-            notices?.Enqueue(new ApprovalNotice(created.Id, Summarize(d), d.Tool, d.Subject, d.Agent, d.RiskTier, approvers,
+            notices?.Enqueue(new ApprovalNotice(created.Id, d.Tenant, Summarize(d), d.Tool, d.Subject, d.Agent, d.RiskTier, approvers,
                 created.ExpiresAt, d.Reasons.Select(r => r.Message).ToList()));
         return created;
+    }
+
+    /// <summary>
+    /// The request still open for this exact call: in its tenant, and by the same chain of agents, since a grant fits only
+    /// the chain it was given to. The same columns as the unique index <c>ux_approvals_open_call</c>.
+    /// </summary>
+    internal static IQueryable<ApprovalRow> PendingFor(IQueryable<ApprovalRow> rows, ApprovalDraft d)
+    {
+        var actors = d.Actors.ToArray();
+        return rows.Where(a => a.Status == ApprovalStatus.Pending && a.Tenant == d.Tenant && a.Kind == d.Kind && a.Subject == d.Subject
+            && a.Agent == d.Agent && a.Actors == actors && a.Tool == d.Tool && a.ArgumentsHash == d.ArgumentsHash);
     }
 
     /// <summary>
@@ -130,9 +143,8 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         if (!d.Subject.StartsWith("user:", StringComparison.Ordinal))
             throw new ApprovalException(400, "NO_USER", "Only a call made for a user can be confirmed on their device.");
 
-        async Task<ApprovalRow?> OpenAsync() => await db.Approvals.AsNoTracking().FirstOrDefaultAsync(a => a.Kind == ApprovalKind.Confirmation
-            && a.Status == ApprovalStatus.Pending && a.ExpiresAt > Now() && a.Subject == d.Subject && a.Agent == d.Agent
-            && a.Tool == d.Tool && a.ArgumentsHash == d.ArgumentsHash, ct);
+        async Task<ApprovalRow?> OpenAsync() => await PendingFor(db.Approvals.AsNoTracking(), d)
+            .FirstOrDefaultAsync(a => a.ExpiresAt > Now(), ct);
         if (await OpenAsync() is { } open) return new CreatedApproval(open.Id, open.Status, open.ExpiresAt, true);
 
         var id = "apr_" + Guid.CreateVersion7().ToString("N");
@@ -144,8 +156,7 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
             {
                 // A stale pending confirmation for the same call would block the unique index: it has expired anyway.
                 var now = Now();
-                foreach (var stale in await db.Approvals.Where(a => a.Kind == ApprovalKind.Confirmation && a.Status == ApprovalStatus.Pending
-                    && a.Subject == d.Subject && a.Agent == d.Agent && a.Tool == d.Tool && a.ArgumentsHash == d.ArgumentsHash).ToListAsync(ct))
+                foreach (var stale in await PendingFor(db.Approvals, d).ToListAsync(ct))
                     Transition(stale, ApprovalStatus.Expired, System, "confirmation.expired", null);
                 var row = new ApprovalRow
                 {
@@ -257,11 +268,11 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         row.Status = ApprovalStatus.Rejected;
     }
 
-    /// <summary>The request's status for the agent and user that asked, with the grant once it is approved.</summary>
-    public async Task<ApprovalStatusView?> ForRequesterAsync(string id, string subject, string agent, CancellationToken ct)
+    /// <summary>The request's status for the tenant's agent and user that asked, with the grant once it is approved.</summary>
+    public async Task<ApprovalStatusView?> ForRequesterAsync(string id, string tenant, string subject, string agent, CancellationToken ct)
     {
         var row = await db.Approvals.AsNoTracking().FirstOrDefaultAsync(a => a.Id == id, ct);
-        if (row is null || row.Subject != subject || row.Agent != agent) return null;
+        if (row is null || row.Tenant != tenant || row.Subject != subject || row.Agent != agent) return null;
         var status = Effective(row);
         var grant = status == ApprovalStatus.Approved ? signer.Sign(row) : null;
         return new ApprovalStatusView(row.Id, status, status == ApprovalStatus.Approved ? row.GrantExpiresAt!.Value : row.ExpiresAt,
@@ -291,7 +302,7 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
 
     public async Task<IReadOnlyList<ApprovalView>> ListAsync(ApprovalStatus? status, Approver who, CancellationToken ct)
     {
-        var q = db.Approvals.AsNoTracking().Where(a => a.Kind == ApprovalKind.Approval); // confirmations are the user's own
+        var q = db.Approvals.AsNoTracking().Where(a => a.Tenant == who.Tenant && a.Kind == ApprovalKind.Approval); // confirmations are the user's own
         var now = Now();
         if (status == ApprovalStatus.Pending)
             q = q.Where(a => a.Status == ApprovalStatus.Pending && a.ExpiresAt > now);
@@ -301,11 +312,11 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
     }
 
     public async Task<ApprovalView> GetAsync(string id, Approver who, CancellationToken ct) =>
-        View(await db.Approvals.AsNoTracking().FirstOrDefaultAsync(a => a.Id == id, ct) ?? throw ApprovalException.NotFound(id), who);
+        View(await db.Approvals.AsNoTracking().FirstOrDefaultAsync(a => a.Id == id && a.Tenant == who.Tenant, ct) ?? throw ApprovalException.NotFound(id), who);
 
     public Task<ApprovalView> DecideAsync(string id, bool approve, Approver who, string? note, CancellationToken ct) => WriteAsync(async () =>
     {
-        var row = await db.Approvals.FirstOrDefaultAsync(a => a.Id == id, ct) ?? throw ApprovalException.NotFound(id);
+        var row = await db.Approvals.FirstOrDefaultAsync(a => a.Id == id && a.Tenant == who.Tenant, ct) ?? throw ApprovalException.NotFound(id);
         if (row.Kind == ApprovalKind.Confirmation)
             throw new ApprovalException(409, "USER_CONFIRMS", "Only the user can answer this confirmation, on their own device.");
         if (Effective(row) != ApprovalStatus.Pending)
@@ -348,11 +359,12 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
 
     /// <summary>
     /// The log, newest first; or, with <paramref name="ascending"/>, oldest first from just after <paramref name="after"/>
-    /// (how the SIEM export reads it: writes hold one lock, so revisions commit in order).
+    /// (how the SIEM export reads it: writes hold one lock, so revisions commit in order). One tenant's, or all (null).
     /// </summary>
-    public async Task<IReadOnlyList<EventRow>> EventsAsync(string? approvalId, int limit, CancellationToken ct, long? after = null, bool ascending = false)
+    public async Task<IReadOnlyList<EventRow>> EventsAsync(string? tenant, string? approvalId, int limit, CancellationToken ct, long? after = null, bool ascending = false)
     {
         var q = db.Events.AsNoTracking();
+        if (tenant is not null) q = q.Where(e => db.Approvals.Any(a => a.Id == e.ApprovalId && a.Tenant == tenant));
         if (approvalId is not null) q = q.Where(e => e.ApprovalId == approvalId);
         if (after is not null) q = q.Where(e => e.Revision > after);
         q = ascending ? q.OrderBy(e => e.Revision) : q.OrderByDescending(e => e.Revision);
@@ -427,7 +439,9 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
     /// <summary>Plain language for the approver: who wants what, with which arguments.</summary>
     internal static string Summarize(ApprovalDraft d)
     {
-        var who = d.Subject == d.Actors[0] ? d.Agent : $"{d.Agent} for {d.Subject}";
+        // Who asked the agent to do this, when another agent did: the approver should know (P3.10).
+        var asked = d.Actors.Count > 1 ? $" (asked by {string.Join(", ", d.Actors.Skip(1).Select(GatewayPrincipal.IdOf))})" : "";
+        var who = d.Subject == d.Actors[0] ? d.Agent : $"{d.Agent}{asked} for {d.Subject}";
         var args = string.Join(", ", d.Arguments.OrderBy(a => a.Key, StringComparer.Ordinal).Select(a => $"{a.Key} = {Short(a.Value.GetRawText())}"));
         var text = $"{who} wants to run {d.Tool}" + (args.Length > 0 ? $": {args}" : "");
         return text.Length <= 400 ? text : text[..399] + "…";

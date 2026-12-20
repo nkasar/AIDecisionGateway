@@ -5,9 +5,9 @@
 
 entity Agent = {
   autonomy: String,          // "delegated" or "autonomous"
-  riskTier: Long,            // highest tool tier the agent is approved for
+  riskTier: Long,            // highest tool tier the agent is approved for; in a delegation chain, the lowest of its agents' (P3.10)
   owner: String,
-  maxClassification?: Long,  // highest data classification the agent may touch
+  maxClassification?: Long,  // highest data classification the agent may touch; in a chain, the lowest of its agents'
 };
 
 entity Tool = {

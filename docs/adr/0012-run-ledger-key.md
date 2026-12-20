@@ -51,3 +51,9 @@ As built, the rest of P3.3 on the same keys:
   (`RUN.LEDGER_UNAVAILABLE`); calls with nothing to record don't depend on it.
 - The approval rate caused by taint is `gateway.policy.matches{gateway.policy="tainted-run"}`.
 
+## Addendum (P3.10): chains
+
+The keys above name one agent, the one calling. In a delegation chain that let an agent shed what it had read by having
+another make the next call, and the other way round. A call is now recorded for, and checked against, every agent in its
+`act` chain (run and window keys each). One tainted agent taints the call, and the highest classification any of them was
+given counts.

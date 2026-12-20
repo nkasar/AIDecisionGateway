@@ -47,9 +47,17 @@ public sealed class ConfirmationTests(ApprovalsHost host)
 
     private async Task<ApprovalStatusView> StatusAsync(string id)
     {
-        var resp = await host.Service().GetAsync($"/v1/approvals/{id}/requester?subject=user:alice&agent=invoice-assistant", Ct);
+        var resp = await host.Service().GetAsync($"/v1/approvals/{id}/requester?tenant=contoso&subject=user:alice&agent=invoice-assistant", Ct);
         resp.EnsureSuccessStatusCode();
         return (await resp.Content.ReadFromJsonAsync<ApprovalStatusView>(Json, Ct))!;
+    }
+
+    /// <summary>P3.10: the same names in another tenant are another user's call, with a confirmation of its own.</summary>
+    [Fact]
+    public async Task The_same_call_in_another_tenant_is_confirmed_separately()
+    {
+        var d = Confirmation();
+        Assert.NotEqual((await SendAsync(d)).Id, (await SendAsync(d with { Tenant = "fabrikam" })).Id);
     }
 
     [Fact]

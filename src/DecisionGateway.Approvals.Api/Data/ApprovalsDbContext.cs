@@ -83,7 +83,8 @@ public sealed class ApprovalsDbContext(DbContextOptions<ApprovalsDbContext> opti
             e.Property(x => x.Reasons).HasColumnType("jsonb");
             e.HasIndex(x => new { x.Status, x.ExpiresAt });
             // At most one open request per exact call: a retried call finds the request it already opened.
-            e.HasIndex(x => new { x.Kind, x.Subject, x.Agent, x.Tool, x.ArgumentsHash }).IsUnique()
+            // Of one tenant, made by one chain of agents (P3.10): names may repeat across tenants.
+            e.HasIndex(x => new { x.Tenant, x.Kind, x.Subject, x.Agent, x.Actors, x.Tool, x.ArgumentsHash }).IsUnique()
                 .HasFilter("\"Status\" = 'Pending'").HasDatabaseName("ux_approvals_open_call");
             e.HasIndex(x => x.GrantJti).IsUnique();
         });

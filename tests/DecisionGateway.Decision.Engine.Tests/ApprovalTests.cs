@@ -28,14 +28,14 @@ public sealed class FakeApprovals : IApprovalGateway
         return Task.FromResult(Used.Add(grant.Jti));
     }
 
-    public Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string subject, string agent, CancellationToken ct = default) =>
+    public Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string tenant, string subject, string agent, CancellationToken ct = default) =>
         Task.FromResult<ApprovalStatusView?>(null);
 
     /// <summary>Issues a grant for exactly this call, as the approval service would after someone approved it.</summary>
-    public string Approve(DecisionRequest call, string subject = "user:alice", string agent = "agent:invoice-assistant", bool stepUp = false)
+    public string Approve(DecisionRequest call, string subject = "user:alice", string agent = "agent:invoice-assistant", bool stepUp = false, string tenant = "contoso")
     {
         var id = $"grant:{Grants.Count + 1}";
-        Grants[id] = new ApprovalGrant($"apr_{Grants.Count + 1}", $"jti-{Grants.Count + 1}", call.Tool,
+        Grants[id] = new ApprovalGrant($"apr_{Grants.Count + 1}", $"jti-{Grants.Count + 1}", tenant, call.Tool,
             CanonicalJson.Hash(call.Arguments), subject, [agent], DateTimeOffset.UtcNow.AddMinutes(15), StepUp: stepUp);
         return id;
     }
@@ -44,7 +44,7 @@ public sealed class FakeApprovals : IApprovalGateway
     public string Confirm(DecisionRequest call, string subject = "user:alice", string agent = "agent:invoice-assistant")
     {
         var id = $"grant:{Grants.Count + 1}";
-        Grants[id] = new ApprovalGrant($"apr_{Grants.Count + 1}", $"jti-{Grants.Count + 1}", call.Tool,
+        Grants[id] = new ApprovalGrant($"apr_{Grants.Count + 1}", $"jti-{Grants.Count + 1}", "contoso", call.Tool,
             CanonicalJson.Hash(call.Arguments), subject, [agent], DateTimeOffset.UtcNow.AddMinutes(15), ApprovalKind.Confirmation, StepUp: true);
         return id;
     }

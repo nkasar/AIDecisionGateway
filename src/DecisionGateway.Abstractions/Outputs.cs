@@ -96,13 +96,17 @@ public sealed record OutputCheckResponse
 }
 
 /// <summary>Where taint is kept: the agent run, and the agent and user for a time window (so a new run id doesn't shed it).</summary>
-public sealed record RunKey(string Tenant, string Agent, string? User, string? Run)
+/// <param name="Others">The other agents in the chain (P3.10). What one agent of a chain reads, all of them may know, so it
+/// is recorded for each and looked up for each: passing work on to another agent sheds nothing.</param>
+public sealed record RunKey(string Tenant, string Agent, string? User, string? Run, IReadOnlyList<string>? Others = null)
 {
-    /// <summary>The key for a call: the current agent, the user it acts for (delegated calls) and the run id.</summary>
+    /// <summary>The key for a call: the current agent, the user it acts for (delegated calls), the run id and the rest of the chain.</summary>
     public static RunKey Of(string tenant, string subject, IReadOnlyList<string> actors, string? run)
     {
         var delegated = subject.StartsWith("user:", StringComparison.Ordinal) && actors.Count > 0;
-        return new RunKey(tenant, actors.Count > 0 ? actors[0] : subject, delegated ? subject : null, run);
+        var agent = actors.Count > 0 ? actors[0] : subject;
+        IEnumerable<string> chain = subject.StartsWith("agent:", StringComparison.Ordinal) ? [.. actors, subject] : actors;
+        return new RunKey(tenant, agent, delegated ? subject : null, run, [.. chain.Distinct(StringComparer.Ordinal).Where(a => a != agent)]);
     }
 }
 
@@ -181,8 +185,11 @@ public sealed class RunLedgerOptions
     /// </summary>
     public IEnumerable<(string Key, TimeSpan Ttl)> Entries(RunKey k)
     {
-        if (k.Run is { } run) yield return ($"run:{k.Tenant}:{k.Agent}:{k.User ?? "-"}:{run}", RunTtl);
-        yield return ($"window:{k.Tenant}:{k.Agent}:{k.User ?? "-"}", Window);
+        foreach (var agent in (string[])[k.Agent, .. k.Others ?? []])
+        {
+            if (k.Run is { } run) yield return ($"run:{k.Tenant}:{agent}:{k.User ?? "-"}:{run}", RunTtl);
+            yield return ($"window:{k.Tenant}:{agent}:{k.User ?? "-"}", Window);
+        }
     }
 }
 

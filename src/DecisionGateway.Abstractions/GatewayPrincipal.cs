@@ -24,6 +24,9 @@ public sealed record GatewayPrincipal(
     /// <summary>Most groups taken from one token; OpenFGA limits contextual tuples per check.</summary>
     public const int MaxGroups = 20;
 
+    /// <summary>Longest agent chain accepted (<c>act</c>). A longer one is refused, never cut short: every agent in it counts.</summary>
+    public const int MaxActors = 10;
+
     public bool IsDelegated => Subject.StartsWith("user:", StringComparison.Ordinal) && Actors.Count > 0;
 
     /// <summary>The agent that is calling right now.</summary>
@@ -31,6 +34,13 @@ public sealed record GatewayPrincipal(
         Actors.Count > 0 ? Actors[0]
         : Subject.StartsWith("agent:", StringComparison.Ordinal) ? Subject
         : null;
+
+    /// <summary>
+    /// Every agent that has a part in the call: the one calling now first, then those it acts for (also one acting on its
+    /// own, as the subject). A call gets no more than the weakest of them could have (P3.10). Empty for a plain user.
+    /// </summary>
+    public IReadOnlyList<string> Chain => Subject.StartsWith("agent:", StringComparison.Ordinal) && !Actors.Contains(Subject, StringComparer.Ordinal)
+        ? [.. Actors, Subject] : Actors;
 
     public static string IdOf(string objectId) =>
         objectId[(objectId.IndexOf(':') + 1)..];

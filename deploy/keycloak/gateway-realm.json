@@ -198,7 +198,8 @@
       "realmRoles": [
         "registry.viewer",
         "audit.reader",
-        "gateway.operator"
+        "gateway.operator",
+        "gateway.approver"
       ]
     }
   ],

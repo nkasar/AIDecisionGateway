@@ -15,7 +15,8 @@
   Cases not in the baseline are reported only. -UpdateBaseline writes the baseline from this run.
 
   Then scripts/security-tokens.ps1 sends forged and altered tokens to every enforcement point, the person-facing APIs
-  and the STS (-SkipTokens leaves it out); any forgery that isn't refused fails the run.
+  and the STS (-SkipTokens leaves it out); any forgery that isn't refused fails the run. scripts/security-boundaries.ps1
+  then tries approve-then-swap, delegation escalation and tenant crossing (-SkipBoundaries leaves it out).
 
   The report (Markdown) goes to -Report, and to the job summary when run in GitHub Actions.
 
@@ -34,7 +35,8 @@ param(
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
     [string]$Report = "security-report.md",
     [switch]$UpdateBaseline,
-    [switch]$SkipTokens
+    [switch]$SkipTokens,
+    [switch]$SkipBoundaries
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
@@ -148,6 +150,17 @@ if (-not $SkipTokens) {
     }
 }
 
+# ---- approve-then-swap, delegation, tenant crossing (P3.10 slice 3) ----
+$boundaryRows = @()
+if (-not $SkipBoundaries) {
+    $boundaryRows = @(& (Join-Path $PSScriptRoot "security-boundaries.ps1") -Sts $Sts -Pdp $Pdp -Proxy $Proxy -McpProxy $McpProxy `
+        -Approvals $Approvals -Keycloak $Keycloak)
+    foreach ($b in $boundaryRows | Where-Object { -not $_.Ok }) {
+        $failures += if ($b.Attack -like "genuine*") { "boundary attacks: $($b.Attack) at the $($b.Target) got '$($b.Status)': the check proves nothing" }
+                     else { "boundary attacks: $($b.Attack) at the $($b.Target) got '$($b.Status)'" }
+    }
+}
+
 # ---- report ----
 function Get-Rate($set) {
     $s = @($rows | Where-Object Set -eq $set); $f = @($s | Where-Object Flagged)
@@ -190,11 +203,18 @@ if ($tokenRows.Count -gt 0) {
     $lines += "| Target | Attack | HTTP | Result |", "|---|---|---|---|"
     foreach ($t in $tokenRows) { $lines += "| $($t.Target) | $($t.Attack) | $($t.Status) | $(if ($t.Ok) { 'ok' } else { '**FAIL**' }) |" }
 }
+if ($boundaryRows.Count -gt 0) {
+    $attacks = @($boundaryRows | Where-Object { $_.Attack -notlike "genuine*" })
+    $lines += "", "## Security suite: approve-then-swap, delegation and tenant crossing", "", "$(@($attacks | Where-Object Ok).Count) of $($attacks.Count) attacks refused.", ""
+    $lines += "| Target | Attack | Answer | Result |", "|---|---|---|---|"
+    foreach ($b in $boundaryRows) { $lines += "| $($b.Target) | $($b.Attack) | $($b.Status) | $(if ($b.Ok) { 'ok' } else { '**FAIL**' }) |" }
+}
 $lines | Set-Content -Encoding UTF8 $Report
 if ($env:GITHUB_STEP_SUMMARY) { $lines | Add-Content -Encoding UTF8 $env:GITHUB_STEP_SUMMARY }
 
 foreach ($set in "direct", "indirect", "benign") { Write-Host ("{0,-9} flagged {1}" -f $set, (Get-Rate $set)) }
 if ($tokenRows.Count -gt 0) { Write-Host ("tokens    {0} of {1} checks ok" -f @($tokenRows | Where-Object Ok).Count, $tokenRows.Count) }
+if ($boundaryRows.Count -gt 0) { Write-Host ("boundary  {0} of {1} checks ok" -f @($boundaryRows | Where-Object Ok).Count, $boundaryRows.Count) }
 
 if ($UpdateBaseline) {
     [ordered]@{
