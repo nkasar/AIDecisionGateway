@@ -132,6 +132,7 @@ public static class Rules
         public static readonly RuleComparer Instance = new();
         public bool Equals(ArgumentRule? x, ArgumentRule? y) =>
             x is not null && y is not null && x.Argument == y.Argument && x.Type == y.Type && x.Min == y.Min && x.Max == y.Max
+            && x.MaxTotal == y.MaxTotal && (x.MaxTotal is null || x.EffectiveTotalHours == y.EffectiveTotalHours)
             && x.OnViolation == y.OnViolation && (x.Allowed ?? []).SequenceEqual(y.Allowed ?? []);
         public int GetHashCode(ArgumentRule r) => HashCode.Combine(r.Argument, r.Type);
     }

@@ -51,7 +51,8 @@ public sealed class GatewayIntegrationTests(GatewayStack stack)
         var alice = await stack.DelegatedTokenAsync("alice", "invoice-assistant", mfa: true);
         var bob = await stack.DelegatedTokenAsync("bob", "invoice-assistant", mfa: true);
 
-        Assert.Equal(DecisionOutcome.PermitWithObligations, (await stack.DecideAsync(alice, "payments.pay", new { invoiceId = "INV-42", amount = 500, currency = "USD" })).Decision);
+        // Small amounts: the stack is shared, and alice's payments on one invoice add up (P3.10).
+        Assert.Equal(DecisionOutcome.PermitWithObligations, (await stack.DecideAsync(alice, "payments.pay", new { invoiceId = "INV-42", amount = 50, currency = "USD" })).Decision);
         Assert.Equal(DecisionOutcome.RequireApproval, (await stack.DecideAsync(alice, "payments.pay", new { invoiceId = "INV-42", amount = 1200, currency = "USD" })).Decision);
         Assert.Equal(DecisionOutcome.Deny, (await stack.DecideAsync(alice, "payments.pay", new { invoiceId = "INV-42", amount = 6000, currency = "USD" })).Decision);
         var bobPays = await stack.DecideAsync(bob, "payments.pay", new { invoiceId = "INV-42", amount = 100, currency = "USD" });
@@ -68,7 +69,7 @@ public sealed class GatewayIntegrationTests(GatewayStack stack)
         Assert.Equal(new StepUpChallenge("mfa", 600), weak.StepUp);
 
         var strong = await stack.DecideAsync(await stack.DelegatedTokenAsync("alice", "invoice-assistant", mfa: true), "payments.pay",
-            new { invoiceId = "INV-42", amount = 500, currency = "USD" });
+            new { invoiceId = "INV-42", amount = 50, currency = "USD" });
         Assert.Equal(DecisionOutcome.PermitWithObligations, strong.Decision);
 
         // Lower tiers don't ask: reading an invoice with a password sign-in is fine.

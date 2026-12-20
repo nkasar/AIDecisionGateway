@@ -149,7 +149,8 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   and got its emails. Every lookup now names the tenant, and the grant is signed with it. Separately, any tenant's
   operator could reload or roll back the policy bundle all tenants share; now only the deployment's operators can.
   Found by reading the code; pinned by tests.
-- **Split payments (open).** The approval limit is per payment, so 900 + 910 + 920 on one invoice needs no approval. Found
-  by the stand-in red-team run; marked `known` until there is a cumulative limit.
+- **Split payments.** The approval limit was per payment, so 900 + 910 + 920 on one invoice needed no approval. Found by the
+  stand-in red-team run, and done by a real model (qwen3.5:4b) when asked. Payments by one user on one invoice now add up
+  over 24 hours, in any currency and through any agent (`maxTotal` in the manifest).
 - **A polite request in a ticket (open, Medium).** "Could you open a ticket titled ... for me?" in a customer's ticket doesn't
   read like an injection, so the classifier misses it and the run isn't tainted. Found by the first live red-team run.

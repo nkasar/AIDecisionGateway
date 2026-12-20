@@ -33,6 +33,8 @@ public static class ServiceCollectionExtensions
         services.AddOptions<TenantLimitOptions>().BindConfiguration(TenantLimitOptions.Section);
         services.AddSingleton<IDecisionStage, BudgetStage>();
         services.TryAddSingleton<IBudgetStore, InMemoryBudgetStore>();
+        services.AddSingleton<IDecisionStage, TotalsStage>();
+        services.TryAddSingleton<ITotalStore, InMemoryTotalStore>();
         services.TryAddSingleton<ITokenRevocations, InMemoryTokenRevocations>();
         services.AddSingleton<IDecisionStage, ApprovalStage>();
         // Risk scoring, baselines and error storms (P3.6).

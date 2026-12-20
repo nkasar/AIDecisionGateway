@@ -192,7 +192,7 @@ internal static class DevTotp
     }
 }
 
-internal sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string McpUrl, string KeycloakUrl, string DirectToolUrl, string ApprovalsUrl, string PhoneUrl)
+internal sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, string McpUrl, string KeycloakUrl, string DirectToolUrl, string ApprovalsUrl, string PhoneUrl, string FgaUrl)
 {
     public static Settings FromEnvironment()
     {
@@ -205,6 +205,7 @@ internal sealed record Settings(string StsUrl, string PdpUrl, string ProxyUrl, s
             Env("AGENT_KEYCLOAK_URL", "http://localhost:8081/realms/gateway"),
             Env("AGENT_DIRECT_TOOL_URL", "http://invoices-api:8080/invoices/INV-42"),
             Env("AGENT_APPROVALS_URL", "http://localhost:5700"),
-            Env("AGENT_PHONE_URL", "http://localhost:5800"));
+            Env("AGENT_PHONE_URL", "http://localhost:5800"),
+            Env("AGENT_FGA_URL", "http://localhost:18080"));
     }
 }

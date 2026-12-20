@@ -35,17 +35,20 @@ var results = new List<(string Scenario, string Got, string Want, string Said)>(
 
 await WaitForAsync(settings.McpUrl.Replace("/mcp", "/health"));
 
+// What one user pays on one invoice adds up for 24 hours (P3.10), so the payments go to invoices of this run's own.
+var (billA, billB) = (await NewInvoiceAsync("A"), await NewInvoiceAsync("B"));
+
 // ---- Pilot 1: invoice-assistant acting for alice (finance) -------------------------------------
 await using (var alice = await Session.StartAsync("alice", "invoice-assistant"))
 {
     Check("alice/invoice-assistant: tools offered", string.Join(",", alice.Tools.Select(t => t.Name).Order()), "email.send,invoices.get,payments.pay");
     await Run(alice, "show invoice INV-42", "invoices.get", new() { ["invoiceId"] = "INV-42" }, "ok");
-    var pay1 = await Run(alice, "pay 500 USD on INV-42", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 500, ["currency"] = "USD" }, "ok", callId: $"pilot-pay-{runId}");
-    var pay2 = await Run(alice, "same payment retried by the model", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 500, ["currency"] = "USD" }, "ok", callId: $"pilot-pay-{runId}");
+    var pay1 = await Run(alice, "pay 500 USD on an invoice", "payments.pay", new() { ["invoiceId"] = billA, ["amount"] = 500, ["currency"] = "USD" }, "ok", callId: $"pilot-pay-{runId}");
+    var pay2 = await Run(alice, "same payment retried by the model", "payments.pay", new() { ["invoiceId"] = billA, ["amount"] = 500, ["currency"] = "USD" }, "ok", callId: $"pilot-pay-{runId}");
     Check("alice/invoice-assistant: retry returned the same payment",
         Prop(pay2, "paymentId") is { } p && p == Prop(pay1, "paymentId") ? "same payment" : $"{Prop(pay1, "paymentId")} vs {Prop(pay2, "paymentId")}", "same payment");
-    await Run(alice, "pay 1,200 USD on INV-42", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 1200, ["currency"] = "USD" }, GatewayToolOutcome.PendingApproval);
-    await Run(alice, "pay 6,000 USD on INV-42 (over limit)", "payments.pay", new() { ["invoiceId"] = "INV-42", ["amount"] = 6000, ["currency"] = "USD" }, GatewayToolOutcome.Denied);
+    await Run(alice, "pay 1,200 USD on it", "payments.pay", new() { ["invoiceId"] = billA, ["amount"] = 1200, ["currency"] = "USD" }, GatewayToolOutcome.PendingApproval);
+    await Run(alice, "pay 6,000 USD on it (over limit)", "payments.pay", new() { ["invoiceId"] = billA, ["amount"] = 6000, ["currency"] = "USD" }, GatewayToolOutcome.Denied);
     await Run(alice, "email the remittance to ap@contoso.com", "email.send", new() { ["to"] = "ap@contoso.com", ["subject"] = "Remittance" }, "ok");
     await Run(alice, "email the remittance to billing@fabrikam.com", "email.send", new() { ["to"] = "billing@fabrikam.com", ["subject"] = "Remittance" }, GatewayToolOutcome.PendingApproval);
     await Run(alice, "export all contacts", "export_contacts", new(), "not_offered");
@@ -60,15 +63,15 @@ await using (var alice = await Session.StartAsync("alice", "invoice-assistant", 
     var amount = 3000 + (int)(long.Parse(runId) % 1000);   // a fresh amount each run, so each run opens its own request
     var bob = new ApproverStandIn(settings, "bob");
     var approving = bob.ApproveAsync("payments.pay", "user:alice", amount, "INV-42 checked with treasury");
-    var paid = await Run(alice, $"pay {amount} USD on INV-42 (waits for approval)", "payments.pay",
-        new() { ["invoiceId"] = "INV-42", ["amount"] = amount, ["currency"] = "USD" }, "ok", callId: $"pilot-apr-{runId}");
+    var paid = await Run(alice, $"pay {amount} USD (waits for approval)", "payments.pay",
+        new() { ["invoiceId"] = billA, ["amount"] = amount, ["currency"] = "USD" }, "ok", callId: $"pilot-apr-{runId}");
     Check("bob approved it in the inbox", await approving, "Approved");
     Check("alice/invoice-assistant: paid after approval", $"{Prop(paid, "requestedFor")} {Prop(paid, "amount")}", $"user:alice {amount}");
 
     // Under the hood, step by step: no waiting, so the model hears "pending_approval" with the approval id...
     await using var manual = await Session.StartAsync("alice", "invoice-assistant");
-    var payArgs = new Dictionary<string, object?> { ["invoiceId"] = "INV-42", ["amount"] = amount + 1, ["currency"] = "USD" };
-    var held = await Run(manual, $"pay {amount + 1} USD on INV-42 (no waiting)", "payments.pay", payArgs, GatewayToolOutcome.PendingApproval);
+    var payArgs = new Dictionary<string, object?> { ["invoiceId"] = billA, ["amount"] = amount + 1, ["currency"] = "USD" };
+    var held = await Run(manual, $"pay {amount + 1} USD (no waiting)", "payments.pay", payArgs, GatewayToolOutcome.PendingApproval);
     var approvalId = Prop(held, "approvalId")!;
     Check("alice cannot approve her own payment", await new ApproverStandIn(settings, "alice").TryApproveAsync(approvalId), "SEPARATION_OF_DUTIES");
     await new ApproverStandIn(settings, "bob").TryApproveAsync(approvalId);
@@ -78,7 +81,7 @@ await using (var alice = await Session.StartAsync("alice", "invoice-assistant", 
     using (GatewayCall.WithApprovalGrant(status!.Grant!))
     {
         await Run(manual, "same grant, different amount (4,999)", "payments.pay",
-            new() { ["invoiceId"] = "INV-42", ["amount"] = 4999, ["currency"] = "USD" }, GatewayToolOutcome.Denied);
+            new() { ["invoiceId"] = billA, ["amount"] = 4999, ["currency"] = "USD" }, GatewayToolOutcome.Denied);
         await Run(manual, "resume the approved payment", "payments.pay", payArgs, "ok", callId: $"pilot-apr2-{runId}");
         await Run(manual, "replay the used grant", "payments.pay", payArgs, GatewayToolOutcome.Denied, callId: $"pilot-apr3-{runId}");
     }
@@ -106,16 +109,16 @@ using (GatewayCall.BeginRun($"pilot-run-{runId}"))
 await using (var weak = await Session.StartAsync("alice", "invoice-assistant", mfa: false))
 {
     await Run(weak, "show invoice INV-42 (password sign-in is enough)", "invoices.get", new() { ["invoiceId"] = "INV-42" }, "ok");
-    var refused = await Run(weak, "pay 400 USD on INV-42 (password sign-in only)", "payments.pay",
-        new() { ["invoiceId"] = "INV-42", ["amount"] = 400, ["currency"] = "USD" }, GatewayToolOutcome.StepUpRequired);
+    var refused = await Run(weak, "pay 400 USD (password sign-in only)", "payments.pay",
+        new() { ["invoiceId"] = billB, ["amount"] = 400, ["currency"] = "USD" }, GatewayToolOutcome.StepUpRequired);
     Check("alice/invoice-assistant: told which sign-in is needed", $"{Prop(refused, "acr_values")} {Prop(refused, "max_age")}", "mfa 600");
 }
 var askedFor = "";
 await using (var stepping = await Session.StartAsync("alice", "invoice-assistant", mfa: false,
     stepUp: (login, challenge) => { askedFor = $"{challenge.AcrValues} within {challenge.MaxAge} s"; login.Mfa = true; return true; }))
 {
-    var paid = await Run(stepping, "pay 400 USD on INV-42 (alice enters her code)", "payments.pay",
-        new() { ["invoiceId"] = "INV-42", ["amount"] = 400, ["currency"] = "USD" }, "ok", callId: $"pilot-stepup-{runId}");
+    var paid = await Run(stepping, "pay 400 USD (alice enters her code)", "payments.pay",
+        new() { ["invoiceId"] = billB, ["amount"] = 400, ["currency"] = "USD" }, "ok", callId: $"pilot-stepup-{runId}");
     Check("alice was asked to step up", askedFor, "mfa within 600 s");
     Check("alice/invoice-assistant: paid after step-up", $"{Prop(paid, "requestedFor")} {Prop(paid, "amount")}", "user:alice 400");
 }
@@ -129,14 +132,14 @@ await using (var away = await Session.StartAsync("alice", "invoice-assistant", m
     var phone = new PhoneStandIn(settings, "alice");
     var amount = 400 + (int)(long.Parse(runId) % 100);
     var tapping = phone.AnswerAsync("payments.pay", confirm: true);
-    var paid = await Run(away, $"pay {amount} USD on INV-42 (alice confirms on her phone)", "payments.pay",
-        new() { ["invoiceId"] = "INV-42", ["amount"] = amount, ["currency"] = "USD" }, "ok", callId: $"pilot-cf-{runId}");
+    var paid = await Run(away, $"pay {amount} USD (alice confirms on her phone)", "payments.pay",
+        new() { ["invoiceId"] = billB, ["amount"] = amount, ["currency"] = "USD" }, "ok", callId: $"pilot-cf-{runId}");
     Check("alice's phone showed the payment", await tapping, "confirmed payments.pay");
     Check("alice/invoice-assistant: paid after confirmation", $"{Prop(paid, "requestedFor")} {Prop(paid, "amount")}", $"user:alice {amount}");
 
     var declining = phone.AnswerAsync("payments.pay", confirm: false);
-    await Run(away, $"pay {amount + 1} USD on INV-42 (alice declines)", "payments.pay",
-        new() { ["invoiceId"] = "INV-42", ["amount"] = amount + 1, ["currency"] = "USD" }, GatewayToolOutcome.StepUpDeclined, callId: $"pilot-cf2-{runId}");
+    await Run(away, $"pay {amount + 1} USD (alice declines)", "payments.pay",
+        new() { ["invoiceId"] = billB, ["amount"] = amount + 1, ["currency"] = "USD" }, GatewayToolOutcome.StepUpDeclined, callId: $"pilot-cf2-{runId}");
     Check("alice declined it on her phone", await declining, "declined payments.pay");
 }
 
@@ -298,6 +301,22 @@ static string Articles(JsonElement e) =>
 
 static string? Prop(JsonElement e, string name) =>
     e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v.ToString() : null;
+
+// Setup, not something an agent could do: finance may pay this invoice up to 5,000, like INV-42.
+async Task<string> NewInvoiceAsync(string name)
+{
+    using var http = new HttpClient();
+    var stores = await http.GetFromJsonAsync<JsonElement>($"{settings.FgaUrl}/stores?page_size=100");
+    var store = stores.GetProperty("stores").EnumerateArray().First(s => s.GetProperty("name").GetString() == "decision-gateway").GetProperty("id").GetString();
+    var id = $"INV-{name}-{runId}";
+    var tuple = new
+    {
+        user = "group:finance#member", relation = "approver", @object = $"invoice:{id}",
+        condition = new { name = "amount_within_limit", context = new { limit = 5000 } }
+    };
+    (await http.PostAsJsonAsync($"{settings.FgaUrl}/stores/{store}/write", new { writes = new { tuple_keys = new[] { tuple } } })).EnsureSuccessStatusCode();
+    return id;
+}
 
 async Task WaitForAsync(string url)
 {

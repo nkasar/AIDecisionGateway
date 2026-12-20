@@ -47,6 +47,14 @@ public static partial class ManifestValidator
                 foreach (var arg in res.ConditionArguments.Values) known.Add(arg);
             }
 
+            foreach (var r in t.ArgumentRules.Where(r => r.MaxTotal is not null || r.TotalHours is not null))
+            {
+                if (r.Type != "number" || r.MaxTotal is not > 0 || r.EffectiveTotalHours is < 1 or > 720)
+                    errors.Add($"tool '{t.Id}': rule on '{r.Argument}' needs type number, a maxTotal above 0 and totalHours from 1 to 720.");
+                // Left out, it would not be counted, and the tool might then use a default.
+                if (!t.RequiredArguments.Contains(r.Argument)) errors.Add($"tool '{t.Id}': '{r.Argument}' has a maxTotal, so it must be in requiredArguments.");
+            }
+
             foreach (var r in t.ArgumentRules)
                 if (r.Min is { } min && r.Max is { } max && min > max) errors.Add($"tool '{t.Id}': rule on '{r.Argument}' has min {min} > max {max}.");
 

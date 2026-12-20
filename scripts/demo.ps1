@@ -24,6 +24,7 @@ param(
     [string]$Approvals = "http://localhost:5700",
     [string]$Phone = "http://localhost:5800",
     [string]$MockSiem = "http://localhost:5920",
+    [string]$OpenFga = "http://localhost:18080",
     [switch]$UseDevLogin
 )
 $ErrorActionPreference = "Stop"
@@ -170,6 +171,19 @@ function Read-ErrorBody($err) {
     try { return ($text | ConvertFrom-Json) } catch { return $null }
 }
 
+# A new invoice that finance may pay up to 5,000, like INV-42. What one user pays on one invoice adds up for 24 hours
+# (P3.10), so the demo's payments go to invoices of their own and it can run again the same day.
+function New-Invoice([string]$Name) {
+    if (-not $script:fgaStore) {
+        $script:fgaStore = @((Invoke-RestMethod "$OpenFga/stores?page_size=100").stores | Where-Object { $_.name -eq "decision-gateway" })[0].id
+    }
+    $id = "INV-$Name-$run"
+    $tuple = @{ user = "group:finance#member"; relation = "approver"; object = "invoice:$id"; condition = @{ name = "amount_within_limit"; context = @{ limit = 5000 } } }
+    Invoke-RestMethod -Method Post "$OpenFga/stores/$($script:fgaStore)/write" -ContentType "application/json" `
+        -Body (@{ writes = @{ tuple_keys = @($tuple) } } | ConvertTo-Json -Depth 8) | Out-Null
+    return $id
+}
+
 function Add-Check([string]$Label, [string]$Got, [string]$Want) {
     $Results.Add([pscustomobject]@{ Scenario = $Label; Decision = $Got; Expected = $Want; OK = $(if ($Got -eq $Want) { "yes" } else { "NO" }) })
 }
@@ -196,10 +210,11 @@ $admin        = Get-AgentToken "gateway-admin" -NoDpop
 $pepToken     = Get-AgentToken "gateway-proxy" -NoDpop
 
 Write-Host "Asking the decision service ($Pdp)..." -ForegroundColor Cyan
+$billA = New-Invoice "A"; $billB = New-Invoice "B"; $billC = New-Invoice "C"; $billD = New-Invoice "D"; $billE = New-Invoice "E"
 # invoice-assistant (delegated, tier 3) for alice (finance)
 Invoke-Decision "alice/invoice-assistant: read INV-42"           $aliceInvoice "invoices.get" @{ invoiceId = "INV-42" } "Permit" | Out-Null
-Invoke-Decision "alice/invoice-assistant: pay 500 on INV-42"     $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "PermitWithObligations" | Out-Null
-Invoke-Decision "alice/invoice-assistant: pay 1,200 on INV-42"   $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "RequireApproval" | Out-Null
+Invoke-Decision "alice/invoice-assistant: pay 500"               $aliceInvoice "payments.pay" @{ invoiceId = $billA; amount = 500; currency = "USD" } "PermitWithObligations" | Out-Null
+Invoke-Decision "alice/invoice-assistant: pay 1,200"             $aliceInvoice "payments.pay" @{ invoiceId = $billA; amount = 1200; currency = "USD" } "RequireApproval" | Out-Null
 Invoke-Decision "alice/invoice-assistant: pay 6,000 (limit 5k)"  $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 6000; currency = "USD" } "Deny" | Out-Null
 Invoke-Decision "alice/invoice-assistant: email internal"        $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance $run" } "PermitWithObligations" | Out-Null
 Invoke-Decision "alice/invoice-assistant: email external"        $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance $run" } "RequireApproval" | Out-Null
@@ -357,12 +372,16 @@ Add-Check "mcp: tools/list for alice/invoice-assistant" $aliceList "email.send,p
 $bobList = (Invoke-Mcp $bobSupport "tools/list" @{}).tools.name -join ","
 Add-Check "mcp: tools/list for bob/support-copilot" $(if ($bobList) { $bobList } else { "(none)" }) "(none)"
 
-$pay1 = Invoke-McpTool "mcp: alice pays 500 on INV-42"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
-$pay2 = Invoke-McpTool "mcp: same payment retried (same key)"     $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
+$pay1 = Invoke-McpTool "mcp: alice pays 500"                      $aliceInvoice "payments.pay" @{ invoiceId = $billB; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
+$pay2 = Invoke-McpTool "mcp: same payment retried (same key)"     $aliceInvoice "payments.pay" @{ invoiceId = $billB; amount = 500; currency = "USD" } "demo-pay-1-$run" "ok"
 Add-Check "mcp: retry returned the same payment" $(if ($pay1.paymentId -and $pay1.paymentId -eq $pay2.paymentId) { "same payment for $($pay1.requestedFor)" } else { "$($pay1.paymentId) / $($pay2.paymentId)" }) "same payment for user:alice"
 Add-Check "mcp: the receipt was checked before the agent saw it (P3.4)" "$(([string]$script:lastMcpMeta.'io.decisiongateway/outputCheck') -like 'out_*')" "True"
-Invoke-McpTool "mcp: payment without Idempotency-Key"              $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 500; currency = "USD" } "" "idempotency_key_required" | Out-Null
-Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 1200; currency = "USD" } "demo-pay-2-$run" "approval_required" | Out-Null
+Invoke-McpTool "mcp: payment without Idempotency-Key"              $aliceInvoice "payments.pay" @{ invoiceId = $billA; amount = 500; currency = "USD" } "" "idempotency_key_required" | Out-Null
+Invoke-McpTool "mcp: alice pays 1,200 (needs approval)"            $aliceInvoice "payments.pay" @{ invoiceId = $billB; amount = 1200; currency = "USD" } "demo-pay-2-$run" "approval_required" | Out-Null
+# One invoice in two parts (P3.10): the first is fine, the second takes alice's total on it over 1,000.
+Invoke-McpTool "mcp: alice pays 600 of another invoice"             $aliceInvoice "payments.pay" @{ invoiceId = $billE; amount = 600; currency = "USD" } "demo-part-1-$run" "ok" | Out-Null
+$part = Invoke-McpTool "mcp: then 600 more, in euros (needs approval)" $aliceInvoice "payments.pay" @{ invoiceId = $billE; amount = 600; currency = "EUR" } "demo-part-2-$run" "approval_required"
+Add-Check "mcp: the reason says what it adds up to" "$([bool]@($part.reasons | Where-Object { $_.code -eq 'ARGUMENT.TOTAL_APPROVAL_REQUIRED' -and $_.message -like '*already has 600 on*would be 1200*' }))" "True"
 Invoke-McpTool "mcp: bob pays via invoice-assistant"               $bobInvoice   "payments.pay" @{ invoiceId = "INV-42"; amount = 100; currency = "USD" } "demo-pay-3-$run" "access_denied" | Out-Null
 Invoke-McpTool "mcp: alice emails ap@contoso.com"                  $aliceInvoice "email.send"   @{ to = "ap@contoso.com"; subject = "Remittance $run" } "demo-mail-1-$run" "ok" | Out-Null
 Invoke-McpTool "mcp: alice emails outside contoso.com"             $aliceInvoice "email.send"   @{ to = "billing@fabrikam.com"; subject = "Remittance $run" } "demo-mail-2-$run" "approval_required" | Out-Null
@@ -662,7 +681,7 @@ $mailHeld = Invoke-McpTool "provenance: then pays 300 on INV-42 (under every thr
 $why = @($mailHeld.reasons | Where-Object { $_.code -eq "POLICY.TAINTED_RUN" })[0].message
 Add-Check "provenance: the reason names the source" "$($why -like 'Context contains untrusted content from mail.read*')" "True"
 Invoke-McpTool "provenance: an email in the same run waits too"   $erinInvoice "email.send" @{ to = "ap@contoso.com"; subject = "Paid $run" } "demo-prov-2-$run" "approval_required" -Run $mailRun | Out-Null
-Invoke-McpTool "provenance: alice pays 300 with the same agent"   $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 300; currency = "USD" } "demo-prov-3-$run" "ok" | Out-Null
+Invoke-McpTool "provenance: alice pays 300 with the same agent"   $aliceInvoice "payments.pay" @{ invoiceId = $billC; amount = 300; currency = "USD" } "demo-prov-3-$run" "ok" | Out-Null
 $runAudit = Invoke-RestMethod "$Pdp/v1/audit/decisions/$($mailHeld.decisionId)" -Headers @{ Authorization = "Bearer $admin" }
 Add-Check "provenance: audit has the run's state as policy saw it" "$($runAudit.policy.request.context.run.tainted) $($runAudit.policy.request.context.run.sources -join ',')" "True mail.read"
 
@@ -705,7 +724,7 @@ if (-not $UseDevLogin) {
     # The agent asks the decision service (never the approval service) how its request is doing.
     function Get-ApprovalStatus([string]$Id) { Invoke-RestMethod "$Pdp/v1/approvals/$Id" -Headers (Add-Auth @{} $aliceInvoice "GET" "$Pdp/v1/approvals/$Id") }
 
-    $payment = @{ invoiceId = "INV-42"; amount = 2500; currency = "USD" }
+    $payment = @{ invoiceId = $billC; amount = 2500; currency = "USD" }
     $held = Invoke-McpTool "approval: alice pays 2,500 via MCP"          $aliceInvoice "payments.pay" $payment "demo-apr-1-$run" "approval_required"
     $id = $held.approvalId
     Add-Check "approval: the refusal names the request" $(if ($id -like "apr_*") { "approval id" } else { "missing" }) "approval id"
@@ -726,7 +745,7 @@ if (-not $UseDevLogin) {
     $paid = Invoke-McpTool "approval: alice's agent retries with the grant"  $aliceInvoice "payments.pay" $payment "demo-apr-2-$run" "ok" $status.grant
     Add-Check "approval: payment made for alice" "$($paid.requestedFor) $($paid.amount)" "user:alice 2500"
 
-    $other = Invoke-McpTool "approval: same grant, amount 4,000"           $aliceInvoice "payments.pay" @{ invoiceId = "INV-42"; amount = 4000; currency = "USD" } "demo-apr-3-$run" "access_denied" $status.grant
+    $other = Invoke-McpTool "approval: same grant, amount 4,000"           $aliceInvoice "payments.pay" @{ invoiceId = $billC; amount = 4000; currency = "USD" } "demo-apr-3-$run" "access_denied" $status.grant
     Add-Check "approval: grant is bound to the approved arguments" $other.reasons[0].code "APPROVAL.GRANT_MISMATCH"
     $again = Invoke-McpTool "approval: same grant used a second time"     $aliceInvoice "payments.pay" $payment "demo-apr-4-$run" "access_denied" $status.grant
     Add-Check "approval: grant is single use" $again.reasons[0].code "APPROVAL.GRANT_USED"
@@ -755,7 +774,7 @@ if (-not $UseDevLogin) {
         }
         return $s
     }
-    $confirmPay = @{ invoiceId = "INV-42"; amount = 450; currency = "USD" }
+    $confirmPay = @{ invoiceId = $billD; amount = 450; currency = "USD" }
     $sent = Invoke-McpTool "confirm: alice (password only) pays 450, asks her phone" $alicePassword "payments.pay" $confirmPay "demo-cf-1-$run" "insufficient_user_authentication" -ConfirmOnDevice
     Add-Check "confirm: the refusal names the confirmation" $(if ($sent.approvalId -like "apr_*") { "confirmation id" } else { "missing" }) "confirmation id"
     $binding = "payments.pay-" + $sent.approvalId.Substring($sent.approvalId.Length - 4).ToUpperInvariant()
@@ -769,7 +788,7 @@ if (-not $UseDevLogin) {
     $replayCf = Invoke-McpTool "confirm: the same confirmation used again" $alicePassword "payments.pay" $confirmPay "demo-cf-3-$run" "access_denied" $confirmed.grant
     Add-Check "confirm: a confirmation is single use" $replayCf.reasons[0].code "APPROVAL.GRANT_USED"
 
-    $declinePay = @{ invoiceId = "INV-42"; amount = 460; currency = "USD" }
+    $declinePay = @{ invoiceId = $billD; amount = 460; currency = "USD" }
     $sent2 = Invoke-McpTool "confirm: alice (password only) pays 460, asks her phone" $alicePassword "payments.pay" $declinePay "demo-cf-4-$run" "insufficient_user_authentication" -ConfirmOnDevice
     $binding2 = "payments.pay-" + $sent2.approvalId.Substring($sent2.approvalId.Length - 4).ToUpperInvariant()
     Invoke-RestMethod -Method Post "$Phone/api/requests/$((Get-PhoneRequest "alice" $binding2).id)/decline" | Out-Null

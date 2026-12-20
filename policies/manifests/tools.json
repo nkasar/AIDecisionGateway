@@ -117,7 +117,8 @@
     "argumentRules": [
       { "argument": "amount", "type": "number", "min": 0.01, "max": 25000, "onViolation": "Deny", "message": "Payments must be between 0.01 and 25,000." },
       { "argument": "currency", "type": "string", "allowed": [ "USD", "EUR", "GBP" ], "onViolation": "Deny" },
-      { "argument": "amount", "type": "number", "max": 1000, "onViolation": "RequireApproval", "message": "Payments over 1,000 need human approval." }
+      { "argument": "amount", "type": "number", "max": 1000, "onViolation": "RequireApproval", "message": "Payments over 1,000 need human approval." },
+      { "argument": "amount", "type": "number", "maxTotal": 1000, "totalHours": 24, "onViolation": "RequireApproval", "message": "Payments on one invoice that add up to more than 1,000 need human approval." }
     ],
     "approval": { "approvers": [ "role:gateway.approver" ], "expiresAfterMinutes": 60 },
     "limits": { "ratePerMinute": 60, "dailyQuota": 500 },

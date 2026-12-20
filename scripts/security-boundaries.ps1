@@ -202,7 +202,7 @@ Add-Row "HTTP proxy" "title given twice" (Send-Ticket '{"title":"VPN down","titl
 $support = Get-Agent "support-copilot" $aliceUser
 $chain = Get-Agent "invoice-assistant" $support      # act: invoice-assistant, then support-copilot
 Add-Row "delegation" "genuine: an invoice both agents may read (control)" (Get-Decision $chain "invoices.get" '{"invoiceId":"INV-42"}') "Permit.*"
-Add-Row "delegation" "genuine: invoice-assistant pays for alice itself (control)" (Get-Decision $alice "payments.pay" '{"invoiceId":"INV-42","amount":10,"currency":"USD"}') "Permit.*"
+Add-Row "delegation" "genuine: invoice-assistant pays for alice itself (control)" (Get-Decision $alice "payments.pay" '{"invoiceId":"INV-77","amount":10,"currency":"USD"}') "Permit.*"
 Add-Row "delegation" "support-copilot pays through invoice-assistant" (Get-Decision $chain "payments.pay" '{"invoiceId":"INV-42","amount":10,"currency":"USD"}') "Deny.*"
 Add-Row "delegation" "support-copilot emails through invoice-assistant" (Get-Decision $chain "email.send" '{"to":"ap@contoso.com","subject":"x"}') "Deny.*"
 Add-Row "delegation" "support-copilot has invoice-assistant ask for payments.pay" (Get-Outcome (Request-Exchange "invoice-assistant" $support "payments.pay")) "400 invalid_scope"

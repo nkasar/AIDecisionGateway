@@ -61,6 +61,7 @@ public sealed class TestHarness
     public IBudgetStore Budgets { get; init; } = new InMemoryBudgetStore();
     public TimeProvider Clock { get; init; } = TimeProvider.System;
     public InMemoryBudgetStore LocalBudgets { get; } = new();
+    public ITotalStore Totals { get; init; } = new InMemoryTotalStore();
 
     /// <summary>Tokens users revoked (P2.6).</summary>
     public ITokenRevocations Revocations { get; init; } = new InMemoryTokenRevocations(TimeProvider.System);
@@ -141,6 +142,7 @@ public sealed class TestHarness
             .. (Policy is not null ? new IDecisionStage[] { new PolicyStage(Policy, Microsoft.Extensions.Options.Options.Create(Hours), Metrics, Ledger) } : []),
             .. (StepUp ? new IDecisionStage[] { new StepUpStage() } : []),
             new BudgetStage(Budgets, NullLogger<BudgetStage>.Instance, Metrics, LocalBudgets, Alerts, RiskCounters),
+            new TotalsStage(Totals, NullLogger<TotalsStage>.Instance),
             new ApprovalStage(Approvals)
         ],
         Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals,

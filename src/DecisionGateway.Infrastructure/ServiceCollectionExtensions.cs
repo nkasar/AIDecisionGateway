@@ -93,6 +93,7 @@ public static class ServiceCollectionExtensions
             if (string.IsNullOrWhiteSpace(redisConnection))
                 throw new InvalidOperationException("Gateway:Budget:Provider is Redis but ConnectionStrings:redis is not set.");
             services.AddSingleton<IBudgetStore, DecisionGateway.Infrastructure.Budgets.RedisBudgetStore>();
+            services.AddSingleton<ITotalStore, DecisionGateway.Infrastructure.Budgets.RedisTotalStore>();
         }
 
         // ---- Run ledger (P3.4) ----  InMemory (default, registered by the engine) | Redis: taint seen by every PDP node.

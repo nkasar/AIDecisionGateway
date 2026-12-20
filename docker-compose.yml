@@ -522,6 +522,7 @@ services:
       AGENT_DIRECT_TOOL_URL: http://invoices-api:8080/invoices/INV-42
       AGENT_APPROVALS_URL: http://approvals:8080   # the scripted stand-in for bob deciding in the portal
       AGENT_PHONE_URL: http://mock-authenticator:8080   # the scripted stand-in for alice tapping Confirm on her phone
+      AGENT_FGA_URL: http://openfga:8080   # the scenarios' own invoices, so that a second run the same day isn't over their total
     depends_on:
       - proxy
       - mcp-proxy

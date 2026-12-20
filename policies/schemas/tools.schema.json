@@ -43,6 +43,8 @@
             "type": { "enum": [ "number", "string", "emailDomain" ] },
             "min": { "type": "number" },
             "max": { "type": "number" },
+            "maxTotal": { "type": "number", "exclusiveMinimum": 0, "description": "What the argument may add up to for one user on one resource, over totalHours." },
+            "totalHours": { "type": "integer", "minimum": 1, "maximum": 720 },
             "allowed": { "type": "array", "minItems": 1, "items": { "type": "string" } },
             "onViolation": { "enum": [ "Deny", "RequireApproval" ] },
             "message": { "type": "string" }

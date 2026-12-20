@@ -42,6 +42,12 @@ public sealed class RulesTests
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { SideEffect = SideEffect.None }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { RequiredScopes = [] }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 1000 }] }));
+        // P3.10: a total removed, raised or counted over fewer hours.
+        ToolDescriptor Total(decimal? max, int? hours = null) => Tool with { ArgumentRules = [new ArgumentRule { Argument = "amount", Type = "number", Max = 100, MaxTotal = max, TotalHours = hours }] };
+        Assert.NotEmpty(Rules.ToolExpansions(Total(1000), Total(null)));
+        Assert.NotEmpty(Rules.ToolExpansions(Total(1000), Total(2000)));
+        Assert.NotEmpty(Rules.ToolExpansions(Total(1000), Total(1000, 1)));
+        Assert.Empty(Rules.ToolExpansions(Total(1000), Total(1000, 24)));   // 24 is what it already was
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Http = Tool.Http! with { Path = "/y" } }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Enforcement = EnforcementMode.Shadow }));
         Assert.NotEmpty(Rules.ToolExpansions(Tool, Tool with { Approval = new ApprovalPolicy { Approvers = ["group:finance"] } }));

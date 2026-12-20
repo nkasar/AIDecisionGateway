@@ -37,7 +37,7 @@ public sealed class DecisionContext
     /// <summary>A verified approval grant that satisfied this call's RequireApproval; spent once if the call is permitted.</summary>
     public ApprovalGrant? Approval { get; set; }
 
-    /// <summary>Gives back what the Budget stage charged (quota, cost, run calls) if the call ends up not permitted.</summary>
+    /// <summary>Gives back what the Budget and Totals stages charged (quota, cost, run calls, totals) if the call ends up not permitted.</summary>
     public Func<CancellationToken, ValueTask>? BudgetRefund { get; set; }
 
     /// <summary>Set by the StepUp stage when the user must sign in again more strongly.</summary>

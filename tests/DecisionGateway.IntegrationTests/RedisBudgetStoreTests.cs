@@ -93,6 +93,28 @@ public sealed class RedisBudgetStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Totals_add_up_atomically_over_a_sliding_window()
+    {
+        var totals = new RedisTotalStore(_mux);
+        TotalEntry Entry(string key, long units) => new(key, Guid.NewGuid().ToString("N"), units, TimeSpan.FromHours(24));
+
+        // 50 at once: every total is a different one, so no two calls can think they are the same part of the limit.
+        var seen = await Task.WhenAll(Enumerable.Range(0, 50).Select(_ => totals.AddAsync(Entry("t6:a", 10), Now, Ct).AsTask()));
+        Assert.Equal(Enumerable.Range(1, 50).Select(i => i * 10L), seen.Order());
+
+        // Large amounts stay exact, and a call that is taken back no longer counts.
+        var big = Entry("t6:b", 9_000_000_000_000);
+        Assert.Equal(9_000_000_000_000, await totals.AddAsync(big, Now, Ct));
+        Assert.Equal(9_000_000_000_001, await totals.AddAsync(Entry("t6:b", 1), Now, Ct));
+        await totals.RemoveAsync(big, Ct);
+        Assert.Equal(3, await totals.AddAsync(Entry("t6:b", 2), Now, Ct));
+
+        // It slides: 24 hours later only the newcomer counts.
+        Assert.Equal(7, await totals.AddAsync(Entry("t6:b", 7), Now.AddHours(24), Ct));
+        Assert.True(await _mux.GetDatabase().KeyTimeToLiveAsync(RedisBudgetStore.Prefix + "t6:b") > TimeSpan.FromHours(23));
+    }
+
+    [Fact]
     public async Task The_redis_run_ledger_keeps_taint_per_run_with_an_expiry()
     {
         var ledger = new RedisRunLedger(_mux, Microsoft.Extensions.Options.Options.Create(new RunLedgerOptions()));

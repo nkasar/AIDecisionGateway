@@ -154,3 +154,17 @@ public interface IBudgetStore
     /// <summary>Gives back the refundable counters of a call that was charged but in the end not permitted.</summary>
     ValueTask ReleaseAsync(IReadOnlyList<BudgetCounter> counters, CancellationToken ct = default);
 }
+
+/// <summary>One call in a running total (<see cref="ArgumentRule.MaxTotal"/>).</summary>
+/// <param name="Units">The argument's value in millionths.</param>
+public sealed record TotalEntry(string Key, string Id, long Units, TimeSpan Window);
+
+/// <summary>Running totals over a sliding window (Redis, or in memory for tests and single-node runs).</summary>
+public interface ITotalStore
+{
+    /// <summary>Adds the call and returns the total of its window, itself included, in one atomic step.</summary>
+    ValueTask<long> AddAsync(TotalEntry entry, DateTimeOffset now, CancellationToken ct = default);
+
+    /// <summary>Takes out a call that in the end was not permitted.</summary>
+    ValueTask RemoveAsync(TotalEntry entry, CancellationToken ct = default);
+}

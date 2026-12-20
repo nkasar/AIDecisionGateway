@@ -88,6 +88,19 @@ public sealed record ArgumentRule
     public decimal? Min { get; init; }
     public decimal? Max { get; init; }
     public string[]? Allowed { get; init; }
+
+    /// <summary>
+    /// What the argument may add up to over <see cref="EffectiveTotalHours"/>: one user's permitted calls to this tool on
+    /// one resource, through any agent and including this one (<c>number</c> only). Stops a limit being avoided in parts.
+    /// </summary>
+    public decimal? MaxTotal { get; init; }
+
+    /// <summary>The hours <see cref="MaxTotal"/> looks back over; 24 when not set.</summary>
+    public int? TotalHours { get; init; }
+
+    [JsonIgnore]
+    public int EffectiveTotalHours => TotalHours ?? 24;
+
     public RuleViolation OnViolation { get; init; } = RuleViolation.Deny;
     public string? Message { get; init; }
 }

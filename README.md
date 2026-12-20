@@ -59,7 +59,7 @@ Phase 2 runs on the MCP proxy only; the HTTP proxy stops calls that need approva
 The decision pipeline runs these stages in order. A deny stops it; an escalation (approval, step-up) is recorded and the later stages still run:
 
 ```
-KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenFGA) → ArgumentRules → Guardrails → Policy (Cedar) → StepUp → Budget → ApprovalCheck → audit
+KillSwitch → RequestValidation → Principal → Scope → Relationship (OpenFGA) → ArgumentRules → Guardrails → Policy (Cedar) → StepUp → Budget → Totals → ApprovalCheck → audit
 ```
 
 | Outcome | Meaning |
@@ -408,6 +408,13 @@ How calls are counted:
 - **Quota, cost and run counters** are given back when the call ends up not permitted, for example when it waits for approval or a later stage denies it. They count only calls that run.
 - **A run** is the `Gateway-Run` header, or `_meta["io.decisiongateway/run"]`, or else the token's `task_id`. The SDK sets the header inside `using (GatewayCall.BeginRun()) { ... }`. The agent chooses its run id, so per-run limits stop runaway runs, not a determined caller; the agent-wide and per-day limits do that.
 - A value of 0 means no limit. Raising or removing a limit, or making a call cheaper, sends the tool or agent back to review in the registry.
+
+**What payments add up to** (P3.10, the `Totals` stage). An argument rule can also limit a sum: `payments.pay` has `"maxTotal": 1000, "totalHours": 24`, so a user's payments on one invoice need approval once they add up to more than 1,000 in 24 hours. Without it, 900 + 910 + 920 needed nobody's approval.
+- **Counted per** tool, user and resource (the invoice). Not per agent or currency: using another one would start the sum again. Amounts are added as they are, without exchange rates.
+- **What counts:** every permitted call, approved ones too. One that is refused or waits for approval is taken back. A permitted call counts even if the tool then fails, or repeats a payment under the same idempotency key, because the gateway can't see that; the cost is an approval too many, never one too few.
+- **At the same moment:** a call is added before it is decided, so two payments see each other. Both may then be asked for approval.
+- It answers `ARGUMENT.TOTAL_APPROVAL_REQUIRED` (or `ARGUMENT.TOTAL_EXCEEDED` with `onViolation: Deny`), and the approver sees what was already paid. The sums are kept where the counters are, and if they can't be read the call is refused, whatever its tier.
+- **What it doesn't stop:** several users each paying a part, or one user paying many invoices; the daily quota is the only limit there.
 
 **Over a limit.** The MCP proxy answers `{"error":"limit_exceeded","reasons":[{"code":"BUDGET.RATE",…}],"retryAfter":42}` as an `isError` result; the HTTP proxy answers 429. `retryAfter` (in seconds) is left out when waiting won't help, such as a run over its budget. The SDK gives the model `limit_exceeded` with guidance: for a loop, stop repeating; otherwise, wait or tell the user. With `GatewayAgentOptions.LimitWait` set, the SDK waits out a short `retryAfter` and tries once more. It never retries a loop.
 
