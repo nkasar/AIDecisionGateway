@@ -2,9 +2,9 @@
 # Starts the compose stack for CI and waits until it is healthy.
 #
 # The two model services load large models when they start: the injection classifier (guardrails-ml, about 0.9 GB)
-# and Presidio (presidio-analyzer, a spaCy model, about 1.5 GB). Started alongside a dozen other containers on a CI
-# runner, Presidio's worker sometimes hangs while loading and never answers /health, and a restart in the same
-# crowded moment can hang the same way. So they start first, on their own, and the rest of the stack after them.
+# and Presidio (presidio-analyzer, a spaCy model, about 1.5 GB). They start first, on their own, so that they don't
+# compete with a dozen other containers on a CI runner. (Presidio's hangs at start came from its web server, not from
+# the load: see GUNICORN_CMD_ARGS in docker-compose.yml.)
 # A container still unhealthy after a wait is recreated, up to three attempts in all, before giving up.
 # Usage: scripts/ci-up.sh [compose file arguments...]   e.g. -f docker-compose.yml -f docker-compose.durable.yml
 set -uo pipefail

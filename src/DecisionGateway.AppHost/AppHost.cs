@@ -26,6 +26,7 @@ if (!string.Equals(builder.Configuration["Guardrails"], "false", StringCompariso
     var classifier = builder.AddDockerfile("guardrails-ml", "../..", "src/DecisionGateway.Guardrails.Classifier/Dockerfile")
         .WithHttpEndpoint(targetPort: 8080, name: "http");
     var presidio = builder.AddContainer("presidio-analyzer", "mcr.microsoft.com/presidio-analyzer")
+        .WithEnvironment("GUNICORN_CMD_ARGS", "--no-control-socket")   // can hang at start: see docker-compose.yml
         .WithImageSHA256("286e3fa7f3a7426e775e8564fe1870f1ba8f999d3ab8bbb8cc46a44355d9d6e9")
         .WithHttpEndpoint(targetPort: 3000, name: "http");
     pdp.WithEnvironment("Gateway__Guardrails__InjectionUrl", classifier.GetEndpoint("http"))

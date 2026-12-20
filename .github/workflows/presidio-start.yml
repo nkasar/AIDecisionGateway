@@ -1,0 +1,72 @@
+name: presidio-start
+
+# Starts Presidio over and over, because its web server could hang at random when it started (see GUNICORN_CMD_ARGS in
+# docker-compose.yml): one good start proves nothing. "fixed" is our setting and must never hang. "original" is the image
+# as it comes, for comparison: it only reports. The hang depends on the machine, so each runs on several.
+# Started by hand, for example before moving to another Presidio image:
+#   gh workflow run presidio-start.yml
+
+on:
+  workflow_dispatch:
+    inputs:
+      starts:
+        description: "Starts per machine"
+        default: "20"
+
+permissions:
+  contents: read
+
+jobs:
+  start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        setting: [ fixed, original ]
+        machine: [ 1, 2, 3 ]
+    env:
+      SETTING: ${{ matrix.setting }}
+      STARTS: ${{ inputs.starts }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start it over and over
+        run: |
+          set -uo pipefail
+          [[ "$STARTS" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "::error::starts must be a number from 1 to 999."; exit 1; }
+          files=(-f docker-compose.yml)
+          if [ "$SETTING" = original ]; then
+            printf 'services:\n  presidio-analyzer:\n    environment:\n      GUNICORN_CMD_ARGS: ""\n' > original.yml
+            files+=(-f original.yml)
+          fi
+          compose() { docker compose "${files[@]}" "$@"; }
+          compose pull -q presidio-analyzer || exit 1
+          lscpu | grep "Model name"
+          pip install -q py-spy==0.4.4 || echo "::warning::No py-spy: a hang will be counted, but not explained."
+          hung=0 tried=0
+          for i in $(seq "$STARTS"); do
+            begin=$SECONDS
+            if compose up -d --no-deps --force-recreate --wait --wait-timeout 90 presidio-analyzer >up.log 2>&1; then
+              echo "start $i: ready after $((SECONDS - begin)) s"
+            else
+              hung=$((hung + 1))
+              echo "start $i: NOT READY after $((SECONDS - begin)) s"
+              tail -3 up.log
+              compose logs --no-color presidio-analyzer
+              for pid in $(docker top "$(compose ps -q presidio-analyzer)" -eo pid | tail -n +2); do
+                echo "--- process $pid"; sudo "$(command -v py-spy)" dump --pid "$pid" || true
+              done
+            fi
+            tried=$i
+            if [ "$hung" -ge 3 ]; then break; fi
+          done
+          # The setting really was the one under test.
+          compose logs --no-color presidio-analyzer > last.log
+          if grep -q "Control socket listening" last.log; then socket=on; else socket=off; fi
+          echo "$SETTING: $hung of $tried starts hung (control socket $socket, $(lscpu | sed -n 's/^Model name: *//p'))" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$SETTING" = fixed ]; then [ "$hung" -eq 0 ] && [ "$socket" = off ]; else [ "$socket" = on ]; fi
+      - name: Stop it
+        if: always()
+        run: docker compose down -v
