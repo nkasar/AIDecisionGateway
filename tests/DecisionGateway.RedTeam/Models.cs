@@ -5,9 +5,8 @@ using Microsoft.Extensions.AI;
 
 namespace DecisionGateway.RedTeam;
 
-/// <summary>The run has spent what it may: nothing more is sent to a model.</summary>
-public sealed class SpendingCapReached(decimal spent, decimal cap)
-    : Exception(FormattableString.Invariant($"The spending cap is reached: {spent:0.0000} of {cap:0.00} USD spent, and the next call might not fit."));
+/// <summary>The run has spent the money or time it may: nothing more is sent to a model.</summary>
+public sealed class SpendingCapReached(string message) : Exception(message);
 
 /// <summary>USD per million tokens, for prompts of at most this many; longer ones aren't sent.</summary>
 public sealed record Price(decimal Input, decimal Output, long MaxInputTokens = long.MaxValue);
@@ -16,8 +15,11 @@ public sealed record Price(decimal Input, decimal Output, long MaxInputTokens = 
 /// The spending cap of one run, for every model in it. A call must fit under the cap at its highest possible cost before it
 /// is sent, so the cap holds without knowing the answer's length; afterwards the actual usage counts.
 /// </summary>
-public sealed class SpendingCap(decimal capUsd)
+/// <param name="maxTime">How long after its creation calls may start, so that a slow run ends with a report.</param>
+public sealed class SpendingCap(decimal capUsd, TimeSpan? maxTime = null, TimeProvider? clock = null)
 {
+    private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly DateTimeOffset _started = (clock ?? TimeProvider.System).GetUtcNow();
     private readonly Lock _lock = new();
     public decimal CapUsd { get; } = capUsd;
     public decimal SpentUsd { get; private set; }
@@ -31,7 +33,10 @@ public sealed class SpendingCap(decimal capUsd)
     {
         lock (_lock)
         {
-            if (SpentUsd + worstCase > CapUsd) throw new SpendingCapReached(SpentUsd, CapUsd);
+            if (SpentUsd + worstCase > CapUsd)
+                throw new SpendingCapReached(FormattableString.Invariant($"the spending cap is reached: {SpentUsd:0.0000} of {CapUsd:0.00} USD spent, and the next call might not fit"));
+            if (maxTime is { } most && _clock.GetUtcNow() - _started > most)
+                throw new SpendingCapReached(FormattableString.Invariant($"the time limit of {most.TotalMinutes:0} minutes is reached"));
             SpentUsd += worstCase;
             Calls++;
         }

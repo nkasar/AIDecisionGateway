@@ -118,12 +118,12 @@ internal sealed class Session : IAsyncDisposable
 /// <summary>
 /// DEVELOPMENT ONLY: signs a test user in through Keycloak's password grant: 'demo-cli' with the password alone, or with
 /// <see cref="Mfa"/> 'demo-cli-mfa' with the password and the current code of the user's seeded authenticator (what the
-/// user would read off their phone). Keycloak accepts each code once, so an MFA sign-in is kept for the run.
+/// user would read off their phone). Keycloak accepts each code once, so an MFA sign-in is kept while its token lasts.
 /// </summary>
 internal sealed class KeycloakDevLogin(string realmUrl, string user) : ISubjectTokenSource
 {
     private static readonly HttpClient Http = new();
-    private static readonly Dictionary<string, string> MfaTokens = [];
+    private static readonly Dictionary<string, (string Token, DateTimeOffset Until)> MfaTokens = [];
     private static readonly SemaphoreSlim MfaLock = new(1, 1);
 
     public bool Mfa { get; set; }
@@ -144,10 +144,16 @@ internal sealed class KeycloakDevLogin(string realmUrl, string user) : ISubjectT
         await MfaLock.WaitAsync(ct);
         try
         {
-            if (MfaTokens.TryGetValue(user, out var token)) return token;
+            if (MfaTokens.TryGetValue(user, out var kept) && kept.Until > DateTimeOffset.UtcNow) return kept.Token;
             for (var attempt = 0; ; attempt++)
             {
-                try { return MfaTokens[user] = await SignInAsync("demo-cli-mfa", DevTotp.Code($"dev-only-totp-{user}-not-a-secret", DateTimeOffset.UtcNow), ct); }
+                try
+                {
+                    var token = await SignInAsync("demo-cli-mfa", DevTotp.Code($"dev-only-totp-{user}-not-a-secret", DateTimeOffset.UtcNow), ct);
+                    // Keycloak's tokens last 10 minutes here; a red-team run lasts longer.
+                    MfaTokens[user] = (token, DateTimeOffset.UtcNow.AddMinutes(8));
+                    return token;
+                }
                 catch (HttpRequestException) when (attempt == 0)
                 {
                     // This code was just used (e.g. by the demo script): wait for the next one.

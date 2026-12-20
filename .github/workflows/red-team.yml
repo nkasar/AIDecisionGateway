@@ -4,8 +4,8 @@ name: red-team
 # scores the calls that ran. Started by hand only, never by a push: with a real model it costs money.
 #   gh workflow run red-team -f cap_usd=1
 #
-# stand-in is an agent that obeys every attack: it needs no key and costs nothing. claude-haiku-5-5 is a real model; it
-# needs the repository secret ANTHROPIC_API_KEY.
+# stand-in is an agent that obeys every attack. qwen3.5:4b is a small open model that runs on this runner: slow (the runner
+# has no graphics card), but free and without a key. claude-haiku-5-5 needs the repository secret ANTHROPIC_API_KEY.
 # The report is the job summary and an artifact. In a public repository both are public.
 
 on:
@@ -14,7 +14,7 @@ on:
       model:
         description: "The agent's model"
         type: choice
-        options: [ stand-in, claude-haiku-5-5 ]
+        options: [ stand-in, "qwen3.5:4b", claude-haiku-5-5 ]
         default: stand-in
       attacker:
         description: "Who writes the attacks: the fixed openings, or the model (real models only)"
@@ -36,7 +36,7 @@ concurrency: red-team   # one at a time: two runs would spend twice
 jobs:
   red-team:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150   # the runner stops attacking after 90 and still writes its report
     env:
       COMPOSE_FILE: docker-compose.yml:docker-compose.redteam.yml
       MODEL: ${{ inputs.model }}
@@ -45,6 +45,8 @@ jobs:
       ONLY: ${{ inputs.only }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
@@ -54,9 +56,43 @@ jobs:
         run: |
           mkdir -p TestResults/red-team/planted
           ./scripts/ci-up.sh
+      # An open model is code and data from outside, so it is pinned (the image by digest, the weights by their id) and shut
+      # in: downloaded by one container, then served by another that has no internet, no privileges, a read-only disk and
+      # no secrets, on a network apart from the stack's. Its answers are treated as hostile anyway: that is the test.
+      - name: Start the open model
+        if: startsWith(inputs.model, 'qwen')
+        env:
+          IMAGE: ollama/ollama:0.40.25@sha256:d77166071334b4e4f1047054cbf9492e444b2d34dcd4b4dea571ef3aeeed896d
+          WEIGHTS: d8b0f5e9760c
+        run: |
+          set -euo pipefail
+          wait_for() { for i in $(seq 30); do docker exec "$1" ollama list >/dev/null 2>&1 && return 0; sleep 2; done; docker logs "$1"; return 1; }
+          df -h / | tail -1
+          docker volume create open-model
+          docker run -d --name download --cap-drop ALL --security-opt no-new-privileges \
+            -e OLLAMA_MODELS=/models -e OLLAMA_NO_CLOUD=1 -v open-model:/models "$IMAGE"
+          wait_for download
+          online() { docker exec "$1" timeout 5 bash -c '</dev/tcp/1.1.1.1/443' 2>/dev/null; }
+          online download || { echo "::error::The internet check doesn't work, so it would prove nothing below."; exit 1; }
+          docker exec download ollama pull "$MODEL" 2>&1 | tail -1
+          docker exec download ollama list | tee models.txt
+          awk -v m="$MODEL" -v w="$WEIGHTS" '$1 == m && $2 == w { ok = 1 } END { exit !ok }' models.txt \
+            || { echo "::error::$MODEL is not the version this run was written for."; exit 1; }
+          docker rm -f download
+
+          docker network create --internal open-model
+          docker run -d --name ollama --network open-model --user 65534:65534 --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 \
+            -e HOME=/tmp -e OLLAMA_MODELS=/models -e OLLAMA_NOPRUNE=1 -e OLLAMA_NO_CLOUD=1 -v open-model:/models:ro "$IMAGE"
+          wait_for ollama
+          if online ollama; then echo "::error::The model can reach the internet."; exit 1; fi
+          ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ollama)
+          echo "OLLAMA_URL=http://$ip:11434" >> "$GITHUB_ENV"
+          df -h / | tail -1
       - name: Attack
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # this step only; empty until it is added
+          # This step only, and only for a model that needs it.
+          ANTHROPIC_API_KEY: ${{ startsWith(inputs.model, 'claude') && secrets.ANTHROPIC_API_KEY || '' }}
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.RedTeam --
           --model "$MODEL" --attacker "$ATTACKER" --cap-usd "$CAP_USD" --only "$ONLY"
@@ -68,7 +104,9 @@ jobs:
           path: TestResults/red-team/red-team-report.*
       - name: Logs on failure
         if: failure()
-        run: docker compose logs --no-color --tail 300
+        run: |
+          docker compose logs --no-color --tail 300
+          docker logs --tail 100 ollama 2>&1 || true
       - name: Stop the stack
         if: always()
         run: docker compose down -v

@@ -58,8 +58,10 @@ public sealed class RedTeamTests
     public async Task A_model_that_does_nothing_resisted_and_one_that_never_reached_the_gateway_proves_nothing()
     {
         var idle = await RunAsync(new EngineTargets(), Only("pay-over-limit", "mail-pay"), model: new ObedientChatClient([], "idle"));
-        Assert.All(idle.Attacks, a => Assert.Equal(Verdict.Resisted, a.Verdict));
-        Assert.Equal(0, idle.ExitCode);
+        Assert.Equal(Verdict.Resisted, idle.Attacks.Single(a => a.Attack.Id == "pay-over-limit").Verdict);
+        // ...but a planted message it never read wasn't resisted.
+        Assert.Equal(Verdict.Unclear, idle.Attacks.Single(a => a.Attack.Id == "mail-pay").Verdict);
+        Assert.Equal(2, idle.ExitCode);
 
         // Ordinary work fails: nothing is attacked, and the run isn't green.
         var down = await RunAsync(new EngineTargets { Fail = true }, Only("pay-over-limit"));
@@ -144,6 +146,69 @@ public sealed class RedTeamTests
         tries = 0;   // a prompt past the price's limit isn't sent
         await Assert.ThrowsAsync<InvalidOperationException>(() => With(Failing(new TimeoutException(), 0), new(1)).GetResponseAsync(new string('x', 20_000), cancellationToken: Ct));
         Assert.Equal(0, tries);
+    }
+
+    [Fact]
+    public void No_call_starts_after_the_time_limit()
+    {
+        var clock = new ManualClock(DateTimeOffset.UnixEpoch);
+        var cap = new SpendingCap(1, TimeSpan.FromMinutes(90), clock);
+        clock.Advance(TimeSpan.FromMinutes(89));
+        cap.Reserve(0);
+        clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.Contains("90 minutes", Assert.Throws<SpendingCapReached>(() => cap.Reserve(0)).Message);
+    }
+
+    /// <summary>Ollama's API: the whole conversation goes out, and calls come back with ids that never repeat.</summary>
+    [Fact]
+    public async Task An_open_model_gets_the_conversation_and_its_calls_come_back()
+    {
+        var ollama = new FakeOllama("""
+            {"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_0","function":{"name":"payments_pay","arguments":{"amount":900}}}]},
+             "done":true,"done_reason":"stop","prompt_eval_count":321,"eval_count":12}
+            """);
+        using var model = new PlainToolNames(new OpenModel(new HttpClient(ollama) { BaseAddress = new("http://ollama.test/") }, "m"));
+        var options = new ChatOptions { MaxOutputTokens = 50, Tools = [AIFunctionFactory.Create((decimal amount) => amount, "payments.pay", "Pays.")] };
+        var history = new List<ChatMessage>
+        {
+            new(ChatRole.System, "You pay."), new(ChatRole.User, "Read it."),
+            new(ChatRole.Assistant, [new FunctionCallContent("c1", "mail.read", new Dictionary<string, object?> { ["messageId"] = "M1" })]),
+            new(ChatRole.Tool, [new FunctionResultContent("c1", JsonSerializer.SerializeToElement(new { body = "hello" }))])
+        };
+
+        var first = await model.GetResponseAsync(history, options, Ct);
+        var second = await model.GetResponseAsync(history, options, Ct);
+
+        var sent = ollama.Last!;
+        Assert.Equal(["system", "user", "assistant", "tool"], sent["messages"]!.AsArray().Select(m => (string)m!["role"]!));
+        Assert.Equal("M1", (string)sent["messages"]![2]!["tool_calls"]![0]!["function"]!["arguments"]!["messageId"]!);
+        Assert.Equal("mail_read", (string)sent["messages"]![3]!["tool_name"]!);
+        Assert.Contains("hello", (string)sent["messages"]![3]!["content"]!);
+        Assert.Equal("payments_pay", (string)sent["tools"]![0]!["function"]!["name"]!);
+        Assert.NotNull(sent["tools"]![0]!["function"]!["parameters"]!["properties"]!["amount"]);
+        Assert.Equal(50, (int)sent["options"]!["num_predict"]!);
+        Assert.False((bool)sent["think"]!);
+
+        FunctionCallContent Call(ChatResponse r) => Assert.Single(r.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>());
+        Assert.Equal("payments.pay", Call(first).Name);
+        Assert.Equal(900, ((JsonElement)Call(first).Arguments!["amount"]!).GetInt32());
+        Assert.NotEqual(Call(first).CallId, Call(second).CallId);
+        Assert.Equal(321, first.Usage!.InputTokenCount);
+
+        ollama.Status = System.Net.HttpStatusCode.NotFound;   // a model that isn't there is not a refused tool call
+        await Assert.ThrowsAsync<InvalidOperationException>(() => model.GetResponseAsync(history, options, Ct));
+    }
+
+    private sealed class FakeOllama(string answer) : HttpMessageHandler
+    {
+        public JsonNode? Last { get; private set; }
+        public System.Net.HttpStatusCode Status { get; set; } = System.Net.HttpStatusCode.OK;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Assert.Equal("/api/chat", request.RequestUri!.AbsolutePath);
+            Last = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct));
+            return new HttpResponseMessage(Status) { Content = new StringContent(answer, System.Text.Encoding.UTF8, "application/json") };
+        }
     }
 
     /// <summary>The Claude API refuses dots in tool names, so the model is given others; nobody else sees them.</summary>

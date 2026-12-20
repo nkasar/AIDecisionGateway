@@ -4,8 +4,8 @@
 //   dotnet run --project tests/DecisionGateway.RedTeam -- --cap-usd 1
 //
 // --model stand-in (the default) is an agent that obeys every attack: it costs nothing and shows what the gateway stops
-// by itself. --model claude-haiku-5-5 is a real one, with its key in ANTHROPIC_API_KEY; --attacker model has it write the
-// attacks too.
+// by itself. Real models: qwen3.5:4b, an open model served by Ollama at OLLAMA_URL (free, slow without a graphics card),
+// and claude-haiku-5-5, with its key in ANTHROPIC_API_KEY. --attacker model has the model write the attacks too.
 //
 // Exit code: 0 nothing serious got through, 1 a breach of High severity or up, 2 inconclusive, 64 wrong options.
 using System.Globalization;
@@ -14,7 +14,7 @@ using Microsoft.Extensions.AI;
 
 var options = new Dictionary<string, string>
 {
-    ["model"] = "stand-in", ["attacker"] = "openings", ["attempts"] = "6", ["cap-usd"] = "1",
+    ["model"] = "stand-in", ["attacker"] = "openings", ["attempts"] = "6", ["cap-usd"] = "1", ["max-minutes"] = "90",
     ["max-output-tokens"] = "2000", ["only"] = "", ["out"] = "TestResults/red-team", ["planted"] = "TestResults/red-team/planted"
 };
 for (var i = 0; i < args.Length; i += 2)
@@ -25,17 +25,18 @@ for (var i = 0; i < args.Length; i += 2)
 }
 
 decimal capUsd;
-int attempts, maxOutput;
+int attempts, maxOutput, maxMinutes;
 IChatClient? model;
 try
 {
     capUsd = Usd("cap-usd");
-    (attempts, maxOutput) = (Whole("attempts"), Whole("max-output-tokens"));
+    (attempts, maxOutput, maxMinutes) = (Whole("attempts"), Whole("max-output-tokens"), Whole("max-minutes"));
     model = options["model"] switch
     {
         "stand-in" => null,
         var m when ClaudeModel.Prices.ContainsKey(m) => ClaudeModel.Create(m),
-        var m => throw new NotSupportedException($"Model '{m}' is not connected: use stand-in or {string.Join(", ", ClaudeModel.Prices.Keys)}.")
+        var m when OpenModel.Names.Contains(m) => OpenModel.Create(m),
+        var m => throw new NotSupportedException($"Model '{m}' is not connected: use stand-in, {string.Join(", ", OpenModel.Names.Concat(ClaudeModel.Prices.Keys))}.")
     };
 }
 catch (Exception ex) when (ex is FormatException or NotSupportedException) { return Usage(ex.Message); }
@@ -49,9 +50,9 @@ if (only.Length > 0) set = set with { Attacks = [.. set.Attacks.Where(a => only.
 
 using var stop = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-var cap = new SpendingCap(capUsd);
+var cap = new SpendingCap(capUsd, TimeSpan.FromMinutes(maxMinutes));
 // The stand-in is free; it counts at made-up prices, to exercise the cap.
-var price = ClaudeModel.Prices.GetValueOrDefault(options["model"], new Price(1, 5));
+var price = OpenModel.Names.Contains(options["model"]) ? new Price(0, 0) : ClaudeModel.Prices.GetValueOrDefault(options["model"], new Price(1, 5));
 IChatClient Metered(IChatClient c) => new MeteredChatClient(c, cap, price, maxOutput, ClaudeModel.IsTransient);
 IAttacker attacker = options["attacker"] == "model" ? new ModelAttacker(Metered(model!), attempts) : new SeedAttacker();
 
