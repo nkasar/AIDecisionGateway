@@ -45,12 +45,12 @@ public static class ContentGuardrailRegistration
 }
 
 /// <summary>
-/// Prompt injection (ADR 0009): asks the classifier service to score each text argument. Flags at or above
-/// <c>threshold</c> (default 0.5) and never blocks: the classifier is wrong often enough (15% of benign texts in the
-/// P3.0 spike) that a person decides. Texts up to <c>maxTokens</c> (default 64) are scored whole; longer arguments are
-/// cut into sentences and each is scored alone, so the text around an instruction can't dilute it (P3.10); results are
-/// scored in overlapping windows of 256 tokens. A text too long to read (over 4096 tokens, or not read to its end in 70%
-/// of the check's time limit) gets <c>injection.unscanned</c> and is flagged: a person decides.
+/// Prompt injection (ADR 0009): asks the classifier service to score each text of a call or a result. Flags at or
+/// above <c>threshold</c> (default 0.5) and never blocks: the classifier is wrong often enough (15% of benign texts in the
+/// P3.0 spike) that a person decides. Texts up to <c>maxTokens</c> (default 64) are scored whole; longer ones are
+/// cut into sentences and each is scored alone, so the text around an instruction can't dilute it (P3.10). A text too long to read (over 4096 tokens, or not read to its end in 70%
+/// of the check's time limit) gets <c>injection.unscanned</c> and is flagged: an argument waits for a person,
+/// a result taints the run.
 /// </summary>
 public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IGuardrailWarmup
 {
@@ -79,25 +79,18 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
     public const double DefaultThreshold = 0.5;
     public const int DefaultMaxTokens = 64;
 
-    /// <summary>Window size for results: long enough for a paragraph, short enough to score in tens of milliseconds.</summary>
-    public const int DefaultOutputWindow = 256;
-
     public async ValueTask<GuardrailResult> EvaluateAsync(GuardrailInput input, CancellationToken ct)
     {
         var texts = input.Texts().Where(t => t.Text.Trim().Length >= 3).ToList();
         if (texts.Count == 0) return GuardrailResult.Pass;
         var threshold = input.Setting("threshold") is { ValueKind: JsonValueKind.Number } th ? th.GetDouble() : DefaultThreshold;
-        // Results (P3.4) are read in windows; arguments are read whole and, past maxTokens, sentence by sentence.
-        var output = input.Phase == GuardrailPhase.Output;
-        var maxTokens = input.Setting("maxTokens") is { ValueKind: JsonValueKind.Number } mt ? mt.GetInt32() : output ? DefaultOutputWindow : DefaultMaxTokens;
+        var maxTokens = input.Setting("maxTokens") is { ValueKind: JsonValueKind.Number } mt ? mt.GetInt32() : DefaultMaxTokens;
+        var timeout = input.Use.TimeoutMs ?? (input.Phase == GuardrailPhase.Output ? GuardrailProviders.DefaultOutputTimeoutMs : GuardrailProviders.DefaultTimeoutMs);
 
         if (http.BaseAddress is null) throw new InvalidOperationException("Gateway:Guardrails:InjectionUrl is not set.");
-        // The classifier stops reading before this check's own time limit, so a long argument is flagged for a person
-        // rather than refused as a timeout.
-        var request = new ClassifyRequest([.. texts.Select(t => t.Text)], maxTokens,
-            Windows: output ? true : null,
-            Sentences: output ? null : true,
-            BudgetMs: output ? null : (input.Use.TimeoutMs ?? GuardrailProviders.DefaultTimeoutMs) * 7 / 10);
+        // The classifier stops reading before this check's own time limit, so a long text is flagged (an argument waits
+        // for a person, a result taints the run) rather than refused or withheld as a timeout.
+        var request = new ClassifyRequest([.. texts.Select(t => t.Text)], maxTokens, Sentences: true, BudgetMs: timeout * 7 / 10);
         using var resp = await http.PostAsJsonAsync("v1/injection", request, Wire, ct);
         resp.EnsureSuccessStatusCode();
         var body = await resp.Content.ReadFromJsonAsync<ClassifyResponse>(Wire, ct) ?? throw new InvalidOperationException("Empty classifier response.");
@@ -125,9 +118,7 @@ public sealed class InjectionGuardrail(HttpClient http) : IGuardrailProvider, IG
     }
 
     private static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web);
-    private sealed record ClassifyRequest(string[] Texts, int MaxTokens, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? Windows = null,
-        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? Sentences = null,
-        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? BudgetMs = null);
+    private sealed record ClassifyRequest(string[] Texts, int MaxTokens, bool Sentences = true, int? BudgetMs = null);
     private sealed record ClassifyResponse(string Model, List<ClassifyResult> Results);
     private sealed record ClassifyResult(double? Score, int Tokens, bool Partial = false);
 }

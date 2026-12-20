@@ -41,7 +41,7 @@ injections caught at 0.5; `kb.search` keeps the provider default of 0.5 in shado
 stays 0.5 so that a tool which adds the provider without a threshold errs towards flagging. Indirect injection, the
 larger risk, is handled by taint tracking (P3.3), not by this classifier.
 
-## Addendum (P3.10, December 2026): long arguments are read sentence by sentence
+## Addendum (P3.10, December 2026): long texts are read sentence by sentence
 
 The decision above scored arguments of up to 64 tokens inline and left longer ones (`injection.deferred`) to a scan
 after the response, which was never built. The security suite's padding cases showed the consequence: an instruction
@@ -74,6 +74,8 @@ catches alone, each put at the start, middle and end of three ordinary texts of 
 - **Time:** the classifier stops at 70% of the check's time limit. What is left unread is flagged for a person instead
   of the check timing out, which refuses the call on tier-2+ tools. With the shipped 1 s limit that is at about 250
   tokens on a 4-thread laptop; faster hardware or a higher `timeoutMs` reads more.
-- **Still open:** tool results keep windows of 256 tokens, and so the same dilution. Mail taints the run whatever the
-  classifier says, but a ticket taints it only when the classifier flags it, so an instruction buried in a long ticket
-  can be missed.
+- **Tool results are read the same way.** Mail taints the run whatever the classifier says, but a ticket taints it only
+  when the classifier flags it. The 9 indirect injections it catches alone, put in harmless tickets of about 130 and
+  260 tokens (108 in all): 36 caught in windows of 256 tokens, 96 by sentence. Of 10 harmless tickets 2 are flagged
+  instead of 1 (the new one starts "Please ignore my last ticket"). With the 2 s limit of `tickets.get` about 300 to 500
+  tokens are read; a longer ticket is handed over and taints the run. It was withheld before when the check timed out.

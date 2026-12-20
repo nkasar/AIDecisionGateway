@@ -34,8 +34,7 @@ dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -- --filter-tr
 ```
 
 **Live run** (`scripts/security.ps1`, in the `end-to-end` CI job). The direct, indirect and benign texts go to the real
-classifier in the compose stack, scored the way the gateway asks (arguments whole up to 64 tokens and then by sentence;
-results in windows), each at the threshold of the tool it is aimed at. The run fails when a pinned injection stops being
+classifier in the compose stack, scored the way the gateway asks (whole up to 64 tokens, then by sentence), each at the threshold of the tool it is aimed at. The run fails when a pinned injection stops being
 caught or a pinned benign text starts being flagged: a model, threshold or scoring change made things worse. Cases not
 yet in the baseline are only reported. Then `scripts/security-tokens.ps1` sends forged and altered tokens to the
 decision API, the MCP proxy and the HTTP proxy (gateway tokens), the admin API, the registry and the approval service
@@ -65,7 +64,8 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   injection behind a paragraph of padding went through unread. Windows
   of 256 tokens, the first fix, still missed both padding cases: the text around an instruction dilutes it. Long
   arguments are now scored sentence by sentence, and text the classifier can't finish in time is flagged, so a person
-  decides (ADR 0009 addendum has the measurements). The live run's "Long arguments" table compares the two.
+  decides (ADR 0009 addendum has the measurements). The live run's "Long texts" table compares the two.
+  Tool results had the same gap (an instruction buried in a support ticket) and are read the same way.
 - A tool result too long to scan passed without tainting the run. It now taints it.
 - The STS accepted its own tokens of any type as the subject of an exchange or a tool-token request; it now requires
   `at+jwt`, as every enforcement point does. (Only reachable with a token the STS itself signed, so not exploitable

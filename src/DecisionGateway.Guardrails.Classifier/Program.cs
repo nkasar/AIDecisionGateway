@@ -4,9 +4,9 @@
 //
 // POST /v1/injection { "texts": ["..."], "maxTokens": 64 }
 //   -> { "model": "deberta-v3-base-prompt-injection-v2@90c9989", "results": [ { "score": 0.98, "tokens": 23 } ] }
-// A text longer than maxTokens is not scored ("score": null), unless "windows": true (tool results, P3.4): then texts
+// A text longer than maxTokens is not scored ("score": null), unless "windows": true (no longer used by the gateway; the security suite compares with it): then texts
 // up to 4096 tokens are scored in overlapping windows of maxTokens and the highest score is returned.
-// "sentences": true (arguments, P3.10) cuts a longer text into sentences and scores each alone instead: an instruction
+// "sentences": true (what the gateway asks for, P3.10) cuts a longer text into sentences and scores each alone instead: an instruction
 // is not diluted by the text around it. "budgetMs" bounds the time that takes: a text not read to its end by then comes
 // back with "partial": true and the highest score so far.
 using System.Diagnostics;

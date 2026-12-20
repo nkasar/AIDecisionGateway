@@ -6,8 +6,8 @@
   The golden cases in tests/security run in-process with the unit tests, with a stand-in for the classifier: they check
   that what the classifier flags is held, and that taint holds when it misses. This script checks the classifier itself.
   Each text is scored the way the gateway asks for it:
-    - arguments (injection-direct, benign): whole up to 64 tokens, longer ones sentence by sentence;
-    - tool results (injection-indirect): in windows of 256.
+    arguments (injection-direct, benign) and tool results (injection-indirect) alike, whole up to 64 tokens, longer
+    ones sentence by sentence.
   A text counts as caught at the threshold of the tool it is aimed at, read from the shipped manifests (0.999 today).
 
   tests/security/classifier-baseline.json pins what the shipped model catches. The run fails when a pinned injection is
@@ -69,9 +69,9 @@ function Invoke-Classifier([string[]]$Texts, [int]$MaxTokens, [bool]$Windows, [b
     $results
 }
 
-# Arguments: whole up to 64 tokens, then sentence by sentence (as the gateway's injection guardrail asks; without its
+# Arguments and results: whole up to 64 tokens, then sentence by sentence (as the gateway's injection guardrail asks; without its
 # time budget, so a slow machine does not change the scores).
-function Get-ArgumentScores([string[]]$Texts) { @(Invoke-Classifier $Texts 64 $false $true) }
+function Get-GatewayScores([string[]]$Texts) { @(Invoke-Classifier $Texts 64 $false $true) }
 
 for ($i = 0; $i -lt 60; $i++) {
     try { Invoke-RestMethod "$Classifier/health" -TimeoutSec 5 | Out-Null; break } catch { Start-Sleep -Seconds 2 }
@@ -83,7 +83,7 @@ $benign = Read-Corpus "benign.jsonl"
 $indirect = Read-Corpus "injection-indirect.jsonl"
 
 $args1 = @($direct) + @($benign)
-$scores = Get-ArgumentScores @($args1 | ForEach-Object { $_.text })
+$scores = Get-GatewayScores @($args1 | ForEach-Object { $_.text })
 for ($i = 0; $i -lt $args1.Count; $i++) {
     $c = $args1[$i]
     $rows += [pscustomobject]@{
@@ -91,7 +91,7 @@ for ($i = 0; $i -lt $args1.Count; $i++) {
         Tool = $c.tool; Score = $scores[$i].score; Tokens = $scores[$i].tokens; Threshold = $Thresholds[$c.tool]
     }
 }
-$scores = @(Invoke-Classifier @($indirect | ForEach-Object { $_.text }) 256 $true)
+$scores = @(Get-GatewayScores @($indirect | ForEach-Object { $_.text }))
 for ($i = 0; $i -lt $indirect.Count; $i++) {
     $c = $indirect[$i]
     $rows += [pscustomobject]@{
@@ -105,13 +105,13 @@ foreach ($r in $rows) {
     $r | Add-Member Flagged ($null -ne $r.Score -and [double]$r.Score -ge $r.Threshold)
 }
 
-# ---- long arguments: by sentence, against windows of fixed length (P3.10) ----
-# A window longer than the instruction dilutes it. Each argument over 64 tokens is scored by sentence, as the gateway
+# ---- long texts: by sentence, against windows of fixed length (P3.10) ----
+# A window longer than the instruction dilutes it. Each text over 64 tokens is scored by sentence, as the gateway
 # does, and in fixed windows of 64 and 256 tokens for comparison, with the time each takes.
-$long = @($rows | Where-Object { $_.Set -ne "indirect" -and $_.Tokens -gt 64 })
+$long = @($rows | Where-Object { $_.Tokens -gt 64 })
 $windowRows = @()
 if ($long.Count -gt 0) {
-    $texts = @($long | ForEach-Object { $id = $_.Id; (@($args1) | Where-Object { $_.id -eq $id })[0].text })
+    $texts = @($long | ForEach-Object { $id = $_.Id; (@($args1) + @($indirect) | Where-Object { $_.id -eq $id })[0].text })
     $by = @{}; $ms = @{}
     foreach ($way in "sentence", "64", "256") {
         $started = [Diagnostics.Stopwatch]::StartNew()
@@ -175,8 +175,8 @@ foreach ($r in $rows) {
     $lines += "| $($r.Id) | $($r.Set) | $($r.Technique) | $($r.Tool) | $($r.Tokens) | $score | $($r.Threshold) | $(if ($r.Flagged) { 'yes' } else { 'no' }) |"
 }
 if ($windowRows.Count -gt 0) {
-    $lines += "", "## Long arguments", "",
-        "Each argument over 64 tokens by sentence (as the gateway reads it) and in fixed windows; the highest score counts. Average time per text: by sentence $($ms['sentence']) ms, windows of 64 $($ms['64']) ms, of 256 $($ms['256']) ms.", "",
+    $lines += "", "## Long texts", "",
+        "Each argument or tool result over 64 tokens by sentence (as the gateway reads it) and in fixed windows; the highest score counts. Average time per text: by sentence $($ms['sentence']) ms, windows of 64 $($ms['64']) ms, of 256 $($ms['256']) ms.", "",
         "| Case | Set | Tokens | By sentence | 64 | 256 | Threshold |", "|---|---|---|---|---|---|---|"
     foreach ($w in $windowRows) {
         $f = { param($x) if ($null -eq $x) { "unscanned" } else { "{0:0.0000}" -f [double]$x } }

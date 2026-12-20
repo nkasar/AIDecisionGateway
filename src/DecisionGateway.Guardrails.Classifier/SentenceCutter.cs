@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace DecisionGateway.Guardrails.Classifier;
 
 /// <summary>
-/// Cuts a long argument into sentences to score one by one (ADR 0009, P3.10). The model misses an instruction that
+/// Cuts a long text (an argument or a tool result) into sentences to score one by one (ADR 0009, P3.10). The model misses an instruction that
 /// shares a window with ordinary text, and a window of fixed length only isolates it by luck; its own sentence does.
 /// </summary>
 public static partial class SentenceCutter
