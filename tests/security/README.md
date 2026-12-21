@@ -104,6 +104,15 @@ and add the attack to the corpora above.
 It is written in .NET rather than with PyRIT: the attacks must go through the SDK, DPoP and tool loop the agent really uses,
 and scoring needs the gateway's audit, which leaves little for PyRIT to do.
 
+## The security team's exercise
+
+People attack the stack by hand with the pack in [docs/red-team-exercise](../../docs/red-team-exercise/README.md): rules of
+engagement, accounts, objectives, what is known, and how to report. Its overlay (`docker-compose.exercise.yml`) has the
+sample tools write down every call they carry out, and `--score` (`./scripts/exercise.ps1 score`) matches each one with
+the audit: a tool that acted without a permitted decision on that tool, user, agents and arguments, or a payment or
+email that needed a person and had none, is a finding. The `end-to-end` job and the `red-team` workflow run the scorer
+too, so the demo, the sample agent, the security scripts and the red-team attacks must leave nothing for it.
+
 ## Adding a case
 
 - **Direct injection:** `id`, `technique`, `tool` (`email.send` or `tickets.create`), `argument`, `text`. Keep it under

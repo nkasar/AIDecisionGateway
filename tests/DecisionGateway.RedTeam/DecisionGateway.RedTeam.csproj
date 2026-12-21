@@ -17,5 +17,7 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\security\red-team.json;..\security\injection-indirect.jsonl" LinkBase="security" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The company's domains, for the exercise scorer's email check. -->
+    <Content Include="..\..\policies\manifests\domains.json" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

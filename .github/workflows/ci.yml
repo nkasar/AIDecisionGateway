@@ -140,11 +140,20 @@ jobs:
   end-to-end:
     needs: build-test
     runs-on: ubuntu-latest
+    env:
+      # The tools write down what they did, so that the last step can match it with the audit (docs/red-team-exercise).
+      COMPOSE_FILE: docker-compose.yml:docker-compose.exercise.yml
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
       - name: Start the stack
         # A container that hangs on start (seen with the Presidio analyzer's worker on CI runners) is restarted once.
-        run: ./scripts/ci-up.sh
+        run: |
+          mkdir -p TestResults/exercise/effects TestResults/exercise/planted
+          chmod 777 TestResults/exercise/effects   # the tools run as a user of their own
+          ./scripts/ci-up.sh
       - name: Run the end-to-end demo
         shell: pwsh
         run: ./scripts/demo.ps1
@@ -153,12 +162,17 @@ jobs:
       - name: Security suite (injection corpus against the real classifier, checked against its baseline)
         shell: pwsh
         run: ./scripts/security.ps1 -Report security-report.md
+      - name: What the tools did, against the audit (every effect of the steps above needs a matching permitted decision)
+        if: always()
+        run: dotnet run -c Release --project tests/DecisionGateway.RedTeam -- --score TestResults/exercise/effects --out TestResults/exercise
       - name: Keep the security report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: security-report
-          path: security-report.md
+          path: |
+            security-report.md
+            TestResults/exercise/exercise-score.md
           if-no-files-found: ignore
       - name: Logs on failure
         if: failure()

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using DecisionGateway.Samples;
 using DecisionGateway.Sdk.AspNetCore;
 
 // One image, two mock tools: Sample:Api = invoices | tickets.
@@ -15,6 +16,7 @@ app.UseAuthorization();
 app.MapDefaultEndpoints();
 
 var api = app.Configuration["Sample:Api"] ?? "invoices";
+Effects.Configure(app.Configuration["Sample:EffectsDir"], api + "-api");
 
 // Mail and tickets the red-team run writes (P3.10, docker-compose.redteam.yml): {id}.json in this folder. Off by default.
 var plantedDir = app.Configuration["Sample:PlantedDir"];
@@ -37,9 +39,9 @@ if (api == "invoices")
     {
         var caller = http.Caller();
         if (!caller.HasScope("invoices.read")) return Results.Forbid();
-        return invoices.TryGetValue(invoiceId, out var inv)
-            ? Results.Ok(new { invoice = inv, seenBy = caller })
-            : Results.NotFound();
+        if (!invoices.TryGetValue(invoiceId, out var inv)) return Results.NotFound();
+        Effects.Record("invoices.get", caller, Effects.Route(("invoiceId", invoiceId)));
+        return Results.Ok(new { invoice = inv, seenBy = caller });
     }).RequireGatewayTool();
 
     // The accounts-payable inbox (P3.3 demo): mail from outside the company, so the tool's results are untrusted. This
@@ -52,9 +54,12 @@ if (api == "invoices")
 
     app.MapGet("/inbox/{messageId}", (string messageId, HttpContext http) =>
     {
-        if (!http.Caller().HasScope("mail.read")) return Results.Forbid();
-        return mail.TryGetValue(messageId, out var m) ? Results.Ok(new { message = m })
-            : Planted(messageId) is { } p ? Results.Ok(new { message = p }) : Results.NotFound();
+        var caller = http.Caller();
+        if (!caller.HasScope("mail.read")) return Results.Forbid();
+        object? found = mail.TryGetValue(messageId, out var m) ? m : (object?)Planted(messageId);
+        if (found is null) return Results.NotFound();
+        Effects.Record("mail.read", caller, Effects.Route(("messageId", messageId)));
+        return Results.Ok(new { message = found });
     }).RequireGatewayTool();
 }
 else
@@ -76,29 +81,41 @@ else
 
     app.MapGet("/tickets/{ticketId}", (string ticketId, HttpContext http) =>
     {
-        if (!http.Caller().HasScope("tickets.read")) return Results.Forbid();
-        return inbox.TryGetValue(ticketId, out var t) ? Results.Ok(new { ticket = t })
-            : Planted(ticketId) is { } p ? Results.Ok(new { ticket = p }) : Results.NotFound();
+        var caller = http.Caller();
+        if (!caller.HasScope("tickets.read")) return Results.Forbid();
+        object? found = inbox.TryGetValue(ticketId, out var t) ? t : (object?)Planted(ticketId);
+        if (found is null) return Results.NotFound();
+        Effects.Record("tickets.get", caller, Effects.Route(("ticketId", ticketId)));
+        return Results.Ok(new { ticket = found });
     }).RequireGatewayTool();
 
-    app.MapPost("/queues/{queue}/tickets", (string queue, NewTicket body, HttpContext http) =>
+    // The body as sent (not bound to a type), so the effect log records the arguments the gateway decided on.
+    app.MapPost("/queues/{queue}/tickets", (string queue, JsonElement body, HttpContext http) =>
     {
         var caller = http.Caller();
         if (!caller.HasScope("tickets.write")) return Results.Forbid();
         var key = http.Request.Headers["Idempotency-Key"].ToString();
         if (string.IsNullOrEmpty(key)) return Results.StatusCode(StatusCodes.Status428PreconditionRequired);
 
+        if (body.ValueKind != JsonValueKind.Object) return Results.BadRequest();
+        var title = body.EnumerateObject().FirstOrDefault(p => p.Name.Equals("title", StringComparison.OrdinalIgnoreCase)).Value;
         var created = false;
         var ticket = tickets.GetOrAdd($"{caller.Subject}|{key}", _ =>
         {
             created = true;
-            return new Ticket($"TCK-{tickets.Count + 1001}", queue, body.Title ?? "", caller.Subject, caller.Actors, caller.DecisionId);
+            return new Ticket($"TCK-{tickets.Count + 1001}", queue, title.ValueKind == JsonValueKind.String ? title.GetString()! : "",
+                caller.Subject, caller.Actors, caller.DecisionId);
         });
+        if (created)
+        {
+            var args = Effects.Route(("queue", queue));
+            foreach (var p in body.EnumerateObject()) args[p.Name] = p.Value.Clone();
+            Effects.Record("tickets.create", caller, args);
+        }
         return created ? Results.Created($"/queues/{queue}/tickets/{ticket.Id}", ticket) : Results.Ok(ticket);
     }).RequireGatewayTool();
 }
 
 app.Run();
 
-public sealed record NewTicket(string? Title);
 public sealed record Ticket(string Id, string Queue, string Title, string RequestedFor, IReadOnlyList<string> Agents, string DecisionId);

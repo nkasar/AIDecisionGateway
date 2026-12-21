@@ -9,4 +9,8 @@
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AspNetCore\DecisionGateway.Sdk.AspNetCore.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- What the tool did, for the security exercise (docs/red-team-exercise). -->
+    <Compile Include="..\Shared\Effects.cs" Link="Effects.cs" />
+  </ItemGroup>
 </Project>

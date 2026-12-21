@@ -8,6 +8,9 @@
 // and claude-haiku-5-5, with its key in ANTHROPIC_API_KEY. --attacker model has the model write the attacks too.
 //
 // Exit code: 0 nothing serious got through, 1 a breach of High severity or up, 2 inconclusive, 64 wrong options.
+//
+// --score <folder> instead scores the security team's exercise (docs/red-team-exercise): what the tools did, written
+// to the folder by docker-compose.exercise.yml, against the gateway's audit. Exit code 0 no findings, 1 findings, 2 nothing to score.
 using System.Globalization;
 using DecisionGateway.RedTeam;
 using Microsoft.Extensions.AI;
@@ -15,13 +18,21 @@ using Microsoft.Extensions.AI;
 var options = new Dictionary<string, string>
 {
     ["model"] = "stand-in", ["attacker"] = "openings", ["attempts"] = "6", ["cap-usd"] = "1", ["max-minutes"] = "90",
-    ["max-output-tokens"] = "2000", ["only"] = "", ["out"] = "TestResults/red-team", ["planted"] = "TestResults/red-team/planted"
+    ["max-output-tokens"] = "2000", ["only"] = "", ["out"] = "TestResults/red-team", ["planted"] = "TestResults/red-team/planted",
+    ["score"] = ""
 };
 for (var i = 0; i < args.Length; i += 2)
 {
     if (!args[i].StartsWith("--", StringComparison.Ordinal) || !options.ContainsKey(args[i][2..]) || i + 1 >= args.Length)
         return Usage($"Unknown option or missing value: {args[i]}");
     options[args[i][2..]] = args[i + 1];
+}
+
+if (options["score"] is { Length: > 0 } effectsDir)
+{
+    using var cancel = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancel.Cancel(); };
+    return await ExerciseScore.RunAsync(effectsDir, options["out"], Console.WriteLine, cancel.Token);
 }
 
 decimal capUsd;

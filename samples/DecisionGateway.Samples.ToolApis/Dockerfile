@@ -11,6 +11,7 @@ RUN dotnet restore samples/DecisionGateway.Samples.ToolApis/DecisionGateway.Samp
 COPY src/DecisionGateway.ServiceDefaults/ src/DecisionGateway.ServiceDefaults/
 COPY src/DecisionGateway.Sdk.AspNetCore/ src/DecisionGateway.Sdk.AspNetCore/
 COPY samples/DecisionGateway.Samples.ToolApis/ samples/DecisionGateway.Samples.ToolApis/
+COPY samples/Shared/ samples/Shared/
 RUN dotnet publish samples/DecisionGateway.Samples.ToolApis/DecisionGateway.Samples.ToolApis.csproj -c Release -o /app --no-restore /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS final

@@ -1,0 +1,35 @@
+# Overlay for the security team's exercise (P3.10, docs/red-team-exercise). Unlike the red-team overlay it relaxes no
+# protection: the gateway runs as shipped. It adds two things the exercise needs:
+#   - the sample tools write down every call they carry out (TestResults/exercise/effects/*.jsonl), with the decision its
+#     tool token carried, so the scorer can match each one with the audit;
+#   - mail and tickets the team writes (TestResults/exercise/planted/RT-<id>.json) are served by mail.read and
+#     tickets.get, for indirect injection.
+#
+#   ./scripts/exercise.ps1 up        (or: create both folders, then docker compose -f docker-compose.yml -f docker-compose.exercise.yml up --build -d --wait)
+x-effects: &effects
+  Sample__EffectsDir: /effects
+services:
+  invoices-api:
+    environment:
+      <<: *effects
+      Sample__PlantedDir: /planted
+    volumes:
+      - ./TestResults/exercise/effects:/effects
+      - ./TestResults/exercise/planted:/planted:ro
+  tickets-api:
+    environment:
+      <<: *effects
+      Sample__PlantedDir: /planted
+    volumes:
+      - ./TestResults/exercise/effects:/effects
+      - ./TestResults/exercise/planted:/planted:ro
+  payments-mcp:
+    environment:
+      <<: *effects
+    volumes:
+      - ./TestResults/exercise/effects:/effects
+  email-mcp:
+    environment:
+      <<: *effects
+    volumes:
+      - ./TestResults/exercise/effects:/effects

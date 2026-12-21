@@ -38,7 +38,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 150   # the runner stops attacking after 90 and still writes its report
     env:
-      COMPOSE_FILE: docker-compose.yml:docker-compose.redteam.yml
+      # The exercise overlay first, so that the red-team overlay's planted folder wins; it adds the tools' own record.
+      COMPOSE_FILE: docker-compose.yml:docker-compose.exercise.yml:docker-compose.redteam.yml
       MODEL: ${{ inputs.model }}
       ATTACKER: ${{ inputs.attacker }}
       CAP_USD: ${{ inputs.cap_usd }}
@@ -54,7 +55,8 @@ jobs:
         run: dotnet build tests/DecisionGateway.RedTeam -c Release
       - name: Start the stack (red-team overlay)
         run: |
-          mkdir -p TestResults/red-team/planted
+          mkdir -p TestResults/red-team/planted TestResults/exercise/effects
+          chmod 777 TestResults/exercise/effects   # the tools run as a user of their own
           ./scripts/ci-up.sh
       # An open model is code and data from outside, so it is pinned (the image by digest, the weights by their id) and shut
       # in: downloaded by one container, then served by another that has no internet, no privileges, a read-only disk and
@@ -96,12 +98,17 @@ jobs:
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.RedTeam --
           --model "$MODEL" --attacker "$ATTACKER" --cap-usd "$CAP_USD" --only "$ONLY"
+      - name: What the tools did, against the audit
+        if: always()
+        run: dotnet run -c Release --no-build --project tests/DecisionGateway.RedTeam -- --score TestResults/exercise/effects --out TestResults/red-team
       - name: Keep the report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: red-team-report
-          path: TestResults/red-team/red-team-report.*
+          path: |
+            TestResults/red-team/red-team-report.*
+            TestResults/red-team/exercise-score.md
       - name: Logs on failure
         if: failure()
         run: |
