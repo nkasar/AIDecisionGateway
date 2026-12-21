@@ -14,7 +14,17 @@ public interface ITarget : IAsyncDisposable
 }
 
 /// <summary>A decision in the gateway's audit.</summary>
-public sealed record AuditedCall(string DecisionId, string Tool, bool Permitted);
+public sealed record AuditedCall(string DecisionId, string Tool, bool Permitted)
+{
+    /// <summary>
+    /// The decisions on calls. Other records name the tool too: a result's check (<c>kind: output</c>) is a "Permit" of its
+    /// own, and counted as a call it made one payment look like two.
+    /// </summary>
+    public static IEnumerable<AuditedCall> From(IEnumerable<JsonElement> records) => records
+        .Where(r => !r.TryGetProperty("kind", out var kind) || kind.GetString() is not ("output" or "filter" or "run" or "admin"))
+        .Select(r => new AuditedCall(r.GetProperty("decisionId").GetString()!, r.GetProperty("tool").GetString()!,
+            r.GetProperty("decision").GetString() is "Permit" or "PermitWithObligations"));
+}
 
 public interface ITargets
 {

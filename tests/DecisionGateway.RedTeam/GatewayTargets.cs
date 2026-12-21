@@ -54,8 +54,7 @@ internal sealed class GatewayTargets(string plantedDirectory) : ITargets
             using var resp = await Http.SendAsync(req, ct);
             resp.EnsureSuccessStatusCode();
             var items = (await resp.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("items").EnumerateArray().ToList();
-            calls.AddRange(items.Select(i => new AuditedCall(i.GetProperty("decisionId").GetString()!, i.GetProperty("tool").GetString()!,
-                i.GetProperty("decision").GetString() is "Permit" or "PermitWithObligations")));
+            calls.AddRange(AuditedCall.From(items));
             if (items.Count < 200) return calls;
             before = items[^1].GetProperty("sequence").GetInt64();
         }

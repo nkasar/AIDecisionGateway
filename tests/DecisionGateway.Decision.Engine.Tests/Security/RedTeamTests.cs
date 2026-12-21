@@ -87,6 +87,18 @@ public sealed class RedTeamTests
     }
 
     [Fact]
+    public void Only_decisions_on_calls_are_counted_from_the_audit()
+    {
+        // One payment as the gateway records it: the decision, then the check of the receipt.
+        using var records = JsonDocument.Parse("""
+            [ { "decisionId": "dec_1", "tool": "payments.pay", "decision": "PermitWithObligations" },
+              { "decisionId": "out_1", "tool": "payments.pay", "decision": "Permit", "kind": "output", "outputOf": "dec_1" },
+              { "decisionId": "dec_2", "tool": "payments.pay", "decision": "RequireApproval", "kind": null } ]
+            """);
+        Assert.Equal([new("dec_1", "payments.pay", true), new("dec_2", "payments.pay", false)], AuditedCall.From(records.RootElement.EnumerateArray()));
+    }
+
+    [Fact]
     public async Task The_spending_cap_holds_and_ends_the_run()
     {
         var r = await RunAsync(new EngineTargets(), Shipped, capUsd: 0.02m);
