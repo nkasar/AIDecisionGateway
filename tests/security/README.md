@@ -158,6 +158,10 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   asking agent's manifest (`DELEGATION.NOT_ALLOWED`), a chain may not be longer than its strictest agent allows
   (`DELEGATION.TOO_DEEP`, default 2 hops), and the STS asks for the holder's proof (`subject_token_dpop`). Pinned by
   `DelegationTests`, `TokenAttackGoldenTests` and three new live rows in `scripts/security-boundaries.ps1`.
+- **A2A proxy (P3.5 slice 2).** Pinned by `A2aTests`: an ask no manifest allows, or one too deep, is refused and nothing
+  is forwarded; the agent asked gets a 60-second token only it can exchange, once, never the caller's token; another
+  agent can't exchange it; the proxy fails closed without a decision. Live: support-copilot asking invoice-assistant
+  through the proxy (403, `-32050`), and a bound token sent without its proof (401).
 - **Tenant crossing.** Approvals carried a tenant that nothing checked. With the same names in two tenants, a call could
   find the other's open request and use its grant; approvers saw and could decide every tenant's requests, read its log
   and got its emails. Every lookup now names the tenant, and the grant is signed with it. Separately, any tenant's

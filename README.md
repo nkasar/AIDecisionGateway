@@ -187,6 +187,27 @@ Agents point any MCP client at `http://localhost:5400/mcp` with their gateway to
 - **`tools/call`** runs the same cycle as the HTTP proxy: decision, obligations (side-effecting tools need an `Idempotency-Key` HTTP header), a 60-second token for that server's audience, then the upstream call. Refusals come back as tool results with `isError: true` and the reason codes, so the agent's model can read them. The result's `_meta` carries `io.decisiongateway/decisionId`.
 - The proxy reads upstream catalogues with an STS **discovery token** (`client_credentials` + `audience`, scope `mcp.discover`, no user, no decision). Upstream servers accept it on the MCP endpoint, but refuse tool calls without a `decision_id` (`RequireGatewayToolTransport()` + `HttpContext.TryCaller()` in the SDK).
 
+## Agent to agent (A2A, P3.5)
+
+One agent asks another to act for it through the **A2A proxy** (`src/DecisionGateway.A2aProxy`, port 5450): an A2A
+JSON-RPC `message/send` to `/a2a/{agent}`, with the caller's gateway token and DPoP proof, as at the other proxies.
+
+1. The proxy checks the token and proof, then asks the decision service (`POST /v1/a2a/decisions`, enforcement points
+   only) whether the caller may ask that agent. The chain grows by the agent asked and must hold: every agent
+   registered, approved and not stopped, the caller's token not revoked, a delegated agent asked only for a user, no
+   more hops than the strictest `maxDelegationDepth`, and each hop allowed by the asking agent's manifest
+   (`delegatesTo`, OpenFGA `can_delegate_to`). One audit record, kind `delegation`, resource `agent:<asked>`.
+2. Refused: HTTP 403 with JSON-RPC error `-32050` and the reasons; nothing is forwarded. The decision service or STS
+   down: 503 (`-32052`), nothing is forwarded.
+3. Permitted: the STS mints a token only the agent asked can use (audience `a2a:<agent>`, 60 s, the decision's id,
+   `act = [asked, ...caller]`), and the message goes to the agent's endpoint with it. The caller's token and proof never
+   leave the proxy.
+4. The agent asked exchanges that token at the STS, once, for its own gateway token, bound to its own key, in the new
+   chain and with only the scopes both hold. Every tool call it then makes is decided as usual, with the user's rights.
+
+Only `message/send` for now (`message/stream` gets `-32004`). The agents the proxy can reach are configuration
+(`A2aProxy__Agents__<id>: <url>`) until registered, pinned agent cards arrive (P3.5 slice 3).
+
 ## Building an agent (.NET SDK)
 
 Four packages for agent code; the agent never holds a tool credential:
@@ -1017,6 +1038,7 @@ src/
   DecisionGateway.Enforcement.Core enforcement point library: decision/tool-token clients, obligations, outcome mapping
   DecisionGateway.Proxy            YARP gateway proxy for HTTP tools                + Dockerfile
   DecisionGateway.McpProxy         MCP gateway proxy: filtered tools/list, pinning, enforced tools/call + Dockerfile
+  DecisionGateway.A2aProxy         A2A gateway proxy: decided message/send, a token only the agent asked can use + Dockerfile
   DecisionGateway.Sdk              for agents: gateway tokens, PDP client, proxy HTTP handler, MCP connection, refusals
   DecisionGateway.Sdk.ExtensionsAI for agents on Microsoft.Extensions.AI: UseDecisionGateway()
   DecisionGateway.Sdk.SemanticKernel for agents on Semantic Kernel: function invocation filter

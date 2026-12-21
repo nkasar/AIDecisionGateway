@@ -81,6 +81,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DecisionGateway.Samples.Moc
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DecisionGateway.RedTeam", "tests\DecisionGateway.RedTeam\DecisionGateway.RedTeam.csproj", "{C7C71222-1F86-4719-B535-C28DD4CAA0FA}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DecisionGateway.A2aProxy", "src\DecisionGateway.A2aProxy\DecisionGateway.A2aProxy.csproj", "{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -511,6 +513,18 @@ Global
 		{C7C71222-1F86-4719-B535-C28DD4CAA0FA}.Release|x64.Build.0 = Release|Any CPU
 		{C7C71222-1F86-4719-B535-C28DD4CAA0FA}.Release|x86.ActiveCfg = Release|Any CPU
 		{C7C71222-1F86-4719-B535-C28DD4CAA0FA}.Release|x86.Build.0 = Release|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Debug|x64.Build.0 = Debug|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Debug|x86.Build.0 = Debug|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Release|Any CPU.Build.0 = Release|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Release|x64.ActiveCfg = Release|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Release|x64.Build.0 = Release|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Release|x86.ActiveCfg = Release|Any CPU
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -551,5 +565,6 @@ Global
 		{F8E12689-DE33-492D-BFEF-3B86CAD17235} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{2F5BB047-9FBA-4586-A408-F14031AA8B8A} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
 		{C7C71222-1F86-4719-B535-C28DD4CAA0FA} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{5EEF620B-35E2-4347-B8E0-4E1DE5B08503} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

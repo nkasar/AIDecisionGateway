@@ -43,10 +43,15 @@ public sealed partial class TokenService
     private readonly IRegistry? _registry;
     private readonly IRegistryChangeFeed? _feed;
     private readonly Counter<long>? _refusals;
+    private readonly IDpopReplayCache _used;
+
+    /// <summary>The audience prefix of a token the A2A proxy gets for the agent asked (P3.5): <c>a2a:support-copilot</c>.</summary>
+    public const string A2aAudiencePrefix = "a2a:";
 
     public TokenService(IOptions<StsOptions> options, SigningKeyStore keys, TimeProvider clock, ExternalIssuers? external = null,
-                        IRegistry? registry = null, IRegistryChangeFeed? feed = null, IMeterFactory? meters = null)
+                        IRegistry? registry = null, IRegistryChangeFeed? feed = null, IMeterFactory? meters = null, IDpopReplayCache? used = null)
     {
+        _used = used ?? new InMemoryDpopReplayCache(clock);
         _options = options.Value;
         _keys = keys;
         _clock = clock;
@@ -198,8 +203,10 @@ public sealed partial class TokenService
     {
         if (!actor.GrantTypes.Contains("token-exchange"))
             throw new TokenError("unauthorized_client", "Client may not use token exchange.");
-        var subject = await ValidateSubjectAsync(subjectToken, subjectTokenType);
         var actorSub = $"agent:{AgentIdOf(actor) ?? actor.ClientId}";
+        // P3.5: a token the A2A proxy got for this agent, after the decision service allowed the delegation.
+        var subject = IsA2aToken(subjectToken, actorSub) ? await ValidateA2aAsync(subjectToken!, subjectTokenType, actorSub)
+            : await ValidateSubjectAsync(subjectToken, subjectTokenType);
         if (subject.Jkt is { } held && held != dpopThumbprint)
         {
             if (subjectProof is null)
@@ -216,7 +223,8 @@ public sealed partial class TokenService
         var scope = Narrow(requestedScope, actor.Scopes.Intersect(subject.Scopes).ToList());
         // The agent's name, which tenants may share; the client id is unique across tenants.
         var act = new Dictionary<string, object> { ["sub"] = actorSub };
-        if (subject.Act is { } previousAct)
+        if (subject.A2a) act = subject.Act!.Value.Deserialize<Dictionary<string, object>>()!;   // already [this agent, ...]
+        else if (subject.Act is { } previousAct)
         {
             // P3.10: no longer than the decision service reads; it refuses a longer chain.
             if (DepthOf(previousAct) >= GatewayPrincipal.MaxActors)
@@ -234,6 +242,7 @@ public sealed partial class TokenService
             ["task_id"] = string.IsNullOrWhiteSpace(taskId) ? "task_" + Guid.CreateVersion7().ToString("N")[..12] : taskId
         };
         if (subject.Groups.Count > 0) claims["groups"] = subject.Groups.ToArray();
+        if (subject.A2a && subject.TaskId is { } a2aTask) claims["task_id"] = a2aTask;   // the caller's task goes on
         // How and when the user signed in travels with every delegated token, so the PDP can ask for step-up (RFC 9470).
         if (subject.Acr is not null) claims["acr"] = subject.Acr;
         if (subject.AuthTime is { } at) claims["auth_time"] = at;
@@ -286,8 +295,84 @@ public sealed partial class TokenService
 
     /// <summary>A validated user token: Acr is the gateway's sign-in level (pwd or mfa), AuthTime when, in Unix seconds.</summary>
     /// <param name="Jkt">The key a token from this STS is bound to (<c>cnf.jkt</c>), if any.</param>
+    /// <param name="A2a">An A2A token (P3.5): its <paramref name="Act"/> already names the exchanging agent first.</param>
     private sealed record Subject(string Sub, IReadOnlyList<string> Scopes, IReadOnlyList<string> Groups, string Tenant, JsonElement? Act,
-                                  string? Acr = null, long? AuthTime = null, string? Jkt = null);
+                                  string? Acr = null, long? AuthTime = null, string? Jkt = null, bool A2a = false, string? TaskId = null);
+
+    /// <summary>
+    /// RFC 8693 with an <c>a2a:</c> audience (P3.5): the A2A proxy, holding the calling agent's gateway token and the decision
+    /// that lets it ask <c>agent</c>, gets a short-lived token only that agent can exchange, once, with
+    /// <c>act = [agent, ...the caller's chain]</c>. The asked agent never sees the caller's token.
+    /// </summary>
+    public async Task<TokenResult> A2aTokenAsync(StsClient pep, string? subjectToken, string? subjectTokenType, string? audience, string? decisionId)
+    {
+        if (!pep.GrantTypes.Contains("a2a-token"))
+            throw new TokenError("unauthorized_client", "Client may not mint A2A tokens.");
+        if (audience is null || !audience.StartsWith(A2aAudiencePrefix, StringComparison.Ordinal) || !AgentIdPattern().IsMatch(audience[A2aAudiencePrefix.Length..]))
+            throw new TokenError("invalid_target", $"audience must be {A2aAudiencePrefix}<agent id>.");
+        if (string.IsNullOrWhiteSpace(decisionId) || !DecisionIdPattern().IsMatch(decisionId))
+            throw new TokenError("invalid_request", "decision_id is required.");
+        if (subjectTokenType != AccessTokenType || string.IsNullOrEmpty(subjectToken))
+            throw new TokenError("invalid_request", "subject_token of type access_token is required.");
+
+        var validation = await _handler.ValidateTokenAsync(subjectToken, OwnParameters([_options.GatewayAudience]));
+        if (!validation.IsValid) throw new TokenError("invalid_grant", "subject_token is invalid or expired.");
+        var gw = (JsonWebToken)validation.SecurityToken;
+
+        var asked = new Dictionary<string, object> { ["sub"] = $"agent:{audience[A2aAudiencePrefix.Length..]}" };
+        if (gw.TryGetPayloadValue<JsonElement>("act", out var act))
+        {
+            if (DepthOf(act) >= GatewayPrincipal.MaxActors)
+                throw new TokenError("invalid_grant", $"The delegation chain already has {GatewayPrincipal.MaxActors} agents.");
+            asked["act"] = act;
+        }
+        else if (!gw.Subject.StartsWith("agent:", StringComparison.Ordinal))
+            throw new TokenError("invalid_grant", "The subject token names no agent.");
+        // An autonomous caller (sub agent:a, no act) stays the subject: the chain reads [asked agent, agent:a].
+
+        var scope = string.Join(' ', ScopesOf(gw));
+        var claims = new Dictionary<string, object>
+        {
+            ["sub"] = gw.Subject,
+            ["act"] = asked,
+            ["client_id"] = pep.ClientId,
+            ["scope"] = scope,
+            ["decision_id"] = decisionId,
+            ["tid"] = gw.TryGetPayloadValue<string>("tid", out var tid) ? tid : _options.Tenant
+        };
+        if (gw.TryGetPayloadValue<string>("task_id", out var task)) claims["task_id"] = task;
+        if (gw.TryGetPayloadValue<JsonElement>("groups", out var groups)) claims["groups"] = groups;
+        if (gw.TryGetPayloadValue<string>("acr", out var acr)) claims["acr"] = acr;
+        if (gw.TryGetPayloadValue<long>("auth_time", out var authTime)) claims["auth_time"] = authTime;
+        return Issue(claims, audience, scope, TimeSpan.FromSeconds(_options.ToolTokenLifetimeSeconds));
+    }
+
+    private bool IsA2aToken(string? token, string actorSub)
+    {
+        if (string.IsNullOrEmpty(token)) return false;
+        try { return _handler.ReadJsonWebToken(token).Audiences.Contains(A2aAudiencePrefix + actorSub["agent:".Length..]); }
+        catch (ArgumentException) { return false; }
+    }
+
+    /// <summary>An A2A token for <paramref name="actorSub"/>: genuine, for it, naming it first in the chain, and used once.</summary>
+    private async Task<Subject> ValidateA2aAsync(string token, string? tokenType, string actorSub)
+    {
+        if (tokenType is not (AccessTokenType or JwtTokenType))
+            throw new TokenError("invalid_request", "subject_token of type access_token is required.");
+        var result = await _handler.ValidateTokenAsync(token, OwnParameters([A2aAudiencePrefix + actorSub["agent:".Length..]]));
+        if (!result.IsValid) throw new TokenError("invalid_grant", "subject_token is invalid or expired.");
+        var jwt = (JsonWebToken)result.SecurityToken;
+        if (!jwt.TryGetPayloadValue<JsonElement>("act", out var act) || act.ValueKind != JsonValueKind.Object
+            || !act.TryGetProperty("sub", out var first) || first.GetString() != actorSub)
+            throw new TokenError("invalid_grant", "The A2A token was not made for this agent.");
+        if (!jwt.TryGetPayloadValue<string>("jti", out var jti) || !_used.TryUse("a2a:" + jti, new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero) + TimeSpan.FromSeconds(30)))
+            throw new TokenError("invalid_grant", "This A2A token was already exchanged.");
+        return new Subject(jwt.Subject, ScopesOf(jwt), StringsOf(jwt, "groups"),
+            jwt.TryGetPayloadValue<string>("tid", out var t) ? t : _options.Tenant, act,
+            jwt.TryGetPayloadValue<string>("acr", out var acr) && acr is AuthStrength.Mfa or AuthStrength.Password ? acr : null,
+            jwt.TryGetPayloadValue<long>("auth_time", out var at) ? at : null,
+            A2a: true, TaskId: jwt.TryGetPayloadValue<string>("task_id", out var task) ? task : null);
+    }
 
     private async Task<Subject> ValidateSubjectAsync(string? token, string? tokenType)
     {
@@ -433,4 +518,7 @@ public sealed partial class TokenService
 
     [GeneratedRegex(@"^[A-Za-z0-9_\-]{1,64}$")]
     private static partial Regex DecisionIdPattern();
+
+    [GeneratedRegex("^[a-z][a-z0-9-]{1,62}$")]
+    private static partial Regex AgentIdPattern();
 }

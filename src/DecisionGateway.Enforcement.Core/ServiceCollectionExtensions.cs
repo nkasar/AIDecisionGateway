@@ -16,6 +16,7 @@ public static class ServiceCollectionExtensions
         services.AddHttpClient<OutputCheckClient>();
         services.AddTransient<OutputEnforcer>();
         services.AddHttpClient<ToolTokenClient>();
+        services.AddHttpClient<A2aClient>();   // P3.5
         services.AddMetrics();
         services.AddSingleton<EnforcementMetrics>();
         services.AddDpopReplayCache(configuration);

@@ -472,6 +472,33 @@ services:
       - email-mcp
     restart: unless-stopped
 
+  # P3.5: the enforcement point for one agent asking another (A2A JSON-RPC message/send at /a2a/{agent}). The agents it
+  # can reach are listed as A2aProxy__Agents__<id>: <url>; the demo agents come with P3.5 slice 5.
+  a2a-proxy:
+    build:
+      context: .
+      dockerfile: src/DecisionGateway.A2aProxy/Dockerfile
+    image: decision-gateway/a2a-proxy:dev
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: gateway-a2a-proxy
+      ASPNETCORE_ENVIRONMENT: Development
+      Gateway__Auth__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+      Gateway__Auth__RequireHttpsMetadata: "false"
+      Gateway__Enforcement__PdpUrl: http://pdp:8080
+      Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
+      Gateway__Enforcement__ClientId: gateway-a2a-proxy
+      Gateway__Enforcement__ClientSecret: dev-only-gateway-a2a-proxy-secret   # throwaway test value
+      # No manifest lets an agent ask invoice-assistant, so the security suite's attempt is refused before this is used.
+      A2aProxy__Agents__invoice-assistant: http://invoices-api:8080/a2a
+    networks: [ default, tools ]
+    ports:
+      - "5450:8080"   # agents send to http://localhost:5450/a2a/{agent}
+    depends_on:
+      - pdp
+      - sts
+    restart: unless-stopped
+
   payments-mcp:
     build:
       context: .

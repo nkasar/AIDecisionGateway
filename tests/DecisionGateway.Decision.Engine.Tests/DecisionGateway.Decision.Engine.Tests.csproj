@@ -22,6 +22,7 @@
     <ProjectReference Include="..\..\src\DecisionGateway.Proxy\DecisionGateway.Proxy.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AspNetCore\DecisionGateway.Sdk.AspNetCore.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.McpProxy\DecisionGateway.McpProxy.csproj" />
+    <ProjectReference Include="..\..\src\DecisionGateway.A2aProxy\DecisionGateway.A2aProxy.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.ExtensionsAI\DecisionGateway.Sdk.ExtensionsAI.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.SemanticKernel\DecisionGateway.Sdk.SemanticKernel.csproj" />
     <ProjectReference Include="..\..\src\DecisionGateway.Sdk.AgentFramework\DecisionGateway.Sdk.AgentFramework.csproj" />

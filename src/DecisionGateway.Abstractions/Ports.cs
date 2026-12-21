@@ -159,9 +159,12 @@ public static class AuditKinds
 
     /// <summary>Objects filtered for an agent (P3.8, RAG): which of them the user and every agent in the chain may see.</summary>
     public const string Filter = "filter";
+
+    /// <summary>One agent asking another to act for it, through the A2A proxy (P3.5); the resource names the agent asked.</summary>
+    public const string Delegation = "delegation";
     /// <summary>The <see cref="AuditRecord.Tool"/> of kill-switch actions.</summary>
     public const string KillSwitchTool = "gateway.killswitch", PolicyTool = "gateway.policy", ConsentTool = "gateway.consent", RunTool = "gateway.run",
-        RiskTool = "gateway.risk", FilterTool = "gateway.filter";
+        RiskTool = "gateway.risk", FilterTool = "gateway.filter", DelegationTool = "gateway.a2a";
 
     /// <summary>The agent a record is about: the current actor, or the subject of an autonomous agent's call.</summary>
     public static string? AgentOf(AuditRecord r) =>

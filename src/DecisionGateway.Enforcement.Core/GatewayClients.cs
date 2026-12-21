@@ -214,3 +214,64 @@ public sealed class ToolTokenClient(HttpClient http, IOptions<EnforcementOptions
         catch (HttpRequestException ex) { throw new GatewayUnavailableException("STS unreachable.", ex); }
     }
 }
+
+/// <summary>What the decision service answers the A2A proxy (P3.5): see <c>A2aGate</c>.</summary>
+public sealed record A2aDecision(string DecisionId, DecisionOutcome Decision, string Agent, IReadOnlyList<string> Chain, IReadOnlyList<Reason> Reasons);
+
+/// <summary>
+/// The A2A proxy's calls (P3.5): the decision whether the calling agent may ask another, and, when it may, a token only
+/// the asked agent can exchange, once, for its own gateway token with <c>act = [asked, ...caller]</c>.
+/// </summary>
+public sealed class A2aClient(HttpClient http, PepTokenProvider pep, IOptions<EnforcementOptions> options, ILogger<A2aClient> logger)
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    public async Task<A2aDecision> DecideAsync(string agentToken, string agent, string method, string messageHash, string? runId, CancellationToken ct)
+    {
+        using var msg = new HttpRequestMessage(HttpMethod.Post, $"{options.Value.PdpUrl.TrimEnd('/')}/v1/a2a/decisions")
+        {
+            Content = JsonContent.Create(new { agent, method, messageHash, runId }, options: Json)
+        };
+        msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentToken);
+        msg.Headers.TryAddWithoutValidation("X-Pep-Authorization", "Bearer " + await pep.GetAsync(ct));
+        try
+        {
+            using var resp = await http.SendAsync(msg, ct);
+            if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                if ((await resp.Content.ReadAsStringAsync(ct)) is var body && (body.Contains("invalid_pep_token") || body.Contains("pep_required")))
+                    throw new GatewayUnavailableException("Decision service refused this enforcement point's token.");
+                throw new AgentUnauthorizedException();
+            }
+            if (!resp.IsSuccessStatusCode) throw new GatewayUnavailableException($"Decision service returned {(int)resp.StatusCode}.");
+            return (await resp.Content.ReadFromJsonAsync<A2aDecision>(Json, ct)) ?? throw new GatewayUnavailableException("Empty decision.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Decision service call failed");
+            throw new GatewayUnavailableException("Decision service unreachable.", ex);
+        }
+    }
+
+    /// <summary>The token for <paramref name="agent"/>, bound to the decision that allowed it (audience <c>a2a:agent</c>, 60 s).</summary>
+    public async Task<string> TokenForAsync(string gatewayToken, string agent, string decisionId, CancellationToken ct)
+    {
+        var o = options.Value;
+        var form = new Dictionary<string, string>
+        {
+            ["grant_type"] = "urn:ietf:params:oauth:grant-type:token-exchange",
+            ["client_id"] = o.ClientId, ["client_secret"] = o.ClientSecret,
+            ["subject_token"] = gatewayToken,
+            ["subject_token_type"] = "urn:ietf:params:oauth:token-type:access_token",
+            ["audience"] = "a2a:" + agent, ["decision_id"] = decisionId
+        };
+        try
+        {
+            using var resp = await http.PostAsync(o.StsTokenUrl, new FormUrlEncodedContent(form), ct);
+            if (!resp.IsSuccessStatusCode)
+                throw new GatewayUnavailableException($"STS refused the A2A token ({(int)resp.StatusCode}).");
+            return (await resp.Content.ReadFromJsonAsync<TokenResponse>(ct))!.access_token;
+        }
+        catch (HttpRequestException ex) { throw new GatewayUnavailableException("STS unreachable.", ex); }
+    }
+}

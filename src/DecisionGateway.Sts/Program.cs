@@ -62,6 +62,8 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens, IDpop
         var result = form["grant_type"].ToString() switch
         {
             "client_credentials" => tokens.ClientCredentials(client, form["scope"], form["audience"], jkt),
+            TokenService.TokenExchangeGrant when form["audience"].ToString().StartsWith(TokenService.A2aAudiencePrefix, StringComparison.Ordinal) =>
+                await tokens.A2aTokenAsync(client, form["subject_token"], form["subject_token_type"], form["audience"], form["decision_id"]),
             TokenService.TokenExchangeGrant when !string.IsNullOrEmpty(form["audience"]) =>
                 await tokens.ToolTokenAsync(client, form["subject_token"], form["subject_token_type"], form["audience"], form["scope"],
                     form["decision_id"], int.TryParse(form["ttl"], out var ttl) ? ttl : null),

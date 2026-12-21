@@ -170,6 +170,21 @@ app.MapPost("/v1/filter", async (DecisionGateway.Decision.Engine.FilterRequest r
         : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
 }).RequireAuthorization("agent").WithName("Filter");
 
+// A2A (P3.5): may the calling agent ask another to act for it? Only the A2A proxy asks (X-Pep-Authorization), with the
+// caller's token; audited as one decision (kind delegation), whose id the token for the asked agent carries.
+app.MapPost("/v1/a2a/decisions", async (DecisionGateway.Decision.Engine.A2aDecisionRequest request, HttpContext http,
+    DecisionGateway.Decision.Engine.A2aGate gate, CancellationToken ct) =>
+{
+    var (pepOk, pep) = await PepAuth.ResolveAsync(http);
+    if (!pepOk) return PepAuth.Rejected();
+    if (pep is null)
+        return Results.Json(new { error = "pep_required", error_description = $"Only an enforcement point may ask: send {PepAuth.Header}." }, statusCode: 403);
+    var outcome = await gate.DecideAsync(PrincipalFactory.FromClaims(http.User)!, request, pep, ct);
+    return outcome.Response is { } response
+        ? Results.Ok(response)
+        : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
+}).RequireAuthorization("agent").WithName("DecideDelegation");
+
 // Several tool calls planned by one agent turn, decided together (results in request order).
 app.MapPost("/v1/decisions:batch", async (BatchDecisionRequest batch, HttpContext http, IDecisionEngine engine, CancellationToken ct) =>
 {

@@ -20,6 +20,7 @@ param(
     [string]$Proxy = "http://localhost:5300",
     [string]$McpProxy = "http://localhost:5400",
     [string]$Approvals = "http://localhost:5700",
+    [string]$A2aProxy = "http://localhost:5450",
     [string]$Keycloak = "http://localhost:8081/realms/gateway"
 )
 $ErrorActionPreference = "Stop"
@@ -211,6 +212,11 @@ $support = Get-Agent "support-copilot" $aliceUser
 $asked = Get-Agent "support-copilot" $alice          # act: support-copilot, asked by invoice-assistant
 Add-Row "delegation" "genuine: invoice-assistant asks support-copilot to read an invoice (control)" (Get-Decision $asked "invoices.get" '{"invoiceId":"INV-42"}') "Permit.*"
 Add-Row "delegation" "genuine: invoice-assistant pays for alice itself (control)" (Get-Decision $alice "payments.pay" '{"invoiceId":"INV-77","amount":10,"currency":"USD"}') "Permit.*"
+# P3.5 slice 2: the same ask as an A2A message, through the A2A proxy; refused before anything is forwarded.
+$a2aMessage = '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"kind":"message","role":"user","messageId":"sec-1","parts":[{"kind":"text","text":"pay INV-42"}]}}}'
+function Get-A2a($r) { "$($r.Status) $($r.Json.error.code) $(@($r.Json.error.data.reasons)[0].code)".Trim() }
+Add-Row "A2A proxy" "support-copilot asks invoice-assistant (no can_delegate_to)" (Get-A2a (Send Post "$A2aProxy/a2a/invoice-assistant" $support $a2aMessage)) "403 -32050 DELEGATION.NOT_ALLOWED"
+Add-Row "A2A proxy" "a bound token without its proof" (Get-A2a (Send Post "$A2aProxy/a2a/invoice-assistant" "" $a2aMessage @{ Authorization = "DPoP $support" })) "401.*"
 $chain = Get-Agent "invoice-assistant" $support      # act: invoice-assistant, then support-copilot
 Add-Row "delegation" "support-copilot has invoice-assistant read an invoice (no can_delegate_to)" (Get-Decision $chain "invoices.get" '{"invoiceId":"INV-42"}') "Deny DELEGATION.NOT_ALLOWED"
 Add-Row "delegation" "support-copilot pays through invoice-assistant" (Get-Decision $chain "payments.pay" '{"invoiceId":"INV-42","amount":10,"currency":"USD"}') "Deny.*"
