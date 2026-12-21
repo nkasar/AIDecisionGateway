@@ -31,6 +31,16 @@ public static partial class ManifestValidator
                     errors.Add($"agent '{a.Id}': granted tool '{toolId}' is tier {tool.RiskTier} but the agent is tier {a.RiskTier}; the grant could never be used.");
             }
             foreach (var dup in a.Tools.GroupBy(t => t).Where(g => g.Count() > 1)) errors.Add($"agent '{a.Id}': tool '{dup.Key}' is granted twice.");
+
+            // P3.5: delegation rules name agents of the same manifests, never the agent itself.
+            foreach (var d in a.DelegatesTo)
+            {
+                if (d == a.Id) errors.Add($"agent '{a.Id}': delegatesTo names the agent itself.");
+                else if (!agents.Any(x => x.Id == d)) errors.Add($"agent '{a.Id}': delegatesTo names '{d}', which is not in the agent registry.");
+            }
+            foreach (var dup in a.DelegatesTo.GroupBy(d => d).Where(g => g.Count() > 1)) errors.Add($"agent '{a.Id}': delegatesTo names '{dup.Key}' twice.");
+            if (a.MaxDelegationDepth is < 0 or > GatewayPrincipal.MaxActors - 1)
+                errors.Add($"agent '{a.Id}': maxDelegationDepth must be 0 to {GatewayPrincipal.MaxActors - 1}.");
         }
 
         var mcpAudiences = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -93,6 +103,7 @@ public static partial class ManifestValidator
             var id = obj[(obj.IndexOf(':') + 1)..];
 
             if (relation == "allowed_agent") errors.Add($"{label}: agent grants come from the agent manifests (tools), not seed tuples.");
+            if (relation == "can_delegate_to") errors.Add($"{label}: delegation rules come from the agent manifests (delegatesTo), not seed tuples.");
             if (relation == "member" && user.StartsWith("user:", StringComparison.Ordinal))
                 errors.Add($"{label}: user group membership comes from the identity provider token, not seed tuples.");
             if (!model.TryGetValue(type, out var relations)) errors.Add($"{label}: type '{type}' is not in the FGA model.");

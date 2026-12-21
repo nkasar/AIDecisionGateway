@@ -27,6 +27,7 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
         }
         var agent = chain[0];
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated) return [];
+        if (Delegation.TooDeep(chain) is not null) return [];   // P3.5; the hops' rules are in BuildChecks
         // Revocations unreadable (P3.7): list as usual; each call is still decided, and tier 2+ calls fail closed.
         try { if (await PrincipalStage.RevokedAsync(revocations, p, ct) is not null) return []; }
         catch (Exception ex) when (ex is not OperationCanceledException) { }

@@ -184,6 +184,40 @@ public sealed class TokenAttackGoldenTests
         Assert.Equal("unauthorized_client", (await Assert.ThrowsAsync<TokenError>(() =>
             Sts.ToolTokenAsync(Sts.AuthenticateClient("invoice-assistant", "s1"), real, TokenService.AccessTokenType, "tool:invoices-api", null, "dec_0123456789abcdef", null))).Error);
     }
+
+    private const string TokenEndpoint = "https://sts.test/connect/token";
+
+    private static DpopProofResult Proof(DpopKey key, string token, string? @delegate) =>
+        DpopProof.Validate(key.CreateProof("POST", TokenEndpoint, token, @delegate: @delegate), "POST", TokenEndpoint, DateTimeOffset.UtcNow, token);
+
+    [Fact]
+    public async Task A_bound_gateway_token_is_exchanged_only_with_its_holders_consent()
+    {
+        // P3.5: invoice-assistant's token for alice is bound to its key. support-copilot holding the token is not enough.
+        using var holder = new DpopKey();
+        using var other = new DpopKey();
+        var bound = (await Sts.ExchangeAsync(Sts.AuthenticateClient("invoice-assistant", "s1"), Sts.DevLogin("alice").AccessToken,
+            TokenService.AccessTokenType, null, null, holder.Thumbprint)).AccessToken;
+        var copilot = Sts.AuthenticateClient("support-copilot", "s2");
+        Task<TokenResult> Exchange(DpopProofResult? proof, string? jkt = null) =>
+            Sts.ExchangeAsync(copilot, bound, TokenService.AccessTokenType, null, null, jkt, proof);
+
+        Assert.Equal(Dpop.InvalidProof, (await Assert.ThrowsAsync<TokenError>(() => Exchange(null))).Error);   // stolen or forwarded
+        Assert.Equal(Dpop.InvalidProof, (await Assert.ThrowsAsync<TokenError>(() => Exchange(Proof(other, bound, "agent:support-copilot")))).Error);
+        Assert.Equal(Dpop.InvalidProof, (await Assert.ThrowsAsync<TokenError>(() => Exchange(Proof(holder, bound, "agent:report-bot")))).Error);
+        Assert.Equal(Dpop.InvalidProof, (await Assert.ThrowsAsync<TokenError>(() => Exchange(Proof(holder, bound, null)))).Error);
+        // A proof for another token doesn't fit this one (ath).
+        Assert.False(DpopProof.Validate(holder.CreateDelegationProof(TokenEndpoint, "other-token", "agent:support-copilot"), "POST", TokenEndpoint, DateTimeOffset.UtcNow, bound).Valid);
+
+        var chained = await Exchange(Proof(holder, bound, "agent:support-copilot"), other.Thumbprint);
+        var jwt = new JsonWebToken(chained.AccessToken);
+        Assert.Equal("agent:support-copilot", jwt.GetPayloadValue<JsonElement>("act").GetProperty("sub").GetString());
+        Assert.Equal("agent:invoice-assistant", jwt.GetPayloadValue<JsonElement>("act").GetProperty("act").GetProperty("sub").GetString());
+        Assert.Equal(other.Thumbprint, Dpop.ThumbprintOf(chained.AccessToken));   // bound to support-copilot's own key
+
+        // The holder itself proves it with the request's own proof.
+        Assert.NotEmpty((await Sts.ExchangeAsync(Sts.AuthenticateClient("invoice-assistant", "s1"), bound, TokenService.AccessTokenType, null, null, holder.Thumbprint)).AccessToken);
+    }
 }
 
 /// <summary>Token attacks through a trusted identity provider (Keycloak): forgeries of its tokens are refused too.</summary>

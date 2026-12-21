@@ -55,6 +55,20 @@ public sealed record AgentDescriptor
     public bool? RequireDpop { get; init; }
 
     /// <summary>
+    /// Agents this agent may ask to act for it (P3.5, OpenFGA <c>agent:b can_delegate_to agent:a</c>): in a chain
+    /// <c>act = [B, A]</c>, A must list B. Like <see cref="Tools"/>, the manifest is the source of truth, synced at startup.
+    /// </summary>
+    public string[] DelegatesTo { get; init; } = [];
+
+    /// <summary>
+    /// Most hops a chain this agent is in may have (P3.5): <c>[B, A]</c> is one hop. Every agent's limit holds, so the
+    /// chain gets the smallest. Unset: <see cref="DefaultMaxDelegationDepth"/>.
+    /// </summary>
+    public int? MaxDelegationDepth { get; init; }
+
+    public const int DefaultMaxDelegationDepth = 2;
+
+    /// <summary>
     /// The tenant it belongs to (P3.9), set only in the registry snapshot; manifests never carry it: the tenant comes
     /// from whoever applies them.
     /// </summary>

@@ -8,6 +8,7 @@
     "maxClassification": "Confidential",
     "status": "Approved",
     "tools": [ "invoices.get", "payments.pay", "email.send", "mail.read" ],
+    "delegatesTo": [ "support-copilot" ],
     "limits": { "costPerRunUsd": 0.25, "costPerDayUsd": 50 }
   },
   {

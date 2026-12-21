@@ -189,20 +189,33 @@ public sealed partial class TokenService
     /// RFC 8693 with no <c>audience</c>: the calling agent (actor) exchanges a user's token (subject) for a
     /// gateway token. Granted scope = requested ∩ agent's scopes ∩ subject token's scopes. If the subject
     /// token already has an actor (agent-to-agent), the chain is nested and can only narrow.
+    /// <para>P3.5: a DPoP-bound subject token is exchanged only by whoever holds its key: the request's own proof is made
+    /// with that key, or <paramref name="subjectProof"/> is, naming this agent as the one it delegates to. A stolen
+    /// or forwarded token is useless without the key, as at every enforcement point.</para>
     /// </summary>
     public async Task<TokenResult> ExchangeAsync(StsClient actor, string? subjectToken, string? subjectTokenType, string? requestedScope, string? taskId,
-                                                 string? dpopThumbprint = null)
+                                                 string? dpopThumbprint = null, DpopProofResult? subjectProof = null)
     {
         if (!actor.GrantTypes.Contains("token-exchange"))
             throw new TokenError("unauthorized_client", "Client may not use token exchange.");
         var subject = await ValidateSubjectAsync(subjectToken, subjectTokenType);
+        var actorSub = $"agent:{AgentIdOf(actor) ?? actor.ClientId}";
+        if (subject.Jkt is { } held && held != dpopThumbprint)
+        {
+            if (subjectProof is null)
+                throw new TokenError(Dpop.InvalidProof, $"The subject token is DPoP-bound: send {Dpop.SubjectProofParameter}, a DPoP proof for this request made with its key and naming the agent it delegates to.");
+            if (subjectProof.Thumbprint != held)
+                throw new TokenError(Dpop.InvalidProof, $"{Dpop.SubjectProofParameter} was not made with the subject token's key.");
+            if (subjectProof.Delegate != actorSub)
+                throw new TokenError(Dpop.InvalidProof, $"{Dpop.SubjectProofParameter} lets {subjectProof.Delegate ?? "no agent"} exchange the token, not {actorSub}.");
+        }
         // P3.9: an agent acts only for users of its own tenant; the tenant comes from the tokens, never the request.
         if (subject.Tenant != TenantOf(actor))
             throw new TokenError("invalid_grant", "The user and the agent belong to different tenants.");
 
         var scope = Narrow(requestedScope, actor.Scopes.Intersect(subject.Scopes).ToList());
         // The agent's name, which tenants may share; the client id is unique across tenants.
-        var act = new Dictionary<string, object> { ["sub"] = $"agent:{AgentIdOf(actor) ?? actor.ClientId}" };
+        var act = new Dictionary<string, object> { ["sub"] = actorSub };
         if (subject.Act is { } previousAct)
         {
             // P3.10: no longer than the decision service reads; it refuses a longer chain.
@@ -272,8 +285,9 @@ public sealed partial class TokenService
     }
 
     /// <summary>A validated user token: Acr is the gateway's sign-in level (pwd or mfa), AuthTime when, in Unix seconds.</summary>
+    /// <param name="Jkt">The key a token from this STS is bound to (<c>cnf.jkt</c>), if any.</param>
     private sealed record Subject(string Sub, IReadOnlyList<string> Scopes, IReadOnlyList<string> Groups, string Tenant, JsonElement? Act,
-                                  string? Acr = null, long? AuthTime = null);
+                                  string? Acr = null, long? AuthTime = null, string? Jkt = null);
 
     private async Task<Subject> ValidateSubjectAsync(string? token, string? tokenType)
     {
@@ -295,7 +309,7 @@ public sealed partial class TokenService
                 jwt.TryGetPayloadValue<string>("tid", out var t) ? t : _options.Tenant,
                 jwt.TryGetPayloadValue<JsonElement>("act", out var a) ? a : null,
                 jwt.TryGetPayloadValue<string>("acr", out var acr) && acr is AuthStrength.Mfa or AuthStrength.Password ? acr : null,
-                jwt.TryGetPayloadValue<long>("auth_time", out var at) ? at : null);
+                jwt.TryGetPayloadValue<long>("auth_time", out var at) ? at : null, Dpop.ThumbprintOf(token));
         }
 
         var trusted = _external?.Find(issuer) ?? throw new TokenError("invalid_grant", "subject_token issuer is not trusted.");
@@ -326,7 +340,7 @@ public sealed partial class TokenService
         if (!TenantPattern().IsMatch(tenant))
             throw new TokenError("invalid_grant", $"subject_token has an unusable '{trusted.TenantClaim}' claim.");
         return new Subject($"user:{username}", ScopesOf(ext), StringsOf(ext, trusted.GroupsClaim),
-            tenant, null, acrLevel, authTime);
+            tenant, null, acrLevel, authTime);   // a provider's cnf is its own business, not carried over
     }
 
     private TokenValidationParameters OwnParameters(IEnumerable<string> audiences) => new()

@@ -153,6 +153,11 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   the chain now counts, and the weakest decides. A chain longer than 10 agents was cut short, which dropped the first
   ones; it is now refused, by the STS and by the decision service. (An agent still needs the user's consent only when it
   is the one calling; P3.5 revisits that.)
+- **Delegation rules (P3.5 slice 1).** Any agent could ask any other to act for it, to any depth, and could exchange a
+  DPoP-bound gateway token it was handed (or stole) without the key. Now each hop needs `can_delegate_to` from the
+  asking agent's manifest (`DELEGATION.NOT_ALLOWED`), a chain may not be longer than its strictest agent allows
+  (`DELEGATION.TOO_DEEP`, default 2 hops), and the STS asks for the holder's proof (`subject_token_dpop`). Pinned by
+  `DelegationTests`, `TokenAttackGoldenTests` and three new live rows in `scripts/security-boundaries.ps1`.
 - **Tenant crossing.** Approvals carried a tenant that nothing checked. With the same names in two tenants, a call could
   find the other's open request and use its grant; approvers saw and could decide every tenant's requests, read its log
   and got its emails. Every lookup now names the tenant, and the grant is signed with it. Separately, any tenant's

@@ -18,6 +18,13 @@
       "enforcement": { "enum": [ "Enforce", "Shadow" ] },
       "maxClassification": { "enum": [ "Public", "Internal", "Confidential", "Restricted" ], "description": "Highest data classification the agent may touch (classification-ceiling policy, P2.7)." },
       "requireDpop": { "type": "boolean", "description": "Its gateway tokens must be DPoP-bound (P2.8). Unset: required from risk tier 2." },
+      "delegatesTo": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{1,62}$" },
+        "description": "Agents it may ask to act for it (can_delegate_to, P3.5). Synced to OpenFGA at startup; adding one needs review."
+      },
+      "maxDelegationDepth": { "type": "integer", "minimum": 0, "maximum": 9, "description": "Most hops a chain it is in may have (P3.5); the smallest limit in the chain holds. Unset: 2." },
       "tools": {
         "type": "array",
         "uniqueItems": true,

@@ -41,6 +41,10 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                     b.Property<int>("CurrentVersion")
                         .HasColumnType("integer");
 
+                    b.PrimitiveCollection<string[]>("DelegatesTo")
+                        .IsRequired()
+                        .HasColumnType("text[]");
+
                     b.Property<string>("Description")
                         .IsRequired()
                         .HasColumnType("text");
@@ -54,6 +58,9 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
 
                     b.Property<string>("MaxClassification")
                         .HasColumnType("text");
+
+                    b.Property<int?>("MaxDelegationDepth")
+                        .HasColumnType("integer");
 
                     b.Property<string>("Owner")
                         .IsRequired()

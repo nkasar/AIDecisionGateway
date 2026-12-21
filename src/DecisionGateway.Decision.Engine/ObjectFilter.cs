@@ -87,7 +87,8 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
         IReadOnlyList<FgaTuple>? membership = p.IsDelegated && p.Groups is { Count: > 0 } groups
             ? groups.Select(g => new FgaTuple(p.Subject, "member", $"group:{g}")).ToList()
             : null;
-        var checks = new List<FgaCheck>(distinct.Count * (chain.Count + 1));
+        var checks = new List<FgaCheck>(distinct.Count * (chain.Count + 1) + chain.Count);
+        checks.AddRange(Delegation.Checks(chain));   // P3.5: who may ask whom, in the same batch
         foreach (var obj in distinct)
         {
             foreach (var actor in chain) checks.Add(new FgaCheck(actor, relation, obj));
@@ -103,7 +104,10 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
             return new(503, Error: "filter_unavailable", Message: "Permissions can't be checked right now; nothing was kept.");
         }
 
-        var denied = results.Where(x => !x.Allowed).Select(x => x.Check.Object).ToHashSet(StringComparer.Ordinal);
+        if (results.FirstOrDefault(x => !x.Allowed && Delegation.IsDelegationCheck(x.Check)) is { } hop)
+            return new(200, await RecordAsync(p, request, relation, distinct, [], DecisionOutcome.Deny, [Delegation.NotAllowed(hop.Check)], pep, started, ct));
+
+        var denied = results.Where(x => !x.Allowed && !Delegation.IsDelegationCheck(x.Check)).Select(x => x.Check.Object).ToHashSet(StringComparer.Ordinal);
         var kept = objects.Where(x => !denied.Contains(x)).ToList();   // the caller's order (and duplicates)
         var removed = distinct.Where(denied.Contains).ToList();
         var reason = new Reason("FILTER.APPLIED", removed.Count == 0
@@ -123,12 +127,15 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
     private async Task<Reason?> RefusedAsync(GatewayPrincipal p, string tool, CancellationToken ct)
     {
         var tenantRegistry = registry.ForTenant(p.TenantId);   // P3.9
+        var chain = new List<AgentDescriptor>();
         foreach (var actor in p.Chain)
         {
             var a = await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(actor), ct);
             if (a is null) return new Reason("PRINCIPAL.UNKNOWN_AGENT", $"{actor} is not registered.");
             if (a.Status != LifecycleStatus.Approved) return new Reason("PRINCIPAL.AGENT_NOT_APPROVED", $"{actor} is {a.Status}.");
+            chain.Add(a);
         }
+        if (Delegation.TooDeep(chain) is { } deep) return deep;   // P3.5
         var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent!), ct))!;
         if (await KillSwitchStage.FindAsync(killSwitch, p, tool, ct) is { } ks)
             return new Reason($"KILLSWITCH.{ks.Scope.ToString().ToUpperInvariant()}", $"Kill switch active for {ks.Scope} '{ks.Target}': {ks.Reason}");

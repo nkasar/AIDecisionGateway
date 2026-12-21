@@ -183,15 +183,19 @@ public static class RegistryEndpoints
 }
 
 public sealed record NewAgent(string Id, string Description, string Owner, AgentAutonomy Autonomy, int RiskTier,
-    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, AgentLimits? Limits = null)
+    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, AgentLimits? Limits = null,
+    string[]? DelegatesTo = null, int? MaxDelegationDepth = null)
 {
-    public AgentSpec Spec => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits };
+    public AgentSpec Spec => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits,
+        DelegatesTo = DelegatesTo ?? [], MaxDelegationDepth = MaxDelegationDepth };
 }
 
 public sealed record AgentSpecBody(string Description, string Owner, AgentAutonomy Autonomy, int RiskTier,
-    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, string? Reason = null, AgentLimits? Limits = null)
+    EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, string? Reason = null, AgentLimits? Limits = null,
+    string[]? DelegatesTo = null, int? MaxDelegationDepth = null)
 {
-    public AgentSpec ToSpec() => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits };
+    public AgentSpec ToSpec() => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits,
+        DelegatesTo = DelegatesTo ?? [], MaxDelegationDepth = MaxDelegationDepth };
 }
 
 public static class RegistryStartup

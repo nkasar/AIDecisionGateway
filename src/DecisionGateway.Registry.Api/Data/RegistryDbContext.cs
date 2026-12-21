@@ -52,6 +52,10 @@ public sealed class AgentRow : IRegistryItem
     public string? Limits { get; set; }
     public DataClassification? MaxClassification { get; set; }
     public bool? RequireDpop { get; set; }
+
+    /// <summary>Agents it may ask to act for it (P3.5).</summary>
+    public string[] DelegatesTo { get; set; } = [];
+    public int? MaxDelegationDepth { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }

@@ -57,7 +57,7 @@ public sealed class PolicyTests
         Assert.Contains(errors, e => e.StartsWith("/5"));
     }
 
-    private static (List<AgentDescriptor> Agents, List<ToolDescriptor> Tools) Manifests() =>
+    internal static (List<AgentDescriptor> Agents, List<ToolDescriptor> Tools) Manifests() =>
         (JsonSerializer.Deserialize<List<AgentDescriptor>>(Policy("manifests", "agents.json"), Web)!,
          JsonSerializer.Deserialize<List<ToolDescriptor>>(Policy("manifests", "tools.json"), Web)!);
 

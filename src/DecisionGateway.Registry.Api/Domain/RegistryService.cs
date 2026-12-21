@@ -60,7 +60,8 @@ public sealed class RegistryException(int status, string code, string message, I
 public sealed record AgentView(
     string Id, string Description, string Owner, AgentAutonomy Autonomy, int RiskTier, LifecycleStatus Status,
     EnforcementMode Enforcement, DateOnly? ReviewBy, int Version, string LastChangedBy, DateTimeOffset UpdatedAt, string[] Tools,
-    AgentLimits? Limits = null, DataClassification? MaxClassification = null, bool? RequireDpop = null);
+    AgentLimits? Limits = null, DataClassification? MaxClassification = null, bool? RequireDpop = null,
+    string[]? DelegatesTo = null, int? MaxDelegationDepth = null);
 
 public sealed record ToolView(
     string Id, string Description, string Owner, int RiskTier, SideEffect SideEffect, LifecycleStatus Status,
@@ -196,6 +197,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         {
             Id = a.Id, Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier,
             Status = a.Status, Enforcement = a.Enforcement, Limits = LimitsOf(a), MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop,
+            DelegatesTo = a.DelegatesTo, MaxDelegationDepth = a.MaxDelegationDepth,
             Tools = live.Where(g => g.Tenant == a.Tenant && g.AgentId == a.Id).Select(g => g.ToolId).Order(StringComparer.Ordinal).ToArray(),
             Tenant = TenantOf(a.Tenant)
         }).ToList();
@@ -562,6 +564,9 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         if (string.IsNullOrWhiteSpace(spec.Owner)) throw new RegistryException(400, "OWNER_REQUIRED", "owner is required (e.g. group:finance-engineering).");
         if (spec.Limits is { } l && (l.RatePerMinute < 0 || l.CostPerDayUsd < 0 || l.CostPerRunUsd < 0 || l.MaxCallsPerRun < 0 || l.MaxRunMinutes < 0))
             throw new RegistryException(400, "INVALID_LIMITS", "limits can't be negative (0 means no limit).");
+        if (spec.MaxDelegationDepth is < 0 or > GatewayPrincipal.MaxActors - 1)
+            throw new RegistryException(400, "INVALID_DELEGATION_DEPTH", $"maxDelegationDepth must be 0 to {GatewayPrincipal.MaxActors - 1}.");
+        foreach (var d in spec.DelegatesTo) CheckId(d);
     }
 
     private static void CheckTool(ToolDescriptor tool)
@@ -692,6 +697,8 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         row.Limits = spec.Limits is null ? null : Serialize(spec.Limits);
         row.MaxClassification = spec.MaxClassification;
         row.RequireDpop = spec.RequireDpop;
+        row.DelegatesTo = spec.DelegatesTo;
+        row.MaxDelegationDepth = spec.MaxDelegationDepth;
     }
 
     private static AgentLimits? LimitsOf(AgentRow r) => r.Limits is null ? null : JsonSerializer.Deserialize<AgentLimits>(r.Limits, Json);
@@ -709,13 +716,15 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     private static AgentSpec SpecOf(AgentRow r) => new()
     {
         Description = r.Description, Owner = r.Owner, Autonomy = r.Autonomy, RiskTier = r.RiskTier, Enforcement = r.Enforcement, ReviewBy = r.ReviewBy,
-        Limits = LimitsOf(r), MaxClassification = r.MaxClassification, RequireDpop = r.RequireDpop
+        Limits = LimitsOf(r), MaxClassification = r.MaxClassification, RequireDpop = r.RequireDpop,
+        DelegatesTo = r.DelegatesTo, MaxDelegationDepth = r.MaxDelegationDepth
     };
 
     private static AgentSpec SpecOf(AgentDescriptor a) => new()
     {
         Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier, Enforcement = a.Enforcement, Limits = a.Limits,
-        MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop
+        MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop,
+        DelegatesTo = a.DelegatesTo, MaxDelegationDepth = a.MaxDelegationDepth
     };
 
     public static ToolDescriptor ToDescriptor(ToolRow r) =>
@@ -741,7 +750,8 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
 
     private static AgentView View(AgentRow r, Dictionary<string, string> authors, Dictionary<string, string[]> tools) => new(
         r.Id, r.Description, r.Owner, r.Autonomy, r.RiskTier, r.Status, r.Enforcement, r.ReviewBy, r.CurrentVersion,
-        authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, tools.GetValueOrDefault(r.Id, []), LimitsOf(r), r.MaxClassification, r.RequireDpop);
+        authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, tools.GetValueOrDefault(r.Id, []), LimitsOf(r), r.MaxClassification, r.RequireDpop,
+        r.DelegatesTo, r.MaxDelegationDepth);
 
     private static ToolView View(ToolRow r, Dictionary<string, string> authors, Dictionary<string, string[]> agents) => new(
         r.Id, r.Description, r.Owner, r.RiskTier, r.SideEffect, r.Status, r.Enforcement, r.CurrentVersion,

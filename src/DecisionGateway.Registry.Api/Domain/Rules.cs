@@ -18,6 +18,21 @@ public sealed record AgentSpec
 
     /// <summary>Whether its tokens must be DPoP-bound (P2.8); unset: from risk tier 2.</summary>
     public bool? RequireDpop { get; init; }
+
+    /// <summary>Agents it may ask to act for it (P3.5), kept sorted and without repeats.</summary>
+    public string[] DelegatesTo { get => _delegatesTo; init => _delegatesTo = [.. (value ?? []).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)]; }
+    private readonly string[] _delegatesTo = [];
+
+    /// <summary>Most hops in a chain it is in (P3.5); unset: 2.</summary>
+    public int? MaxDelegationDepth { get; init; }
+
+    // A record compares arrays by reference; an edit that changes nothing must compare equal.
+    public bool Equals(AgentSpec? other) => other is not null
+        && (Description, Owner, Autonomy, RiskTier, Enforcement, ReviewBy, Limits, MaxClassification, RequireDpop, MaxDelegationDepth)
+           == (other.Description, other.Owner, other.Autonomy, other.RiskTier, other.Enforcement, other.ReviewBy, other.Limits, other.MaxClassification, other.RequireDpop, other.MaxDelegationDepth)
+        && DelegatesTo.SequenceEqual(other.DelegatesTo, StringComparer.Ordinal);
+
+    public override int GetHashCode() => HashCode.Combine(Description, Owner, Autonomy, RiskTier, Limits, MaxClassification, DelegatesTo.Length, MaxDelegationDepth);
 }
 
 /// <summary>Pure registry rules: lifecycle transitions and which edits need a fresh review.</summary>
@@ -37,6 +52,10 @@ public static class Rules
             reasons.Add("classification ceiling raised or removed");
         if ((before.RequireDpop ?? before.RiskTier >= 2) && !(after.RequireDpop ?? after.RiskTier >= 2))
             reasons.Add("DPoP no longer required");
+        if (after.DelegatesTo.Except(before.DelegatesTo, StringComparer.Ordinal).ToList() is { Count: > 0 } added)
+            reasons.Add($"may now ask {string.Join(", ", added)} to act for it");
+        if ((after.MaxDelegationDepth ?? AgentDescriptor.DefaultMaxDelegationDepth) > (before.MaxDelegationDepth ?? AgentDescriptor.DefaultMaxDelegationDepth))
+            reasons.Add("delegation depth raised");
         return [.. reasons];
     }
 

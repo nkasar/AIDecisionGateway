@@ -6,7 +6,9 @@
 .DESCRIPTION
   Swap: a payment is approved by a person; its grant is then used for other arguments, and arguments are slipped past
   the decision (names repeated or differing only in case, a query string, a body on a GET).
-  Delegation: support-copilot (tier 2) hands alice's token to invoice-assistant (tier 3) to pay or email through it.
+  Delegation: support-copilot (tier 2) hands alice's token to invoice-assistant (tier 3) to pay or email through it; no
+  manifest lets support-copilot ask invoice-assistant (P3.5), a chain may have at most 2 hops, and a DPoP-bound token
+  is exchanged only with its holder's proof.
   Tenant: Fabrikam's approver, operator and agent try Contoso's approval, its log, its grant and the shared policy bundle.
 
   Each part has genuine requests as controls: if one of those is refused, the refusals prove nothing. Rows have Target,
@@ -34,13 +36,14 @@ function Add-Row([string]$Target, [string]$Attack, [string]$Got, [string]$Want) 
 # ---- tokens (as in scripts/demo.ps1) ----
 function ConvertTo-B64Url([byte[]]$Bytes) { [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
 $DpopKeys = @{}; $Nonces = @{}
-function New-Proof($Key, [string]$Method, [string]$Url, [string]$Token) {
+function New-Proof($Key, [string]$Method, [string]$Url, [string]$Token, [string]$Delegate = "") {
     $q = $Key.ExportParameters($false).Q
     $h = [ordered]@{ typ = "dpop+jwt"; alg = "ES256"; jwk = [ordered]@{ kty = "EC"; crv = "P-256"; x = (ConvertTo-B64Url $q.X); y = (ConvertTo-B64Url $q.Y) } }
     $c = [ordered]@{ jti = [guid]::NewGuid().ToString("N"); htm = $Method.ToUpperInvariant(); htu = $Url.Split('?')[0]; iat = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
     if ($Token) { $c.ath = ConvertTo-B64Url ([Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($Token))) }
     $nonce = $Nonces[([Uri]$Url).Authority]
     if ($nonce) { $c.nonce = $nonce }
+    if ($Delegate) { $c.delegate = $Delegate }   # P3.5: who the token's holder lets exchange it
     $in = "$(ConvertTo-B64Url $utf8.GetBytes(($h | ConvertTo-Json -Compress -Depth 4))).$(ConvertTo-B64Url $utf8.GetBytes(($c | ConvertTo-Json -Compress)))"
     "$in.$(ConvertTo-B64Url $Key.SignData($utf8.GetBytes($in), [Security.Cryptography.HashAlgorithmName]::SHA256))"
 }
@@ -99,11 +102,15 @@ function Get-Person([string]$User, [switch]$Mfa) {
     }
 }
 # An agent's token request; with -Subject an exchange. Returns the answer, and remembers the key of the token in it.
-function Request-Exchange([string]$Agent, [string]$Subject = "", [string]$Scope = "") {
+# A subject token bound to a key goes with its holder's proof naming this agent (P3.5), unless -NoSubjectProof.
+function Request-Exchange([string]$Agent, [string]$Subject = "", [string]$Scope = "", [switch]$NoSubjectProof) {
     $f = @{ grant_type = "client_credentials"; client_id = $Agent; client_secret = "dev-only-$($Agent.Replace('.', '-'))-secret" }
     if ($Subject) {
         $f.grant_type = "urn:ietf:params:oauth:grant-type:token-exchange"; $f.subject_token = $Subject
         $f.subject_token_type = "urn:ietf:params:oauth:token-type:access_token"
+        if ($DpopKeys[$Subject] -and -not $NoSubjectProof) {
+            $f.subject_token_dpop = New-Proof $DpopKeys[$Subject] "POST" "$Sts/connect/token" $Subject "agent:$Agent"
+        }
     }
     if ($Scope) { $f.scope = $Scope }
     $key = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
@@ -199,13 +206,19 @@ Add-Row "HTTP proxy" "title given twice, in two cases" (Send-Ticket '{"title":"V
 Add-Row "HTTP proxy" "title given twice" (Send-Ticket '{"title":"VPN down","title":"Refund"}') "400 ambiguous_argument"
 
 # ==== Delegation ====
+# invoice-assistant's manifest lets it ask support-copilot (delegatesTo); nothing lets support-copilot ask invoice-assistant.
 $support = Get-Agent "support-copilot" $aliceUser
-$chain = Get-Agent "invoice-assistant" $support      # act: invoice-assistant, then support-copilot
-Add-Row "delegation" "genuine: an invoice both agents may read (control)" (Get-Decision $chain "invoices.get" '{"invoiceId":"INV-42"}') "Permit.*"
+$asked = Get-Agent "support-copilot" $alice          # act: support-copilot, asked by invoice-assistant
+Add-Row "delegation" "genuine: invoice-assistant asks support-copilot to read an invoice (control)" (Get-Decision $asked "invoices.get" '{"invoiceId":"INV-42"}') "Permit.*"
 Add-Row "delegation" "genuine: invoice-assistant pays for alice itself (control)" (Get-Decision $alice "payments.pay" '{"invoiceId":"INV-77","amount":10,"currency":"USD"}') "Permit.*"
+$chain = Get-Agent "invoice-assistant" $support      # act: invoice-assistant, then support-copilot
+Add-Row "delegation" "support-copilot has invoice-assistant read an invoice (no can_delegate_to)" (Get-Decision $chain "invoices.get" '{"invoiceId":"INV-42"}') "Deny DELEGATION.NOT_ALLOWED"
 Add-Row "delegation" "support-copilot pays through invoice-assistant" (Get-Decision $chain "payments.pay" '{"invoiceId":"INV-42","amount":10,"currency":"USD"}') "Deny.*"
 Add-Row "delegation" "support-copilot emails through invoice-assistant" (Get-Decision $chain "email.send" '{"to":"ap@contoso.com","subject":"x"}') "Deny.*"
 Add-Row "delegation" "support-copilot has invoice-assistant ask for payments.pay" (Get-Outcome (Request-Exchange "invoice-assistant" $support "payments.pay")) "400 invalid_scope"
+Add-Row "delegation" "a bound token exchanged without its holder's proof (stolen or forwarded)" (Get-Outcome (Request-Exchange "support-copilot" $alice -NoSubjectProof)) "400 invalid_dpop_proof"
+$deep = Get-Agent "support-copilot" (Get-Agent "invoice-assistant" $asked)   # three hops
+Add-Row "delegation" "a chain of three hops (two allowed)" (Get-Decision $deep "invoices.get" '{"invoiceId":"INV-42"}') "Deny DELEGATION.TOO_DEEP"
 # The chain may not grow until support-copilot drops out of what the decision service reads (10 agents).
 $long = $chain; $grown = $null
 for ($i = 3; $i -le 11; $i++) {

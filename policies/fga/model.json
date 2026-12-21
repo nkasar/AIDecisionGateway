@@ -11,7 +11,17 @@
         }
       }
     },
-    { "type": "agent" },
+    {
+      "type": "agent",
+      "relations": {
+        "can_delegate_to": { "this": {} }
+      },
+      "metadata": {
+        "relations": {
+          "can_delegate_to": { "directly_related_user_types": [ { "type": "agent" } ] }
+        }
+      }
+    },
     {
       "type": "delegation",
       "relations": { "delegator": { "this": {} } },

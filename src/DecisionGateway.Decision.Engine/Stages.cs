@@ -154,6 +154,9 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)
             return StageResult.Deny("PRINCIPAL.DELEGATION_REQUIRED", $"{agent.Id} is a delegated agent and must act on behalf of a user.");
 
+        // P3.5: no chain longer than its strictest agent allows (who may ask whom is checked in OpenFGA, stage Relationship).
+        if (Delegation.TooDeep(chain) is { } deep) return StageResult.Deny(deep.Code, deep.Message);
+
         // P3.10: every agent in the chain, so a lower-tier agent gets nothing more by asking a higher-tier one.
         if (chain.FirstOrDefault(a => a.RiskTier < tool.RiskTier) is { } low)
             return StageResult.Deny("PRINCIPAL.AGENT_TIER_TOO_LOW", $"{low.Id} is approved for tier {low.RiskTier}; {tool.Id} is tier {tool.RiskTier}.");
@@ -217,6 +220,13 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
         if (failed is not null)
             return StageResult.Deny("FGA.UNAVAILABLE", $"Authorization check failed ({failed.Error}); failing closed.");
 
+        // A hop no agent's manifest allows is refused first: nothing else in the chain matters then (P3.5).
+        if (results.FirstOrDefault(r => !r.Allowed && Delegation.IsDelegationCheck(r.Check)) is { } hop)
+        {
+            var reason = Delegation.NotAllowed(hop.Check);
+            return StageResult.Deny(reason.Code, reason.Message);
+        }
+
         var denied = results.FirstOrDefault(r => !r.Allowed && !IsConsent(r.Check));
         if (denied is not null)
             return StageResult.Deny("FGA.RELATIONSHIP_MISSING", $"Not allowed: {denied.Check}.");
@@ -256,6 +266,8 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
         // Agent-side grant, for every agent in the chain (attenuation: never more than the weakest link).
         foreach (var actor in p.Chain)
             checks.Add(new FgaCheck(actor, "allowed_agent", toolObj, Cacheable: cacheable));
+        // P3.5: each agent in the chain was asked by one whose manifest lets it ask.
+        checks.AddRange(Delegation.Checks(p.Chain, cacheable));
 
         var principalForResource = p.PrimaryAgent!;
         // Group membership comes from the user's token on every request instead of being stored in OpenFGA,

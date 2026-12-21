@@ -11,7 +11,11 @@ type group
   relations
     define member: [user, group#member]
 
+# P3.5: agent:b can_delegate_to agent:a lets A ask B to act for it (a chain act = [B, A]). The tuples come from the
+# agent manifests (delegatesTo), as the tool grants do.
 type agent
+  relations
+    define can_delegate_to: [agent]
 
 # One user's consent for one agent to use one tool for them (P2.6 Consent Center).
 # Object id: <agent id>/<tool id>, e.g. delegation:invoice-assistant/payments.pay. The decision service writes these

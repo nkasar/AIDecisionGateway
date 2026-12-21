@@ -37,6 +37,15 @@ public static class Dpop
     /// </summary>
     public static bool RequiredFor(AgentDescriptor agent) => agent.RequireDpop ?? agent.RiskTier >= 2;
 
+    /// <summary>
+    /// P3.5: the token-exchange form field for a proof made with the subject token's key, when that token is DPoP-bound
+    /// and another agent exchanges it. It shows the token's holder agreed to this one exchange.
+    /// </summary>
+    public const string SubjectProofParameter = "subject_token_dpop";
+
+    /// <summary>The claim of a subject-token proof naming the agent the holder delegates to (<c>agent:b</c>).</summary>
+    public const string DelegateClaim = "delegate";
+
     /// <summary><c>ath</c>: base64url of the SHA-256 of the access token.</summary>
     public static string AccessTokenHash(string accessToken) => Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(accessToken)));
 
@@ -132,7 +141,8 @@ public sealed record DpopCheck(bool Ok, string? Token, string? Scheme = null, st
 }
 
 /// <summary>A validated proof's key thumbprint (RFC 7638), <c>jti</c> and issue time; or why it is invalid.</summary>
-public sealed record DpopProofResult(bool Valid, string? Thumbprint = null, string? Jti = null, DateTimeOffset? IssuedAt = null, string? Error = null, string? Nonce = null)
+public sealed record DpopProofResult(bool Valid, string? Thumbprint = null, string? Jti = null, DateTimeOffset? IssuedAt = null, string? Error = null, string? Nonce = null,
+    string? Delegate = null)
 {
     public static DpopProofResult Invalid(string error) => new(false, Error: error);
 }
@@ -182,7 +192,8 @@ public static class DpopProof
             if (accessToken is not null && Str(p, "ath") != Dpop.AccessTokenHash(accessToken))
                 return DpopProofResult.Invalid("The DPoP proof's ath does not match the access token.");
 
-            return new DpopProofResult(true, Thumbprint(Dpop.Base64Url(xb), Dpop.Base64Url(yb)), jti, iat, Nonce: Str(p, "nonce"));
+            return new DpopProofResult(true, Thumbprint(Dpop.Base64Url(xb), Dpop.Base64Url(yb)), jti, iat, Nonce: Str(p, "nonce"),
+                Delegate: Str(p, Dpop.DelegateClaim));
         }
         catch (Exception e) when (e is FormatException or JsonException or CryptographicException or ArgumentException)
         {
@@ -226,7 +237,9 @@ public sealed class DpopKey : IDisposable
 
     /// <summary>A proof for one request; pass the access token for every request but the token request itself.</summary>
     /// <param name="nonce">The server's latest <c>DPoP-Nonce</c>, if it sent one.</param>
-    public string CreateProof(string method, string url, string? accessToken = null, DateTimeOffset? now = null, string? nonce = null)
+    /// <param name="delegate">P3.5: in a subject-token proof, the agent the token's holder lets exchange it (<c>agent:b</c>).</param>
+    public string CreateProof(string method, string url, string? accessToken = null, DateTimeOffset? now = null, string? nonce = null,
+        string? @delegate = null)
     {
         var header = $"{{\"typ\":\"{Dpop.ProofType}\",\"alg\":\"{Dpop.Algorithm}\",\"jwk\":{_jwk}}}";
         var claims = new Dictionary<string, object>
@@ -238,10 +251,18 @@ public sealed class DpopKey : IDisposable
         };
         if (accessToken is not null) claims["ath"] = Dpop.AccessTokenHash(accessToken);
         if (nonce is not null) claims["nonce"] = nonce;
+        if (@delegate is not null) claims[Dpop.DelegateClaim] = @delegate;
         var signingInput = Dpop.Base64Url(Encoding.UTF8.GetBytes(header)) + "." + Dpop.Base64Url(JsonSerializer.SerializeToUtf8Bytes(claims));
         var signature = _key.SignData(Encoding.ASCII.GetBytes(signingInput), HashAlgorithmName.SHA256);
         return signingInput + "." + Dpop.Base64Url(signature);
     }
+
+    /// <summary>
+    /// P3.5: lets <paramref name="delegateAgent"/> (<c>agent:b</c>) exchange <paramref name="accessToken"/>, which is bound
+    /// to this key, once at <paramref name="tokenEndpoint"/>. It goes in <see cref="Dpop.SubjectProofParameter"/>.
+    /// </summary>
+    public string CreateDelegationProof(string tokenEndpoint, string accessToken, string delegateAgent) =>
+        CreateProof("POST", tokenEndpoint, accessToken, @delegate: delegateAgent);
 
     public void Dispose() => _key.Dispose();
 }

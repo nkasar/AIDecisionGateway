@@ -29,6 +29,22 @@ public sealed class RulesTests
     }
 
     [Fact]
+    public void Delegation_widened_needs_review_and_narrowed_does_not()
+    {
+        // P3.5: a new agent it may ask, or a longer chain, widens what can act for it.
+        var asks = Agent with { DelegatesTo = ["support-copilot"] };
+        Assert.Equal(["may now ask report-bot to act for it"], Rules.AgentExpansions(asks, asks with { DelegatesTo = ["report-bot", "support-copilot"] }));
+        Assert.Equal(["delegation depth raised"], Rules.AgentExpansions(Agent, Agent with { MaxDelegationDepth = 3 }));
+        Assert.NotEmpty(Rules.AgentExpansions(Agent with { MaxDelegationDepth = 1 }, Agent));   // unset is 2
+        Assert.Empty(Rules.AgentExpansions(asks, Agent));
+        Assert.Empty(Rules.AgentExpansions(Agent, Agent with { MaxDelegationDepth = 1 }));
+
+        // Order and repeats don't make an edit.
+        Assert.Equal(Agent with { DelegatesTo = ["b-agent", "a-agent"] }, Agent with { DelegatesTo = ["a-agent", "b-agent", "a-agent"] });
+        Assert.NotEqual(Agent with { DelegatesTo = ["a-agent"] }, Agent);
+    }
+
+    [Fact]
     public void Agent_edits_that_narrow_access_do_not()
     {
         Assert.Empty(Rules.AgentExpansions(Agent, Agent with { RiskTier = 0, Description = "new text" }));

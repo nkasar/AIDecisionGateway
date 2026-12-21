@@ -65,7 +65,8 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens, IDpop
             TokenService.TokenExchangeGrant when !string.IsNullOrEmpty(form["audience"]) =>
                 await tokens.ToolTokenAsync(client, form["subject_token"], form["subject_token_type"], form["audience"], form["scope"],
                     form["decision_id"], int.TryParse(form["ttl"], out var ttl) ? ttl : null),
-            TokenService.TokenExchangeGrant => await tokens.ExchangeAsync(client, form["subject_token"], form["subject_token_type"], form["scope"], form["task_id"], jkt),
+            TokenService.TokenExchangeGrant => await tokens.ExchangeAsync(client, form["subject_token"], form["subject_token_type"], form["scope"], form["task_id"], jkt,
+                SubjectProof(req, form, replay, clock.GetUtcNow())),
             _ => throw new TokenError("unsupported_grant_type", "Use client_credentials or token-exchange.")
         };
         return Results.Ok(new
@@ -115,6 +116,20 @@ static string? DpopThumbprint(HttpRequest req, IDpopReplayCache replay, DateTime
     if (!replay.TryUse($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + Dpop.MaxAge + Dpop.ClockSkew))
         throw new TokenError(Dpop.InvalidProof, "This DPoP proof was already used.");
     return proof.Thumbprint;
+}
+
+// P3.5: the proof that the holder of a DPoP-bound subject token let this exchange happen, null when none was sent.
+static DpopProofResult? SubjectProof(HttpRequest req, IFormCollection form, IDpopReplayCache replay, DateTimeOffset now)
+{
+    var proofs = form[Dpop.SubjectProofParameter];
+    if (proofs.Count == 0 || string.IsNullOrEmpty(proofs[0])) return null;
+    if (proofs.Count > 1) throw new TokenError(Dpop.InvalidProof, $"Send one {Dpop.SubjectProofParameter}.");
+    var url = $"{req.Scheme}://{req.Host}{req.PathBase}{req.Path}";
+    var proof = DpopProof.Validate(proofs[0]!, req.Method, url, now, accessToken: form["subject_token"].ToString());
+    if (!proof.Valid) throw new TokenError(Dpop.InvalidProof, $"{Dpop.SubjectProofParameter}: {proof.Error}");
+    if (!replay.TryUse($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + Dpop.MaxAge + Dpop.ClockSkew))
+        throw new TokenError(Dpop.InvalidProof, $"This {Dpop.SubjectProofParameter} was already used.");
+    return proof;
 }
 
 static (string? Id, string? Secret) ClientAuth(HttpRequest req, IFormCollection form)
