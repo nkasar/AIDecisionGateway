@@ -489,14 +489,20 @@ services:
       Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
       Gateway__Enforcement__ClientId: gateway-a2a-proxy
       Gateway__Enforcement__ClientSecret: dev-only-gateway-a2a-proxy-secret   # throwaway test value
-      # No manifest lets an agent ask invoice-assistant, so the security suite's attempt is refused before this is used.
-      A2aProxy__Agents__invoice-assistant: http://invoices-api:8080/a2a
+      # Agents and their pinned cards come from the registry; A2aProxy__Servers__<name>: <origin> says where each card is.
+      # The test agents' cards aren't reviewed yet (pin null) and their servers come with P3.5 slice 5, so nothing is sent.
+      Gateway__Registry__Provider: Http
+      Gateway__Registry__Url: http://registry:8080
+      Gateway__Registry__TokenUrl: http://sts:8080/connect/token
+      Gateway__Registry__ClientId: gateway-a2a-proxy
+      Gateway__Registry__ClientSecret: dev-only-gateway-a2a-proxy-secret   # throwaway test value
     networks: [ default, tools ]
     ports:
       - "5450:8080"   # agents send to http://localhost:5450/a2a/{agent}
     depends_on:
       - pdp
       - sts
+      - registry
     restart: unless-stopped
 
   payments-mcp:

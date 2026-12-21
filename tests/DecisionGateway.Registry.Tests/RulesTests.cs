@@ -45,6 +45,20 @@ public sealed class RulesTests
     }
 
     [Fact]
+    public void A_new_or_changed_agent_card_needs_review_and_removing_it_does_not()
+    {
+        // P3.5 slice 3: like an MCP pin, a card is text other agents' models read.
+        const string pin1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        const string pin2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        var reachable = Agent with { A2a = new A2aBinding { Server = "agent-a", Pin = pin1 } };
+        Assert.Equal(["now reachable by other agents (A2A)"], Rules.AgentExpansions(Agent, reachable));
+        Assert.Equal(["A2A card pin changed"], Rules.AgentExpansions(reachable, reachable with { A2a = reachable.A2a! with { Pin = pin2 } }));
+        Assert.Equal(["A2A binding changed"], Rules.AgentExpansions(reachable, reachable with { A2a = reachable.A2a! with { Server = "agent-b" } }));
+        Assert.Empty(Rules.AgentExpansions(reachable, Agent));
+        Assert.Equal(reachable, Agent with { A2a = new A2aBinding { Server = "agent-a", Pin = pin1 } });
+    }
+
+    [Fact]
     public void Agent_edits_that_narrow_access_do_not()
     {
         Assert.Empty(Rules.AgentExpansions(Agent, Agent with { RiskTier = 0, Description = "new text" }));

@@ -7,7 +7,12 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\DecisionGateway.Enforcement.Core\DecisionGateway.Enforcement.Core.csproj" />
+    <ProjectReference Include="..\DecisionGateway.Registry.Client\DecisionGateway.Registry.Client.csproj" />
     <ProjectReference Include="..\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Agent manifests: A2A agents come from their "a2a" bindings. -->
+    <Content Include="..\..\policies\manifests\*.json" LinkBase="policies\manifests" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />

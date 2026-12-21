@@ -39,6 +39,11 @@ public static partial class ManifestValidator
                 else if (!agents.Any(x => x.Id == d)) errors.Add($"agent '{a.Id}': delegatesTo names '{d}', which is not in the agent registry.");
             }
             foreach (var dup in a.DelegatesTo.GroupBy(d => d).Where(g => g.Count() > 1)) errors.Add($"agent '{a.Id}': delegatesTo names '{dup.Key}' twice.");
+            if (a.A2a is { } a2a)
+            {
+                if (!ServerPattern().IsMatch(a2a.Server)) errors.Add($"agent '{a.Id}': a2a server must match ^[a-z][a-z0-9-]*$.");
+                if (a2a.Pin is not null && !PinPattern().IsMatch(a2a.Pin)) errors.Add($"agent '{a.Id}': a2a pin must be sha256:<64 hex>.");
+            }
             if (a.MaxDelegationDepth is < 0 or > GatewayPrincipal.MaxActors - 1)
                 errors.Add($"agent '{a.Id}': maxDelegationDepth must be 0 to {GatewayPrincipal.MaxActors - 1}.");
         }
@@ -133,4 +138,7 @@ public static partial class ManifestValidator
 
     [GeneratedRegex("^sha256:[0-9a-f]{64}$")]
     private static partial Regex PinPattern();
+
+    [GeneratedRegex("^[a-z][a-z0-9-]*$")]
+    private static partial Regex ServerPattern();
 }

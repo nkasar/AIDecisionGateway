@@ -1,6 +1,7 @@
 using DecisionGateway.A2aProxy;
 using DecisionGateway.Abstractions;
 using DecisionGateway.Enforcement.Core;
+using DecisionGateway.Registry.Client;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 
 // Gateway A2A proxy (P3.5): the enforcement point for one agent asking another. Agents send A2A JSON-RPC to
@@ -9,7 +10,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.AddServiceDefaults();
 builder.Services.AddGatewayEnforcement(builder.Configuration);
 builder.Services.Configure<A2aProxyOptions>(builder.Configuration.GetSection(A2aProxyOptions.Section));
-builder.Services.AddHttpClient(nameof(A2aForwarder));
+// Agents and their pinned cards come from the registry (Gateway:Registry: the git manifest, or the registry service live).
+builder.Services.AddGatewayRegistry(builder.Configuration);
+// No redirects: a server can't move the proxy to another host after its card was checked.
+builder.Services.AddHttpClient(nameof(A2aForwarder)).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddHttpClient(AgentCards.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton<AgentCards>();
 builder.Services.AddSingleton<A2aForwarder>();
 
 // Agent tokens and their DPoP proofs are checked here, as at the MCP proxy; the decision service trusts that check.
@@ -65,12 +71,17 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapDefaultEndpoints();
 
-app.MapGet("/", (Microsoft.Extensions.Options.IOptions<A2aProxyOptions> o) => Results.Ok(new
+// Operator view: which agents can be asked, and each card's current pin (what a reviewer approves).
+app.MapGet("/", async (AgentCards cards, CancellationToken ct) => Results.Ok(new
 {
     service = "decision-gateway-a2a-proxy",
     endpoint = "/a2a/{agent}",
     methods = new[] { A2aForwarder.SendMethod },
-    agents = o.Value.Agents.Keys.Order()
+    agents = (await cards.ListAsync(Tenancy.Default, ct)).Select(e => new
+    {
+        agent = e.Agent.Id, server = e.Agent.A2a!.Server, status = e.Status.ToString(), pinned = e.Agent.A2a.Pin, current = e.CurrentPin,
+        name = (string?)e.Card?["name"], endpoint = e.Endpoint?.ToString(), e.Error
+    })
 }));
 
 app.MapPost("/a2a/{agent}", (string agent, HttpContext http, A2aForwarder forwarder, CancellationToken ct) =>

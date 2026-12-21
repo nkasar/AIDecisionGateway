@@ -66,6 +66,9 @@ public sealed record AgentDescriptor
     /// </summary>
     public int? MaxDelegationDepth { get; init; }
 
+    /// <summary>How other agents reach this one through the A2A proxy (P3.5), and the card that was reviewed. Unset: it can't be asked.</summary>
+    public A2aBinding? A2a { get; init; }
+
     public const int DefaultMaxDelegationDepth = 2;
 
     /// <summary>
@@ -155,6 +158,23 @@ public sealed record McpBinding
     /// <summary>
     /// sha256 of the upstream tool's name, description and input schema as reviewed. If the server starts
     /// advertising anything else (a changed description is how tool poisoning works), the proxy hides the tool.
+    /// </summary>
+    public string? Pin { get; init; }
+}
+
+/// <summary>
+/// How an agent is reached through the gateway A2A proxy (P3.5). Its agent card is read from
+/// <c>{A2aProxy:Servers:server}/.well-known/agent-card.json</c> and must match <see cref="Pin"/>.
+/// </summary>
+public sealed record A2aBinding
+{
+    /// <summary>Upstream A2A server name, configured on the A2A proxy (<c>A2aProxy:Servers</c>).</summary>
+    public required string Server { get; init; }
+
+    /// <summary>
+    /// sha256 of the agent card as reviewed (every field, canonical JSON). If the agent starts publishing another card (a
+    /// changed description or skill is how one agent misleads another's model), the proxy refuses to send it anything.
+    /// Unset: not reviewed, so not reachable.
     /// </summary>
     public string? Pin { get; init; }
 }

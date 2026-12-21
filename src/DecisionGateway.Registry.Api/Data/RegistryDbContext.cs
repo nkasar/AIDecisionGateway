@@ -56,6 +56,9 @@ public sealed class AgentRow : IRegistryItem
     /// <summary>Agents it may ask to act for it (P3.5).</summary>
     public string[] DelegatesTo { get; set; } = [];
     public int? MaxDelegationDepth { get; set; }
+
+    /// <summary><see cref="A2aBinding"/> as JSON (P3.5); null when other agents can't ask it.</summary>
+    public string? A2a { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }

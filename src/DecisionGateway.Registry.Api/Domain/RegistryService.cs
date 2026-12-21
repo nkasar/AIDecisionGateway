@@ -61,7 +61,7 @@ public sealed record AgentView(
     string Id, string Description, string Owner, AgentAutonomy Autonomy, int RiskTier, LifecycleStatus Status,
     EnforcementMode Enforcement, DateOnly? ReviewBy, int Version, string LastChangedBy, DateTimeOffset UpdatedAt, string[] Tools,
     AgentLimits? Limits = null, DataClassification? MaxClassification = null, bool? RequireDpop = null,
-    string[]? DelegatesTo = null, int? MaxDelegationDepth = null);
+    string[]? DelegatesTo = null, int? MaxDelegationDepth = null, A2aBinding? A2a = null);
 
 public sealed record ToolView(
     string Id, string Description, string Owner, int RiskTier, SideEffect SideEffect, LifecycleStatus Status,
@@ -197,7 +197,7 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         {
             Id = a.Id, Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier,
             Status = a.Status, Enforcement = a.Enforcement, Limits = LimitsOf(a), MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop,
-            DelegatesTo = a.DelegatesTo, MaxDelegationDepth = a.MaxDelegationDepth,
+            DelegatesTo = a.DelegatesTo, MaxDelegationDepth = a.MaxDelegationDepth, A2a = A2aOf(a),
             Tools = live.Where(g => g.Tenant == a.Tenant && g.AgentId == a.Id).Select(g => g.ToolId).Order(StringComparer.Ordinal).ToArray(),
             Tenant = TenantOf(a.Tenant)
         }).ToList();
@@ -567,6 +567,8 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         if (spec.MaxDelegationDepth is < 0 or > GatewayPrincipal.MaxActors - 1)
             throw new RegistryException(400, "INVALID_DELEGATION_DEPTH", $"maxDelegationDepth must be 0 to {GatewayPrincipal.MaxActors - 1}.");
         foreach (var d in spec.DelegatesTo) CheckId(d);
+        if (spec.A2a is { } a2a && (!A2aServerPattern().IsMatch(a2a.Server ?? "") || a2a.Pin is not null && !A2aPinPattern().IsMatch(a2a.Pin)))
+            throw new RegistryException(400, "INVALID_A2A", "a2a.server must match ^[a-z][a-z0-9-]*$ and a2a.pin be sha256:<64 hex> or null.");
     }
 
     private static void CheckTool(ToolDescriptor tool)
@@ -699,7 +701,10 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
         row.RequireDpop = spec.RequireDpop;
         row.DelegatesTo = spec.DelegatesTo;
         row.MaxDelegationDepth = spec.MaxDelegationDepth;
+        row.A2a = spec.A2a is null ? null : Serialize(spec.A2a);
     }
+
+    private static A2aBinding? A2aOf(AgentRow r) => r.A2a is null ? null : JsonSerializer.Deserialize<A2aBinding>(r.A2a, Json);
 
     private static AgentLimits? LimitsOf(AgentRow r) => r.Limits is null ? null : JsonSerializer.Deserialize<AgentLimits>(r.Limits, Json);
 
@@ -717,14 +722,14 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     {
         Description = r.Description, Owner = r.Owner, Autonomy = r.Autonomy, RiskTier = r.RiskTier, Enforcement = r.Enforcement, ReviewBy = r.ReviewBy,
         Limits = LimitsOf(r), MaxClassification = r.MaxClassification, RequireDpop = r.RequireDpop,
-        DelegatesTo = r.DelegatesTo, MaxDelegationDepth = r.MaxDelegationDepth
+        DelegatesTo = r.DelegatesTo, MaxDelegationDepth = r.MaxDelegationDepth, A2a = A2aOf(r)
     };
 
     private static AgentSpec SpecOf(AgentDescriptor a) => new()
     {
         Description = a.Description, Owner = a.Owner, Autonomy = a.Autonomy, RiskTier = a.RiskTier, Enforcement = a.Enforcement, Limits = a.Limits,
         MaxClassification = a.MaxClassification, RequireDpop = a.RequireDpop,
-        DelegatesTo = a.DelegatesTo, MaxDelegationDepth = a.MaxDelegationDepth
+        DelegatesTo = a.DelegatesTo, MaxDelegationDepth = a.MaxDelegationDepth, A2a = a.A2a
     };
 
     public static ToolDescriptor ToDescriptor(ToolRow r) =>
@@ -751,11 +756,17 @@ public sealed partial class RegistryService(RegistryDbContext db, TimeProvider c
     private static AgentView View(AgentRow r, Dictionary<string, string> authors, Dictionary<string, string[]> tools) => new(
         r.Id, r.Description, r.Owner, r.Autonomy, r.RiskTier, r.Status, r.Enforcement, r.ReviewBy, r.CurrentVersion,
         authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, tools.GetValueOrDefault(r.Id, []), LimitsOf(r), r.MaxClassification, r.RequireDpop,
-        r.DelegatesTo, r.MaxDelegationDepth);
+        r.DelegatesTo, r.MaxDelegationDepth, A2aOf(r));
 
     private static ToolView View(ToolRow r, Dictionary<string, string> authors, Dictionary<string, string[]> agents) => new(
         r.Id, r.Description, r.Owner, r.RiskTier, r.SideEffect, r.Status, r.Enforcement, r.CurrentVersion,
         authors.GetValueOrDefault(r.Id, ""), r.UpdatedAt, ToDescriptor(r), agents.GetValueOrDefault(r.Id, []));
+
+    [GeneratedRegex("^[a-z][a-z0-9-]*$")]
+    private static partial Regex A2aServerPattern();
+
+    [GeneratedRegex("^sha256:[0-9a-f]{64}$")]
+    private static partial Regex A2aPinPattern();
 
     [GeneratedRegex("^[a-z0-9][a-z0-9._-]{1,62}$")]
     private static partial Regex IdPattern();

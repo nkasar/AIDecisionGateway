@@ -26,11 +26,14 @@ public sealed record AgentSpec
     /// <summary>Most hops in a chain it is in (P3.5); unset: 2.</summary>
     public int? MaxDelegationDepth { get; init; }
 
+    /// <summary>How other agents reach it, and the agent card reviewed (P3.5).</summary>
+    public A2aBinding? A2a { get; init; }
+
     // A record compares arrays by reference; an edit that changes nothing must compare equal.
     public bool Equals(AgentSpec? other) => other is not null
         && (Description, Owner, Autonomy, RiskTier, Enforcement, ReviewBy, Limits, MaxClassification, RequireDpop, MaxDelegationDepth)
            == (other.Description, other.Owner, other.Autonomy, other.RiskTier, other.Enforcement, other.ReviewBy, other.Limits, other.MaxClassification, other.RequireDpop, other.MaxDelegationDepth)
-        && DelegatesTo.SequenceEqual(other.DelegatesTo, StringComparer.Ordinal);
+        && DelegatesTo.SequenceEqual(other.DelegatesTo, StringComparer.Ordinal) && A2a == other.A2a;
 
     public override int GetHashCode() => HashCode.Combine(Description, Owner, Autonomy, RiskTier, Limits, MaxClassification, DelegatesTo.Length, MaxDelegationDepth);
 }
@@ -56,6 +59,9 @@ public static class Rules
             reasons.Add($"may now ask {string.Join(", ", added)} to act for it");
         if ((after.MaxDelegationDepth ?? AgentDescriptor.DefaultMaxDelegationDepth) > (before.MaxDelegationDepth ?? AgentDescriptor.DefaultMaxDelegationDepth))
             reasons.Add("delegation depth raised");
+        // Like an MCP pin: a new card is new text other agents' models will read, so it is reviewed.
+        if (after.A2a is { } card && before.A2a != card)
+            reasons.Add(before.A2a is null ? "now reachable by other agents (A2A)" : before.A2a.Pin != card.Pin ? "A2A card pin changed" : "A2A binding changed");
         return [.. reasons];
     }
 

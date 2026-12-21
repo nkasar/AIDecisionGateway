@@ -205,8 +205,15 @@ JSON-RPC `message/send` to `/a2a/{agent}`, with the caller's gateway token and D
 4. The agent asked exchanges that token at the STS, once, for its own gateway token, bound to its own key, in the new
    chain and with only the scopes both hold. Every tool call it then makes is decided as usual, with the user's rights.
 
-Only `message/send` for now (`message/stream` gets `-32004`). The agents the proxy can reach are configuration
-(`A2aProxy__Agents__<id>: <url>`) until registered, pinned agent cards arrive (P3.5 slice 3).
+Only `message/send` for now (`message/stream` gets `-32004`).
+
+**Agent cards are pinned** (slice 3), like MCP tool descriptions. An agent can be asked only if its manifest has an
+`a2a` binding: `{ "server": "<name>", "pin": "sha256:..." }`. The proxy reads its card from
+`<A2aProxy:Servers:name>/.well-known/agent-card.json` and sends nothing unless the card hashes (canonical JSON, every
+field) to the pin: a changed description or skill, which is what the asking agent's model reads, gets `-32053` until
+someone reviews it. The proxy's `GET /` shows each card's status and current pin, which is what a reviewer copies into
+the manifest; a new or changed pin sends the agent back for review in the registry. The card's `url` must be on the
+configured server's origin, and the proxy follows no redirects, so a card can't point it anywhere else.
 
 ## Building an agent (.NET SDK)
 
@@ -1038,7 +1045,7 @@ src/
   DecisionGateway.Enforcement.Core enforcement point library: decision/tool-token clients, obligations, outcome mapping
   DecisionGateway.Proxy            YARP gateway proxy for HTTP tools                + Dockerfile
   DecisionGateway.McpProxy         MCP gateway proxy: filtered tools/list, pinning, enforced tools/call + Dockerfile
-  DecisionGateway.A2aProxy         A2A gateway proxy: decided message/send, a token only the agent asked can use + Dockerfile
+  DecisionGateway.A2aProxy         A2A gateway proxy: pinned agent cards, decided message/send, a token only the agent asked can use + Dockerfile
   DecisionGateway.Sdk              for agents: gateway tokens, PDP client, proxy HTTP handler, MCP connection, refusals
   DecisionGateway.Sdk.ExtensionsAI for agents on Microsoft.Extensions.AI: UseDecisionGateway()
   DecisionGateway.Sdk.SemanticKernel for agents on Semantic Kernel: function invocation filter

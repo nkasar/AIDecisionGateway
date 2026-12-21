@@ -13,10 +13,14 @@ public sealed class A2aProxyOptions
     public const string Section = "A2aProxy";
 
     /// <summary>
-    /// Agent id to its A2A endpoint (JSON-RPC over HTTP), e.g. <c>support-copilot</c> → <c>http://support-copilot:8080/a2a</c>.
-    /// Agents not listed can't be asked. (Registered, pinned agent cards replace this in P3.5 slice 3.)
+    /// A2A server name (an agent's <c>a2a.server</c> in the registry) to its origin, e.g. <c>analytics</c> →
+    /// <c>http://analytics:8080</c>. The card is read from <c>/.well-known/agent-card.json</c> there, and its <c>url</c>
+    /// must be on the same origin.
     /// </summary>
-    public Dictionary<string, string> Agents { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> Servers { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>How long a checked card is reused before it is read (and checked) again; a registry change rereads it at once.</summary>
+    public int CardSeconds { get; set; } = 60;
 
     /// <summary>Largest answer passed back from the agent asked; a bigger one is refused.</summary>
     public int MaxResponseBytes { get; set; } = 1024 * 1024;
@@ -29,7 +33,7 @@ public sealed class A2aProxyOptions
 /// seconds, bound to the decision, exchanged once for its own gateway token with <c>act = [asked, ...caller]</c>. The
 /// caller's token and proof never leave the proxy. Fails closed.
 /// </summary>
-public sealed class A2aForwarder(A2aClient gateway, IHttpClientFactory http, IOptions<A2aProxyOptions> options,
+public sealed class A2aForwarder(A2aClient gateway, AgentCards cards, IHttpClientFactory http, IOptions<A2aProxyOptions> options,
     IOptions<EnforcementOptions> enforcement, DpopGuard dpop, ILogger<A2aForwarder> logger)
 {
     public const string SendMethod = "message/send";
@@ -38,7 +42,7 @@ public sealed class A2aForwarder(A2aClient gateway, IHttpClientFactory http, IOp
 
     /// <summary>JSON-RPC error codes: the standard ones, A2A's unsupported operation, and the gateway's own.</summary>
     public const int ParseError = -32700, InvalidRequest = -32600, MethodNotFound = -32601, UnsupportedOperation = -32004,
-        DelegationDenied = -32050, UnknownAgent = -32051, GatewayUnavailable = -32052;
+        DelegationDenied = -32050, UnknownAgent = -32051, GatewayUnavailable = -32052, CardNotReviewed = -32053;
 
     public async Task<IResult> ForwardAsync(HttpContext context, string agent, CancellationToken ct)
     {
@@ -57,8 +61,15 @@ public sealed class A2aForwarder(A2aClient gateway, IHttpClientFactory http, IOp
         var method = (string)rpc["method"]!;
         if (method == StreamMethod) return Error(400, id, UnsupportedOperation, "Streaming (message/stream) isn't offered by the gateway yet; use message/send.");
         if (method != SendMethod) return Error(400, id, MethodNotFound, $"Only {SendMethod} is offered through the gateway.");
-        if (!options.Value.Agents.TryGetValue(agent, out var endpoint))
-            return Error(404, id, UnknownAgent, $"No A2A agent '{agent}' is offered through the gateway.");
+        var tenant = context.User.FindFirst("tid")?.Value ?? Tenancy.Default;
+        CardEntry? card;
+        try { card = await cards.GetAsync(tenant, agent, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Registry unavailable; refusing the message to {Agent}", agent);
+            return Error(503, id, GatewayUnavailable, "The gateway can't look the agent up right now; nothing was sent.");
+        }
+        if (card is null) return Error(404, id, UnknownAgent, $"No A2A agent '{agent}' is offered through the gateway.");
 
         A2aDecision decision;
         try
@@ -79,6 +90,14 @@ public sealed class A2aForwarder(A2aClient gateway, IHttpClientFactory http, IOp
                     ["decisionId"] = decision.DecisionId,
                     ["reasons"] = JsonSerializer.SerializeToNode(decision.Reasons, JsonSerializerOptions.Web)
                 });
+
+        // Decided first, so a refusal says why; but nothing goes to an agent whose card isn't the one reviewed.
+        if (!card.Reachable)
+            return card.Status == CardStatus.Unreachable
+                ? Error(502, id, GatewayUnavailable, $"{agent} can't be reached; nothing was sent.")
+                : Error(403, id, CardNotReviewed, $"{agent}'s agent card is not the one reviewed ({card.Status}); nothing was sent.",
+                    new JsonObject { ["decisionId"] = decision.DecisionId, ["status"] = card.Status.ToString() });
+        var endpoint = card.Endpoint!;
 
         string asked;
         try { asked = await gateway.TokenForAsync(token, agent, decision.DecisionId, ct); }

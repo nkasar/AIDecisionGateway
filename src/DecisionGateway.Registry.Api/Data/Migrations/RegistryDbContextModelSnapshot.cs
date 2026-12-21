@@ -31,6 +31,9 @@ namespace DecisionGateway.Registry.Api.Data.Migrations
                     b.Property<string>("Id")
                         .HasColumnType("text");
 
+                    b.Property<string>("A2a")
+                        .HasColumnType("text");
+
                     b.Property<string>("Autonomy")
                         .IsRequired()
                         .HasColumnType("text");

@@ -162,6 +162,9 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   is forwarded; the agent asked gets a 60-second token only it can exchange, once, never the caller's token; another
   agent can't exchange it; the proxy fails closed without a decision. Live: support-copilot asking invoice-assistant
   through the proxy (403, `-32050`), and a bound token sent without its proof (401).
+- **Agent cards (P3.5 slice 3).** Pinned by `A2aTests`: a card whose description changed is refused (`-32053`, no token
+  minted, nothing sent); an unreviewed card likewise; a card whose `url` leaves its server's origin (cloud metadata) is
+  refused even when pinned. `RulesTests`: a new or changed pin sends the agent back for review.
 - **Tenant crossing.** Approvals carried a tenant that nothing checked. With the same names in two tenants, a call could
   find the other's open request and use its grant; approvers saw and could decide every tenant's requests, read its log
   and got its emails. Every lookup now names the tenant, and the grant is signed with it. Separately, any tenant's

@@ -184,18 +184,18 @@ public static class RegistryEndpoints
 
 public sealed record NewAgent(string Id, string Description, string Owner, AgentAutonomy Autonomy, int RiskTier,
     EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, AgentLimits? Limits = null,
-    string[]? DelegatesTo = null, int? MaxDelegationDepth = null)
+    string[]? DelegatesTo = null, int? MaxDelegationDepth = null, A2aBinding? A2a = null)
 {
     public AgentSpec Spec => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits,
-        DelegatesTo = DelegatesTo ?? [], MaxDelegationDepth = MaxDelegationDepth };
+        DelegatesTo = DelegatesTo ?? [], MaxDelegationDepth = MaxDelegationDepth, A2a = A2a };
 }
 
 public sealed record AgentSpecBody(string Description, string Owner, AgentAutonomy Autonomy, int RiskTier,
     EnforcementMode Enforcement = EnforcementMode.Enforce, DateOnly? ReviewBy = null, string? Reason = null, AgentLimits? Limits = null,
-    string[]? DelegatesTo = null, int? MaxDelegationDepth = null)
+    string[]? DelegatesTo = null, int? MaxDelegationDepth = null, A2aBinding? A2a = null)
 {
     public AgentSpec ToSpec() => new() { Description = Description, Owner = Owner, Autonomy = Autonomy, RiskTier = RiskTier, Enforcement = Enforcement, ReviewBy = ReviewBy, Limits = Limits,
-        DelegatesTo = DelegatesTo ?? [], MaxDelegationDepth = MaxDelegationDepth };
+        DelegatesTo = DelegatesTo ?? [], MaxDelegationDepth = MaxDelegationDepth, A2a = A2a };
 }
 
 public static class RegistryStartup

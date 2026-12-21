@@ -9,6 +9,7 @@
     "status": "Approved",
     "tools": [ "invoices.get", "payments.pay", "email.send", "mail.read" ],
     "delegatesTo": [ "support-copilot" ],
+    "a2a": { "server": "invoice-assistant", "pin": null },
     "limits": { "costPerRunUsd": 0.25, "costPerDayUsd": 50 }
   },
   {
@@ -19,7 +20,8 @@
     "riskTier": 2,
     "maxClassification": "Confidential",
     "status": "Approved",
-    "tools": [ "kb.search", "tickets.create", "invoices.get", "tickets.get" ]
+    "tools": [ "kb.search", "tickets.create", "invoices.get", "tickets.get" ],
+    "a2a": { "server": "support-copilot", "pin": null }
   },
   {
     "id": "report-bot",
