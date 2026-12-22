@@ -27,7 +27,8 @@ case "${1:-}" in
     rm -rf "$state"; mkdir -p "$state"
     disks > "$state/disks"; containers > "$state/containers"; date +%s > "$state/began"
     ( while [ -f "$state/began" ]; do echo "t $(date +%s)"; disks; sleep 1; done ) > "$state/samples" 2>/dev/null < /dev/null &
-    echo "Counting."
+    # Runners differ, and results only compare on the same kind.
+    echo "Machine: $(nproc) x $(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo), disks: $(disks | cut -d' ' -f1 | tr '\n' ' ')"
     ;;
   report)
     [ -f "$state/began" ] || { echo "Run start first."; exit 0; }
@@ -42,6 +43,7 @@ case "${1:-}" in
         { r[NR] = $1; if ($2 > 10) slow++ }
         END { printf "  disk %-10s writes a second: p50 %d  p90 %d  p99 %d  max %d; %d of %d s with a mean wait over 10 ms\n", d, r[int((NR+1)*.5)], r[int((NR+1)*.9)], r[int((NR+1)*.99)], r[NR], slow, NR }'
     done
+    echo "  Dashboard errors about its in-memory database being full: $(docker compose logs --no-color aspire-dashboard 2>/dev/null | grep -ciE 'disk is full|no space left')"
     echo "  By container (the largest):           writes        MB    log MB"
     containers | awk 'NR == FNR { n[$1] = $2; kb[$1] = $3; log_[$1] = $4; next }
       { printf "%d %s %.1f %.1f\n", $2 - n[$1], $1, ($3 - kb[$1]) / 1024, ($4 - log_[$1]) / 1024 }' "$state/containers" - \

@@ -24,6 +24,10 @@ on:
         description: "Log every internal call, as before December 22, 2026 (to compare)"
         type: boolean
         default: false
+      dashboard_on_disk:
+        description: "Keep the Aspire dashboard's database on the disk, as before December 22, 2026 (to compare)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,6 +38,8 @@ jobs:
     timeout-minutes: 120
     env:
       COMPOSE_FILE: docker-compose.yml:docker-compose.durable.yml:docker-compose.ha.yml${{ inputs.verbose_logs && ':docker-compose.verbose-logs.yml' || '' }}
+      DASHBOARD_TMPFS: ${{ inputs.dashboard_on_disk && '/unused' || '/tmp:size=512m' }}
+      DASHBOARD_MAX_TRACES: ${{ inputs.dashboard_on_disk && '100000' || '10000' }}
       RATE: ${{ inputs.rate || '100' }}
       DURATION: ${{ inputs.duration || '120' }}
     steps:

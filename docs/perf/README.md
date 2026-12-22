@@ -150,6 +150,23 @@ over 10 ms, the slowest 80.2 ms.
 - `uncached` asks OpenFGA on every call, so more is logged to the same disk. That could be why it is worse; not measured.
 - `guardrails` is a separate problem: the time is in the content checks.
 
+**What writes to that disk: the Aspire dashboard (runs of 5674846, two with quiet logs and two with the old ones).**
+
+| Run | Logs | Runner's disk | `decide` p99 | `uncached` p99 | `guardrails` p99 |
+|---|---|---|---|---|---|
+| 51130926352 | quiet | NVMe | 17.6 | 32.7 | 97.8 |
+| 51130940167 | quiet | NVMe | 20.7 | 41.2 | 111.8 |
+| 51130932280 | verbose | sda | 37.8 | 83.3 | 240.5 |
+| 51130947738 | verbose | sda | 38.9 | 86.0 | 259.3 |
+
+- **This does not show that quiet logs help.** By chance both quiet runs got the runners with NVMe disks. The verbose
+  logs came to about 18 MB of some 18,500 MB written, too little to matter for the disk.
+- In every run the Aspire dashboard made 17.7 to 19.9 GB of the writes in 407 s (about 2 million writes); PostgreSQL
+  made about 0.4 GB. The dashboard keeps its telemetry in a SQLite database under `/tmp` in its container.
+- So the audit's commits share the disk with a development tool. The dashboard's database is now in memory, with its
+  newest 10,000 traces (about 150 MB for the decision path alone; the default of 100,000 traces would pass 1 GB). For
+  the comparison, `gh workflow run load -f dashboard_on_disk=true` runs with the old setup.
+
 ### Soak (30 minutes, 100 decisions a second, 180,001 decisions)
 
 - **No growth:** decision-service replicas 357 → 361 MB and 326 → 334 MB, proxies +10–15 MB, Redis and OpenFGA flat;
