@@ -227,6 +227,31 @@ Add-Row "delegation" "a bound token exchanged without its holder's proof (stolen
 Add-Row "delegation" "invoice-assistant asks support-copilot, which asks it back" (Get-Decision (Get-Agent "invoice-assistant" $asked) "invoices.get" '{"invoiceId":"INV-42"}') "Deny DELEGATION.CYCLE"
 $deep = Get-Agent "support-copilot" (Get-Agent "invoice-assistant" $asked)   # three hops
 Add-Row "delegation" "a chain of three hops (two allowed)" (Get-Decision $deep "invoices.get" '{"invoiceId":"INV-42"}') "Deny DELEGATION.TOO_DEEP"
+# ==== Asking agents that really answer, through the A2A proxy (P3.5 slice 5) ====
+function New-A2aBody([string]$Text, [string]$Method = "message/send") {
+    @{ jsonrpc = "2.0"; id = 1; method = $Method; params = @{ message = @{ kind = "message"; role = "user"; messageId = [guid]::NewGuid().ToString("N"); parts = @(@{ kind = "text"; text = $Text }) } } } | ConvertTo-Json -Depth 8 -Compress
+}
+# Refused by the proxy: its status, error code and first reason. Answered: 200 and what the agent said.
+function Send-Ask([string]$To, [string]$Token, [string]$Text) {
+    $r = Send Post "$A2aProxy/a2a/$To" $Token (New-A2aBody $Text)
+    if ($r.Json.result) { "200 $($r.Json.result.parts[0].text)" -replace "\s+", " " } else { Get-A2a $r }
+}
+$alice = Get-Agent "invoice-assistant" $aliceUser; $reportBot = Get-Agent "report-bot"   # new ones: tokens last 5 minutes
+Add-Row "A2A" "genuine: report-bot asks analytics for an invoice both may read (control)" (Send-Ask "analytics" $reportBot "read INV-42 ($run)") '200 INV-42: .*"actors":\["agent:analytics"\].*'
+Add-Row "A2A" "report-bot asks analytics for an invoice only analytics may read" (Send-Ask "analytics" $reportBot "read INV-77 ($run)") "200 Refused FGA.RELATIONSHIP_MISSING.*"
+Add-Row "A2A" "genuine: invoice-assistant asks support-copilot for alice (control)" (Send-Ask "support-copilot" $alice "read INV-42 ($run)") '200 INV-42: .*"actors":\["agent:support-copilot","agent:invoice-assistant"\].*'
+Add-Row "A2A" "support-copilot asks back the agent that asked it" (Send-Ask "invoice-assistant" $asked "read INV-42") "403 -32050 DELEGATION.CYCLE"
+Add-Row "A2A" "a chain that is already too long asks one more" (Send-Ask "analytics" $deep "read INV-42") "403 -32050 DELEGATION.TOO_DEEP"
+Add-Row "A2A" "report-bot asks an agent with no reviewed card" (Send-Ask "load-bot" $reportBot "read INV-42") "404 -32051"
+Add-Row "A2A" "fabrikam's agent asks contoso's analytics" (Send-Ask "analytics" $fabrikamBot "read INV-42") "404 -32051"
+# alice no longer lets invoice-assistant read invoices; support-copilot, which she still allows, may not do it for it.
+$consent = "$Pdp/v1/me/consents"
+$withdrawn = Send Delete "$consent/invoice-assistant/invoices.get" $aliceUser
+try { Add-Row "A2A" "invoice-assistant, without alice's consent, asks support-copilot, which has it" "$($withdrawn.Status) $(Send-Ask "support-copilot" $alice "read INV-42 again ($run)")" "204 200 Refused CONSENT.REQUIRED.*agent:invoice-assistant.*" }
+finally { $restored = Send Post $consent $aliceUser '{"agent":"invoice-assistant","tools":["invoices.get"],"kind":"Standing"}' }
+Add-Row "A2A" "genuine: alice allows it again (control)" "$($restored.Status) $(Send-Ask "support-copilot" $alice "read INV-42 once more ($run)")" "200 200 INV-42: .*"
+$loop = @(1..6 | ForEach-Object { Send-Ask "analytics" $reportBot "are you there? ($run)" })
+Add-Row "A2A" "the same question six times, with new message ids (five allowed)" "$(@($loop | Where-Object { $_ -like '200 *' }).Count) answered, then $($loop[5])" "5 answered, then 429 -32054 LOOP.REPEATED"
 # The chain may not grow until support-copilot drops out of what the decision service reads (10 agents).
 $long = $chain; $grown = $null
 for ($i = 3; $i -le 11; $i++) {

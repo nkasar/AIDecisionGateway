@@ -17,6 +17,12 @@ x-otel: &otel
   OTEL_EXPORTER_OTLP_ENDPOINT: http://aspire-dashboard:18889
   OTEL_METRIC_EXPORT_INTERVAL: "5000"
 
+x-a2a-agent: &a2a-agent
+  Gateway__Tool__MetadataAddress: http://sts:8080/.well-known/openid-configuration
+  Gateway__Tool__RequireHttpsMetadata: "false"
+  Gateway__Agent__StsTokenUrl: http://sts:8080/connect/token
+  Gateway__Agent__ProxyUrl: http://proxy:8080
+
 services:
   # Traces, metrics and logs (DEVELOPMENT ONLY: no sign-in). Open http://localhost:18888.
   aspire-dashboard:
@@ -472,8 +478,8 @@ services:
       - email-mcp
     restart: unless-stopped
 
-  # P3.5: the enforcement point for one agent asking another (A2A JSON-RPC message/send and message/stream at /a2a/{agent}). The agents it
-  # can reach are listed as A2aProxy__Agents__<id>: <url>; the demo agents come with P3.5 slice 5.
+  # P3.5: the enforcement point for one agent asking another (A2A JSON-RPC message/send and message/stream at /a2a/{agent}).
+  # Which agents can be asked, and their pinned cards, comes from the registry.
   a2a-proxy:
     build:
       context: .
@@ -489,20 +495,65 @@ services:
       Gateway__Enforcement__StsTokenUrl: http://sts:8080/connect/token
       Gateway__Enforcement__ClientId: gateway-a2a-proxy
       Gateway__Enforcement__ClientSecret: dev-only-gateway-a2a-proxy-secret   # throwaway test value
-      # Agents and their pinned cards come from the registry; A2aProxy__Servers__<name>: <origin> says where each card is.
-      # The test agents' cards aren't reviewed yet (pin null) and their servers come with P3.5 slice 5, so nothing is sent.
+      # Where each registered agent's card is.
+      A2aProxy__Servers__analytics: http://analytics-agent:8080
+      A2aProxy__Servers__invoice-assistant: http://invoice-assistant-agent:8080
+      A2aProxy__Servers__support-copilot: http://support-copilot-agent:8080
       Gateway__Registry__Provider: Http
       Gateway__Registry__Url: http://registry:8080
       Gateway__Registry__TokenUrl: http://sts:8080/connect/token
       Gateway__Registry__ClientId: gateway-a2a-proxy
       Gateway__Registry__ClientSecret: dev-only-gateway-a2a-proxy-secret   # throwaway test value
-    networks: [ default, tools ]
     ports:
       - "5450:8080"   # agents send to http://localhost:5450/a2a/{agent}
     depends_on:
       - pdp
       - sts
       - registry
+    restart: unless-stopped
+
+  # Sample A2A agents (P3.5): asked through the A2A proxy; no published ports, and no route to the tools. They take only
+  # tokens the STS made for them, so another container calling them directly gets a 401.
+  analytics-agent:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.A2aAgents/Dockerfile
+    image: decision-gateway/sample-a2a-agent:dev
+    environment:
+      <<: [ *otel, *a2a-agent ]
+      OTEL_SERVICE_NAME: analytics-agent
+      Sample__Agent: analytics
+      Sample__Url: http://analytics-agent:8080/a2a   # on the card, so part of its pin
+      Gateway__Tool__Audience: a2a:analytics
+      Gateway__Agent__ClientSecret: dev-only-analytics-secret   # throwaway test value
+    restart: unless-stopped
+
+  invoice-assistant-agent:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.A2aAgents/Dockerfile
+    image: decision-gateway/sample-a2a-agent:dev
+    environment:
+      <<: [ *otel, *a2a-agent ]
+      OTEL_SERVICE_NAME: invoice-assistant-agent
+      Sample__Agent: invoice-assistant
+      Sample__Url: http://invoice-assistant-agent:8080/a2a   # on the card, so part of its pin
+      Gateway__Tool__Audience: a2a:invoice-assistant
+      Gateway__Agent__ClientSecret: dev-only-invoice-assistant-secret   # throwaway test value
+    restart: unless-stopped
+
+  support-copilot-agent:
+    build:
+      context: .
+      dockerfile: samples/DecisionGateway.Samples.A2aAgents/Dockerfile
+    image: decision-gateway/sample-a2a-agent:dev
+    environment:
+      <<: [ *otel, *a2a-agent ]
+      OTEL_SERVICE_NAME: support-copilot-agent
+      Sample__Agent: support-copilot
+      Sample__Url: http://support-copilot-agent:8080/a2a   # on the card, so part of its pin
+      Gateway__Tool__Audience: a2a:support-copilot
+      Gateway__Agent__ClientSecret: dev-only-support-copilot-secret   # throwaway test value
     restart: unless-stopped
 
   payments-mcp:
@@ -553,6 +604,7 @@ services:
       AGENT_MCP_URL: http://mcp-proxy:8080/mcp
       AGENT_KEYCLOAK_URL: http://keycloak:8080/realms/gateway   # tokens still carry iss=http://localhost:8081/...
       AGENT_DIRECT_TOOL_URL: http://invoices-api:8080/invoices/INV-42
+      AGENT_DIRECT_A2A_URL: http://analytics-agent:8080/a2a
       AGENT_APPROVALS_URL: http://approvals:8080   # the scripted stand-in for bob deciding in the portal
       AGENT_PHONE_URL: http://mock-authenticator:8080   # the scripted stand-in for alice tapping Confirm on her phone
       AGENT_FGA_URL: http://openfga:8080   # the scenarios' own invoices, so that a second run the same day isn't over their total
@@ -561,6 +613,7 @@ services:
       - mcp-proxy
       - approvals
       - mock-authenticator
+      - analytics-agent
 
 networks:
   tools:

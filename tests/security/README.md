@@ -162,6 +162,11 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   is forwarded; the agent asked gets a 60-second token only it can exchange, once, never the caller's token; another
   agent can't exchange it; the proxy fails closed without a decision. Live: support-copilot asking invoice-assistant
   through the proxy (403, `-32050`), and a bound token sent without its proof (401).
+- **Agents asking agents that answer (P3.5 slice 5).** Live, against the sample A2A agents: report-bot asks analytics for
+  an invoice only analytics may read; an agent asks back the one that asked it; a chain already too long asks one more; an
+  agent without a card is asked; Fabrikam's agent asks Contoso's; invoice-assistant, after alice withdrew its consent,
+  asks support-copilot, which still has hers; the same question six times under new message ids. The sample agent also
+  asks analytics directly, past the proxy (401). Unit tests only: a changed card, and budgets used up further up a chain.
 - **Loops, budgets and consent in chains (P3.5 slice 4).** `A2aTests`: an agent asked back, the same content repeated under
   new message ids, and a task's messages over the limit are refused; a stream is passed on in whole events only and ended
   at its limits. `ConsentTests`, `BudgetTests`: each agent in a chain needs the user's consent and pays from its own

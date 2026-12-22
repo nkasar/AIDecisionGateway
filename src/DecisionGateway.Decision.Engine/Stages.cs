@@ -271,7 +271,9 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
         // P3.5: each agent in the chain was asked by one whose manifest lets it ask.
         checks.AddRange(Delegation.Checks(p.Chain, cacheable));
 
-        var principalForResource = p.PrimaryAgent!;
+        // Whose right to the object counts: the user's, or for agents acting on their own every agent in the chain, so one
+        // that may not see an object doesn't get it by asking an agent that may (P3.5).
+        var principalsForResource = p.Chain;
         // Group membership comes from the user's token on every request instead of being stored in OpenFGA,
         // so it is exactly as fresh as the identity provider's token.
         IReadOnlyList<FgaTuple>? membership = p.IsDelegated && p.Groups is { Count: > 0 } groups
@@ -290,7 +292,7 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
                             ["current_task"] = TaskOf(ctx) ?? ""
                         }));
             checks.Add(new FgaCheck(p.Subject, "allowed_user", toolObj, Cacheable: cacheable, ContextualTuples: membership));
-            principalForResource = p.Subject;
+            principalsForResource = [p.Subject];
         }
 
         if (ctx.ResourceObject is not null && tool.Resource is { } binding)
@@ -301,8 +303,9 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
                 if (ctx.Request.Arguments.TryGetValue(argName, out var v) && v.ValueKind == JsonValueKind.Number)
                     condition[param] = v.GetDouble();
             }
-            checks.Add(new FgaCheck(principalForResource, binding.Relation, ctx.ResourceObject,
-                condition.Count > 0 ? condition : null, Cacheable: cacheable && condition.Count == 0, ContextualTuples: membership));
+            foreach (var who in principalsForResource)
+                checks.Add(new FgaCheck(who, binding.Relation, ctx.ResourceObject,
+                    condition.Count > 0 ? condition : null, Cacheable: cacheable && condition.Count == 0, ContextualTuples: membership));
         }
         return checks;
     }

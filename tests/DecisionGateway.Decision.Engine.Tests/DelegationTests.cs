@@ -39,6 +39,22 @@ public sealed class DelegationTests
         Assert.Contains("agent:support-copilot may not ask agent:invoice-assistant", r.Reasons[0].Message);
     }
 
+    [Theory]
+    [InlineData("agent:report-bot")]   // the agent that asks may not read it
+    [InlineData("agent:analytics")]    // nor the one asked
+    public async Task An_autonomous_agent_gets_no_object_by_asking_one_that_may_have_it(string without)
+    {
+        // P3.5 slice 5: no user in the chain, so every agent in it needs the right to the object itself.
+        var h = new TestHarness();
+        var chain = Autonomous("report-bot", "invoices.read") with { Actors = ["agent:analytics"] };
+        Assert.NotEqual(DecisionOutcome.Deny, (await h.Engine.DecideAsync(Invoice, chain, Ct)).Decision);
+
+        h.Fga.Deny.Add($"{without} can_read invoice:INV-42");
+        var r = await h.Engine.DecideAsync(Invoice, chain, Ct);
+        Assert.Equal((DecisionOutcome.Deny, "FGA.RELATIONSHIP_MISSING"), (r.Decision, r.Reasons[0].Code));
+        Assert.Contains(without, r.Reasons[0].Message);
+    }
+
     [Fact]
     public async Task A_single_agent_has_no_hops()
     {

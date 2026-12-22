@@ -244,6 +244,20 @@ await using (var bot = await Session.StartAsync(null, "report-bot"))
     }
     catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { direct = "unreachable"; }
     Check("report-bot: call invoices-api directly", direct, "unreachable");
+
+    // Nor past the A2A proxy: another agent can be reached here, but takes only a token the STS made for it (P3.5).
+    if (Environment.GetEnvironmentVariable("AGENT_DIRECT_A2A_URL") is { Length: > 0 } other)
+    {
+        using var probe = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        using var req = new HttpRequestMessage(HttpMethod.Post, other)
+        {
+            Content = new StringContent("""{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[{"kind":"text","text":"read INV-42"}]}}}""",
+                System.Text.Encoding.UTF8, "application/json")
+        };
+        req.Headers.Authorization = new("Bearer", await bot.Gateway.Tokens.GetTokenAsync());
+        using var resp = await probe.SendAsync(req);
+        Check("report-bot: ask analytics directly, not through the A2A proxy", $"HTTP {(int)resp.StatusCode}", "HTTP 401");
+    }
 }
 
 // ---- Report -------------------------------------------------------------------------------------

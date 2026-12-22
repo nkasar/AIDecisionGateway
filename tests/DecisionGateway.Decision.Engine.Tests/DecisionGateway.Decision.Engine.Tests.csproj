@@ -33,6 +33,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <!-- The classifier holds the model, so the tests take only how it cuts a text. -->
+    <Compile Include="..\..\samples\DecisionGateway.Samples.A2aAgents\Cards.cs" Link="Samples\A2aCards.cs" />
     <Compile Include="..\..\src\DecisionGateway.Guardrails.Classifier\SentenceCutter.cs" Link="Security\SentenceCutter.cs" />
   </ItemGroup>
   <ItemGroup>

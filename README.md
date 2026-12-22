@@ -228,6 +228,17 @@ someone reviews it. The proxy's `GET /` shows each card's status and current pin
 the manifest; a new or changed pin sends the agent back for review in the registry. The card's `url` must be on the
 configured server's origin, and the proxy follows no redirects, so a card can't point it anywhere else.
 
+**Agents acting on their own:** with no user in the chain, every agent in it needs the right to the object itself, so
+report-bot doesn't get an invoice it may not read by asking an agent that may.
+
+**Try it:** `samples/DecisionGateway.Samples.A2aAgents` is one image with three scripted agents (analytics,
+invoice-assistant, support-copilot). They accept only tokens the STS made for them (`AddGatewayToolAuthentication` with
+audience `a2a:<agent>`), exchange each one with the SDK and read invoices through the gateway proxy. In `demo.ps1`,
+report-bot asks analytics for INV-42 and gets it, and is refused INV-77; support-copilot asks invoice-assistant to pay for
+bob and is refused; invoice-assistant asks support-copilot for alice. A change to a card (`Cards.cs`) needs its new pin in
+`policies/manifests/agents.json`; a unit test compares them. A registry database made before these pins keeps its old
+agents: update them there, or start again with `docker compose down -v` (this deletes all the stack's data).
+
 ## Building an agent (.NET SDK)
 
 Four packages for agent code; the agent never holds a tool credential:
@@ -1071,7 +1082,7 @@ src/
 engine/     cedar: the Cedar engine wrapper (Rust), built to WebAssembly for DecisionGateway.Policy
 tools/      DecisionGateway.PolicyTool: validate, test, replay, pack and sign policy bundles
 spikes/     policy-engine: Cedar in-process vs sidecar vs OPA, the measurements behind ADR 0002
-samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, mock authenticator (the users' phones), sample agent
+samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, mock authenticator (the users' phones), sample agent, sample A2A agents
 deploy/     Keycloak realm, Postgres init, the throwaway policy signing key
 policies/   JSON Schemas, fga model + seed tuples, agent and tool manifests, Cedar policies + tests + recorded decisions
 scripts/    demo.ps1, totp.ps1 (a test user's current sign-in code), build-cedar.ps1

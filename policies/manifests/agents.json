@@ -9,7 +9,7 @@
     "status": "Approved",
     "tools": [ "invoices.get", "payments.pay", "email.send", "mail.read" ],
     "delegatesTo": [ "support-copilot" ],
-    "a2a": { "server": "invoice-assistant", "pin": null },
+    "a2a": { "server": "invoice-assistant", "pin": "sha256:54be3626b225fe7c79e67adb04a8f2e10de14800bafd2be9d39c8c5d6c7855a7" },
     "limits": { "costPerRunUsd": 0.25, "costPerDayUsd": 50 }
   },
   {
@@ -21,7 +21,7 @@
     "maxClassification": "Confidential",
     "status": "Approved",
     "tools": [ "kb.search", "tickets.create", "invoices.get", "tickets.get" ],
-    "a2a": { "server": "support-copilot", "pin": null }
+    "a2a": { "server": "support-copilot", "pin": "sha256:50b892e7a849778a3603377237c7d9d042f0c029bf95c730b53b80b5f8166c1e" }
   },
   {
     "id": "report-bot",
@@ -31,7 +31,19 @@
     "riskTier": 1,
     "maxClassification": "Confidential",
     "status": "Approved",
-    "tools": [ "kb.search", "invoices.get" ]
+    "tools": [ "kb.search", "invoices.get" ],
+    "delegatesTo": [ "analytics" ]
+  },
+  {
+    "id": "analytics",
+    "description": "Looks up invoices for other agents' reports (A2A). It gets no more than the agent asking could.",
+    "owner": "group:data-platform",
+    "autonomy": "Autonomous",
+    "riskTier": 1,
+    "maxClassification": "Confidential",
+    "status": "Approved",
+    "tools": [ "invoices.get" ],
+    "a2a": { "server": "analytics", "pin": "sha256:81e333049574bc7852b9cf7ece978412e7ea078debb4161bb48e64fdbe943528" }
   },
   {
     "id": "load-bot",

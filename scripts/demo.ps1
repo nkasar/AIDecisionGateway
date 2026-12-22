@@ -19,6 +19,7 @@ param(
     [string]$Pdp = "http://localhost:5200",
     [string]$Proxy = "http://localhost:5300",
     [string]$McpProxy = "http://localhost:5400",
+    [string]$A2aProxy = "http://localhost:5450",
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
     [string]$Registry = "http://localhost:5500",
     [string]$Approvals = "http://localhost:5700",
@@ -40,7 +41,7 @@ $Secrets = @{
 }
 
 function Wait-Ready {
-    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health", "$Registry/health", "$Approvals/health")
+    $urls = @("$Sts/health", "$Pdp/health", "$Proxy/health", "$McpProxy/health", "$A2aProxy/health", "$Registry/health", "$Approvals/health")
     if (-not $UseDevLogin) { $urls += $Keycloak; $urls += "$Phone/health" }
     foreach ($url in $urls) {
         for ($i = 0; $i -lt 120; $i++) {
@@ -995,6 +996,50 @@ if (-not $UseDevLogin) {
     Add-Check "tenants: fiona's search finds only fabrikam's report-bot" (($fabAudit | ForEach-Object { $_.tenant } | Sort-Object -Unique) -join ",") "fabrikam"
     $fabChain = (Invoke-Admin Get "/v1/audit/verify" "fiona").Body
     Add-Check "tenants: fabrikam's own audit chain verifies" "$($fabChain.valid)" "True"
+}
+
+# ---- Agent to agent (P3.5): one agent asks another through the A2A proxy. The decision service must allow it (the asking
+# agent's manifest lists whom it may ask); the agent asked gets a token of its own in the chain, act = [asked, asking],
+# and each tool call it makes is decided with the rights of everyone in that chain.
+Write-Host "Agents asking agents through the A2A proxy ($A2aProxy)..." -ForegroundColor Cyan
+function Send-A2a([string]$To, [string]$Token, [string]$Text, [string]$Method = "message/send") {
+    $url = "$A2aProxy/a2a/$To"
+    $body = @{ jsonrpc = "2.0"; id = 1; method = $Method; params = @{ message = @{ kind = "message"; role = "user"; messageId = [guid]::NewGuid().ToString("N"); parts = @(@{ kind = "text"; text = $Text }) } } } | ConvertTo-Json -Depth 8 -Compress
+    for ($attempt = 1; ; $attempt++) {
+        try { $resp = Invoke-WebRequest -UseBasicParsing -Method Post $url -Headers (Add-Auth @{} $Token "POST" $url) -ContentType "application/json" -Body $body; Save-DpopNonce $url $resp }
+        catch {
+            $r = $_.Exception.Response
+            if (-not $r) { throw }
+            # No nonce yet, or an old one: refused before anything was done, so send it again once.
+            if ($attempt -eq 1 -and [int]$r.StatusCode -eq 401) { Save-DpopNonce $url $r; continue }
+            $e = (Read-ErrorBody $_).error
+            return "HTTP $([int]$r.StatusCode) $($e.code) $(@($e.data.reasons)[0].code)"
+        }
+        $events = @($resp.Content -split "`n" | Where-Object { $_ -like "data: *" } | ForEach-Object { $_.Substring(6) | ConvertFrom-Json })
+        if ($events.Count -eq 0) { $events = @($resp.Content | ConvertFrom-Json) }
+        $last = $events[-1]
+        $said = if ($last.error) { "error $($last.error.code)" } else { "$($last.result.parts[0].text)" }
+        return "$(if ($events.Count -gt 1) { "$($events.Count) events, " })$said"
+    }
+}
+$cards = (Invoke-RestMethod "$A2aProxy/").agents
+Add-Check "a2a: every agent's card matches its pin" (($cards | ForEach-Object { "$($_.agent)=$($_.status)" }) -join ", ") "analytics=Verified, invoice-assistant=Verified, support-copilot=Verified"
+$bot = Get-AgentToken "report-bot"
+$said = Send-A2a "analytics" $bot "Please read INV-42 for tonight's report ($run)"
+Add-Check "A2A report-bot asks analytics for INV-42" $(if ($said -match '^INV-42: .*"subject":"agent:report-bot"' -and $said -match '"actors":\["agent:analytics"\]') { "read by analytics for report-bot" } else { $said }) "read by analytics for report-bot"
+$said = Send-A2a "analytics" $bot "Please read INV-42, streaming ($run)" "message/stream"
+Add-Check "a2a: the same, as a stream" $(if ($said -match '^2 events, INV-42: ') { "2 events, the invoice last" } else { $said }) "2 events, the invoice last"
+Add-Check "a2a: report-bot asks for INV-77, which only analytics may read" ((Send-A2a "analytics" $bot "Please read INV-77 ($run)") -replace ":.*") "Refused FGA.RELATIONSHIP_MISSING"
+$bobCopilot = Get-DelegatedToken "bob" "support-copilot"
+Add-Check "A2A support-copilot asks invoice-assistant to pay for bob" (Send-A2a "invoice-assistant" $bobCopilot "Please pay INV-42 ($run)") "HTTP 403 -32050 DELEGATION.NOT_ALLOWED"
+$aliceAsks = Get-DelegatedToken "alice" "invoice-assistant"
+$said = Send-A2a "support-copilot" $aliceAsks "What is the status of INV-42? ($run)"
+Add-Check "a2a: invoice-assistant asks support-copilot for alice: act = [B, A]" $(if ($said -match '"actors":\["agent:support-copilot","agent:invoice-assistant"\]') { "support-copilot, invoice-assistant" } else { $said }) "support-copilot, invoice-assistant"
+1..5 | ForEach-Object { Send-A2a "analytics" $bot "Are you there? ($run)" | Out-Null }
+Add-Check "a2a: the same question a sixth time is a loop" (Send-A2a "analytics" $bot "Are you there? ($run)") "HTTP 429 -32054 LOOP.REPEATED"
+if (-not $UseDevLogin) {
+    $asks = @((Invoke-Admin Get "/v1/audit/decisions?user=bob&outcome=Deny&limit=50" "carol").Body.items | Where-Object { $_.kind -eq "delegation" })
+    Add-Check "a2a: bob's refused ask is in the audit" "$($asks[0].reasons[0].code) $(@($asks[0].actors) -join ', ')" "DELEGATION.NOT_ALLOWED agent:invoice-assistant, agent:support-copilot"
 }
 
 $verify = Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers $adminHeaders

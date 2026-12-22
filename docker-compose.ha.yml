@@ -57,6 +57,12 @@ services:
     depends_on:
       - redis
 
+  analytics-agent: &through-lb
+    environment:
+      Gateway__Agent__ProxyUrl: http://lb:5300
+  invoice-assistant-agent: *through-lb
+  support-copilot-agent: *through-lb
+
   sample-agent:
     environment:
       AGENT_PDP_URL: http://lb:5200

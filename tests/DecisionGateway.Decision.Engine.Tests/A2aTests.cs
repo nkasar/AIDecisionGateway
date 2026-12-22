@@ -466,6 +466,22 @@ public sealed class A2aTests
         Assert.NotEqual(A2aForwarder.ContentHash(Params(Message)), A2aForwarder.ContentHash(Params(Message.Replace("a ticket", "two"))));
     }
 
+    // ---- the sample agents (slice 5) ----------------------------------------------------------------------------
+
+    [Fact]
+    public async Task The_sample_agents_cards_are_the_ones_pinned_in_the_manifests()
+    {
+        var agents = await LoadRegistry().ListAgentsAsync(Ct);
+        Assert.Equal(DecisionGateway.Samples.A2aAgents.Cards.Agents, agents.Where(a => a.A2a is not null).Select(a => a.Id).Order(StringComparer.Ordinal));
+        foreach (var a in agents.Where(a => a.A2a is not null))
+        {
+            // As the A2A proxy sees it: served as text, on the server's name in docker-compose.yml.
+            var card = DecisionGateway.Samples.A2aAgents.Cards.For(a.Id, $"http://{a.Id}-agent:8080/a2a").ToJsonString();
+            var e = AgentCards.Verify(a, Encoding.UTF8.GetBytes(card), new Uri($"http://{a.Id}-agent:8080"));
+            Assert.True(e.Status == CardStatus.Verified, $"{a.Id}: {e.Error} the card's pin is now {e.CurrentPin}");
+        }
+    }
+
     // ---- agent cards (slice 3) ---------------------------------------------------------------------------------
 
     [Fact]
@@ -514,13 +530,5 @@ public sealed class A2aTests
         var r = await SendAsync(Forwarder(up, Cards(up, origin: "not a url")), "support-copilot", Message);
         Assert.Equal((502, A2aForwarder.GatewayUnavailable), (r.Status, (int)r.Body!["error"]!["code"]!));
         Assert.DoesNotContain(up.Seen, s => s.Url == "http://support-copilot.test/a2a");
-    }
-
-    [Fact]
-    public void The_test_agents_are_reachable_only_once_reviewed()
-    {
-        var agents = PolicyTests.Manifests().Agents;
-        Assert.All(agents.Where(a => a.A2a is not null), a => Assert.Null(a.A2a!.Pin));   // their servers come with slice 5
-        Assert.Contains(agents, a => a.Id == "invoice-assistant" && a.A2a is not null);
     }
 }
