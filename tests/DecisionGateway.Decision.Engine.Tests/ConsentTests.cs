@@ -39,6 +39,25 @@ public sealed class ConsentTests
     }
 
     [Fact]
+    public async Task Every_agent_in_a_chain_needs_the_users_consent()
+    {
+        // P3.5: support-copilot has alice's consent, invoice-assistant, which asked it, doesn't.
+        var h = new TestHarness();
+        h.Fga.Deny.Add("user:alice delegator delegation:invoice-assistant/invoices.get");
+        var chain = Delegated("alice", "support-copilot", "invoices.read") with { Actors = ["agent:support-copilot", "agent:invoice-assistant"] };
+        var call = Call("invoices.get", new { invoiceId = "INV-42" });
+
+        var r = await h.Engine.DecideAsync(call, chain, Ct);
+        Assert.Equal(DecisionOutcome.RequireConsent, r.Decision);
+        Assert.Equal("invoice-assistant", r.Consent!.Agent);   // whom to allow, and what the link names
+        Assert.Contains("agent=invoice-assistant", r.Consent.Url);
+        Assert.Contains("agent:invoice-assistant", r.Reasons[0].Message);
+
+        h.Fga.Deny.Clear();
+        Assert.NotEqual(DecisionOutcome.RequireConsent, (await h.Engine.DecideAsync(call, chain, Ct)).Decision);
+    }
+
+    [Fact]
     public async Task The_task_comes_from_the_run_id_else_the_tokens_task()
     {
         var h = new TestHarness();

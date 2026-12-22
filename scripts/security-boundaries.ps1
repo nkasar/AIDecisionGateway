@@ -223,6 +223,8 @@ Add-Row "delegation" "support-copilot pays through invoice-assistant" (Get-Decis
 Add-Row "delegation" "support-copilot emails through invoice-assistant" (Get-Decision $chain "email.send" '{"to":"ap@contoso.com","subject":"x"}') "Deny.*"
 Add-Row "delegation" "support-copilot has invoice-assistant ask for payments.pay" (Get-Outcome (Request-Exchange "invoice-assistant" $support "payments.pay")) "400 invalid_scope"
 Add-Row "delegation" "a bound token exchanged without its holder's proof (stolen or forwarded)" (Get-Outcome (Request-Exchange "support-copilot" $alice -NoSubjectProof)) "400 invalid_dpop_proof"
+# P3.5 slice 4: an agent asked back by one it asked is how two agents loop.
+Add-Row "delegation" "invoice-assistant asks support-copilot, which asks it back" (Get-Decision (Get-Agent "invoice-assistant" $asked) "invoices.get" '{"invoiceId":"INV-42"}') "Deny DELEGATION.CYCLE"
 $deep = Get-Agent "support-copilot" (Get-Agent "invoice-assistant" $asked)   # three hops
 Add-Row "delegation" "a chain of three hops (two allowed)" (Get-Decision $deep "invoices.get" '{"invoiceId":"INV-42"}') "Deny DELEGATION.TOO_DEEP"
 # The chain may not grow until support-copilot drops out of what the decision service reads (10 agents).

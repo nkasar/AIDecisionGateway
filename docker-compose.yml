@@ -472,7 +472,7 @@ services:
       - email-mcp
     restart: unless-stopped
 
-  # P3.5: the enforcement point for one agent asking another (A2A JSON-RPC message/send at /a2a/{agent}). The agents it
+  # P3.5: the enforcement point for one agent asking another (A2A JSON-RPC message/send and message/stream at /a2a/{agent}). The agents it
   # can reach are listed as A2aProxy__Agents__<id>: <url>; the demo agents come with P3.5 slice 5.
   a2a-proxy:
     build:

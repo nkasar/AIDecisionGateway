@@ -29,7 +29,8 @@ public static class ServiceCollectionExtensions
         // RAG filtering (P3.8).
         services.AddOptions<FilterOptions>().BindConfiguration(FilterOptions.Section);
         services.AddSingleton<ObjectFilter>();
-        services.AddSingleton<A2aGate>();   // P3.5
+        services.AddOptions<A2aLimitOptions>().BindConfiguration(A2aLimitOptions.Section);   // P3.5
+        services.AddSingleton<A2aGate>();
         services.AddSingleton<IDecisionStage, StepUpStage>();
         services.AddOptions<TenantLimitOptions>().BindConfiguration(TenantLimitOptions.Section);
         services.AddSingleton<IDecisionStage, BudgetStage>();

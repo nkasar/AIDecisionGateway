@@ -135,7 +135,7 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
             if (a.Status != LifecycleStatus.Approved) return new Reason("PRINCIPAL.AGENT_NOT_APPROVED", $"{actor} is {a.Status}.");
             chain.Add(a);
         }
-        if (Delegation.TooDeep(chain) is { } deep) return deep;   // P3.5
+        if (Delegation.Invalid(chain) is { } deep) return deep;   // P3.5
         var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent!), ct))!;
         if (await KillSwitchStage.FindAsync(killSwitch, p, tool, ct) is { } ks)
             return new Reason($"KILLSWITCH.{ks.Scope.ToString().ToUpperInvariant()}", $"Kill switch active for {ks.Scope} '{ks.Target}': {ks.Reason}");

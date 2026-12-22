@@ -216,7 +216,8 @@ public sealed class ToolTokenClient(HttpClient http, IOptions<EnforcementOptions
 }
 
 /// <summary>What the decision service answers the A2A proxy (P3.5): see <c>A2aGate</c>.</summary>
-public sealed record A2aDecision(string DecisionId, DecisionOutcome Decision, string Agent, IReadOnlyList<string> Chain, IReadOnlyList<Reason> Reasons);
+public sealed record A2aDecision(string DecisionId, DecisionOutcome Decision, string Agent, IReadOnlyList<string> Chain, IReadOnlyList<Reason> Reasons,
+    int? RetryAfterSeconds = null);
 
 /// <summary>
 /// The A2A proxy's calls (P3.5): the decision whether the calling agent may ask another, and, when it may, a token only
@@ -226,11 +227,11 @@ public sealed class A2aClient(HttpClient http, PepTokenProvider pep, IOptions<En
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public async Task<A2aDecision> DecideAsync(string agentToken, string agent, string method, string messageHash, string? runId, CancellationToken ct)
+    public async Task<A2aDecision> DecideAsync(string agentToken, string agent, string method, string messageHash, string? contentHash, string? runId, CancellationToken ct)
     {
         using var msg = new HttpRequestMessage(HttpMethod.Post, $"{options.Value.PdpUrl.TrimEnd('/')}/v1/a2a/decisions")
         {
-            Content = JsonContent.Create(new { agent, method, messageHash, runId }, options: Json)
+            Content = JsonContent.Create(new { agent, method, messageHash, contentHash, runId }, options: Json)
         };
         msg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentToken);
         msg.Headers.TryAddWithoutValidation("X-Pep-Authorization", "Bearer " + await pep.GetAsync(ct));

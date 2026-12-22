@@ -15,6 +15,9 @@ public enum CardStatus { Verified, Mismatch, Unpinned, Unreachable, Invalid }
 public sealed record CardEntry(AgentDescriptor Agent, CardStatus Status, string? CurrentPin, JsonObject? Card, Uri? Endpoint, string? Error)
 {
     public bool Reachable => Status == CardStatus.Verified;
+
+    /// <summary>Whether the card says the agent offers <c>message/stream</c> (<c>capabilities.streaming</c>).</summary>
+    public bool Streams => (Card?["capabilities"] as JsonObject)?["streaming"] is JsonValue v && v.GetValueKind() == JsonValueKind.True;
 }
 
 /// <summary>

@@ -172,8 +172,9 @@ public sealed class DelegationGoldenTests
         var call = Call("payments.pay", new { invoiceId = "INV-42", amount = 2500, currency = "USD" });
         var direct = approvals.Approve(call);
 
-        foreach (var who in new[] { ThroughInvoice, ThroughSupport, Chain("support-copilot"), Chain("invoice-assistant", "invoice-assistant") })
+        foreach (var who in new[] { ThroughInvoice, ThroughSupport, Chain("support-copilot") })
             await Deny(h, call with { Approval = direct }, who, "APPROVAL.GRANT_MISMATCH");
+        await Deny(h, call with { Approval = direct }, Chain("invoice-assistant", "invoice-assistant"), "DELEGATION.CYCLE");   // refused before the grant is read
         await Permitted(h, call with { Approval = direct }, Invoice);
     }
 

@@ -8,6 +8,7 @@ namespace DecisionGateway.Decision.Engine;
 /// Stage 7: rate limits, quotas, cost budgets, run limits and loop detection (P2.4). Every counter a call touches is
 /// checked and charged in one atomic step. Rate and loop counters count every attempt that gets this far; quota,
 /// cost and run-call counters are given back when the call ends up not permitted (denied later, or waiting for approval).
+/// In a chain of agents every agent's own limits count the call (P3.5), so none gets past its budget by asking another.
 /// If the budget store fails, tier 0–1 tools fall back to a limiter local to this node, and tier 2–3 tools fail closed.
 /// </summary>
 public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger, DecisionMetrics? metrics = null, InMemoryBudgetStore? fallback = null,
@@ -49,7 +50,7 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
         if (result.Exceeded is { } over)
         {
             ctx.RetryAt = result.RetryAt ?? over.RetryAt;
-            metrics?.BudgetRefused(over.Code, ctx.Tool!, ctx.Agent);
+            metrics?.BudgetRefused(over.Code, ctx.Tool!, OwnerOf(over, ctx));
             return StageResult.Deny(over.Code, over.Label ?? $"Limit reached ({over.Code}).");
         }
 
@@ -65,14 +66,19 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
             var used = result.Used[i];
             if (used - c.Amount < threshold && used >= threshold)
             {
-                metrics?.BudgetSoftLimit(c.Code, ctx.Tool!, ctx.Agent);
+                var limited = OwnerOf(c, ctx);
+                metrics?.BudgetSoftLimit(c.Code, ctx.Tool!, limited);
                 logger.LogWarning("Soft limit: {Code} at {Used} of {Limit} for {Agent} (owner {Owner}) on {Tool}: {What}",
-                    c.Code, used, c.Limit, ctx.Agent?.Id, ctx.Agent?.Owner, ctx.Tool!.Id, c.Label);
+                    c.Code, used, c.Limit, limited?.Id, limited?.Owner, ctx.Tool!.Id, c.Label);
                 await AlertOwnerAsync(ctx, c, used, ct);
             }
         }
         return StageResult.Ok($"{counters.Count} limits checked");
     }
+
+    /// <summary>The agent a counter limits: the one calling, or another in its chain.</summary>
+    private static AgentDescriptor? OwnerOf(BudgetCounter c, DecisionContext ctx) =>
+        c.Agent is null ? ctx.Agent : ctx.Chain.FirstOrDefault(a => a.Id == c.Agent) ?? ctx.Agent;
 
     /// <summary>
     /// Emails the agent's owner that a limit is at 80% (P3.6, carried over from P2.4). Once per counter and window: a
@@ -80,7 +86,7 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
     /// </summary>
     private async ValueTask AlertOwnerAsync(DecisionContext ctx, BudgetCounter c, long used, CancellationToken ct)
     {
-        if (alerts is null || ctx.Agent is not { } agent) return;
+        if (alerts is null || OwnerOf(c, ctx) is not { } agent) return;
         var hold = c.Kind == CounterKind.Sliding ? TimeSpan.FromHours(1) : (c.ExpiresAt - ctx.Now) + TimeSpan.FromMinutes(1);
         try
         {
@@ -118,7 +124,6 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
         var list = new List<BudgetCounter>();
         if (ctx.Tool is not { } tool || ctx.Agent is not { } agentDescriptor) return list;
         var limits = ToolLimits.Effective(tool);
-        var agentLimits = agentDescriptor.Limits ?? new AgentLimits();
         var now = ctx.Now;
         var agent = agentDescriptor.Id;
         var subject = ctx.Principal.Subject;
@@ -129,14 +134,10 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
         var month = new DateTimeOffset(day.Year, day.Month, 1, 0, 0, 0, TimeSpan.Zero);
         var dayKey = day.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
         var monthKey = day.ToString("yyyyMM", CultureInfo.InvariantCulture);
-        var runExpires = now.AddHours(RunStateHours);
 
         if (limits.RatePerMinute is > 0 and var rate)
             list.Add(Sliding($"rate:{tool.Id}:{agent}:{subject}", 60, rate, now, BudgetCodes.Rate,
                 $"Rate limit: {who} may call {tool.Id} at most {rate} times a minute."));
-        if (agentLimits.RatePerMinute is > 0 and var agentRate)
-            list.Add(Sliding($"arate:{agent}", 60, agentRate, now, BudgetCodes.Rate,
-                $"Rate limit: {agent} may make at most {agentRate} tool calls a minute."));
         if (tenantLimits?.RatePerMinute is > 0 and var tenantRate)
             list.Add(Sliding("trate", 60, tenantRate, now, BudgetCodes.Rate,
                 $"Rate limit: the agents of tenant {ctx.Principal.TenantId} may make at most {tenantRate} tool calls a minute."));
@@ -151,34 +152,55 @@ public sealed class BudgetStage(IBudgetStore store, ILogger<BudgetStage> logger,
                 Label: $"Monthly quota: {subject} may use {tool.Id} {monthly} times a month.") { RetryAt = month.AddMonths(1) });
 
         var cost = (long)Math.Round((limits.CostUsd ?? 0) * MicroUsd);
-        if (cost > 0 && agentLimits.CostPerDayUsd is > 0 and var perDay)
-            list.Add(new BudgetCounter($"cday:{agent}:{dayKey}", BudgetCodes.Cost, (long)(perDay * MicroUsd), cost, endOfDay, Refundable: true,
-                Label: $"Cost budget: {agent} may spend {Usd(perDay)} a day; this call costs {Usd(limits.CostUsd!.Value)}.") { RetryAt = endOfDay });
-
+        AgentCounters(agentDescriptor, run is null ? [] : [run]);
         if (cost > 0 && tenantLimits?.CostPerDayUsd is > 0 and var tenantPerDay)
             list.Add(new BudgetCounter($"tcday:{dayKey}", BudgetCodes.Cost, (long)(tenantPerDay * MicroUsd), cost, endOfDay, Refundable: true,
                 Label: $"Cost budget: the agents of tenant {ctx.Principal.TenantId} may spend {Usd(tenantPerDay)} a day; this call costs {Usd(limits.CostUsd!.Value)}.") { RetryAt = endOfDay });
 
-        if (run is not null)
+        // P3.5: the agents that asked, each with its own limits. The call counts to the task their tokens carry (signed by
+        // the STS) as well as to the run the calling agent names, so naming another run doesn't start a new budget.
+        var runs = new[] { ctx.Principal.TaskId, ctx.Request.RunId }.OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        foreach (var asker in ctx.Chain.Skip(1).DistinctBy(a => a.Id).Where(a => a.Id != agent))
         {
-            if (cost > 0 && agentLimits.CostPerRunUsd is > 0 and var perRun)
-                list.Add(new BudgetCounter($"crun:{agent}:{run}", BudgetCodes.Cost, (long)(perRun * MicroUsd), cost, runExpires, Refundable: true,
-                    Label: $"Cost budget: {agent} may spend {Usd(perRun)} in one run; this call costs {Usd(limits.CostUsd!.Value)}."));
-            if (agentLimits.MaxCallsPerRun is > 0 and var calls)
-                list.Add(new BudgetCounter($"rcalls:{agent}:{run}", BudgetCodes.Run, calls, 1, runExpires, Refundable: true,
-                    Label: $"Run limit: {agent} may make {calls} tool calls in one run."));
-            if (agentLimits.MaxRunMinutes is > 0 and var minutes)
-                list.Add(new BudgetCounter($"rstart:{agent}:{run}", BudgetCodes.Run, minutes * 60_000L, 0, runExpires.AddMinutes(minutes), Refundable: false,
-                    CounterKind.Deadline, Label: $"Run limit: a run of {agent} may last {minutes} minutes."));
+            var from = list.Count;
+            AgentCounters(asker, runs);
+            for (var i = from; i < list.Count; i++) list[i] = list[i] with { Agent = asker.Id };
         }
         return list;
+
+        void AgentCounters(AgentDescriptor a, string[] inRuns)
+        {
+            if (a.Limits is not { } own) return;
+            var callCost = cost > 0 ? $"this call costs {Usd(limits.CostUsd!.Value)}" : "";
+            if (own.RatePerMinute is > 0 and var agentRate)
+                list.Add(Sliding($"arate:{a.Id}", 60, agentRate, now, BudgetCodes.Rate,
+                    $"Rate limit: {a.Id} may make at most {agentRate} tool calls a minute."));
+            if (cost > 0 && own.CostPerDayUsd is > 0 and var perDay)
+                list.Add(new BudgetCounter($"cday:{a.Id}:{dayKey}", BudgetCodes.Cost, (long)(perDay * MicroUsd), cost, endOfDay, Refundable: true,
+                    Label: $"Cost budget: {a.Id} may spend {Usd(perDay)} a day; {callCost}.") { RetryAt = endOfDay });
+            foreach (var r in inRuns) RunCounters(a.Id, own, r, callCost);
+        }
+
+        void RunCounters(string id, AgentLimits own, string r, string callCost)
+        {
+            var runExpires = now.AddHours(RunStateHours);
+            if (cost > 0 && own.CostPerRunUsd is > 0 and var perRun)
+                list.Add(new BudgetCounter($"crun:{id}:{r}", BudgetCodes.Cost, (long)(perRun * MicroUsd), cost, runExpires, Refundable: true,
+                    Label: $"Cost budget: {id} may spend {Usd(perRun)} in one run; {callCost}."));
+            if (own.MaxCallsPerRun is > 0 and var calls)
+                list.Add(new BudgetCounter($"rcalls:{id}:{r}", BudgetCodes.Run, calls, 1, runExpires, Refundable: true,
+                    Label: $"Run limit: {id} may make {calls} tool calls in one run."));
+            if (own.MaxRunMinutes is > 0 and var minutes)
+                list.Add(new BudgetCounter($"rstart:{id}:{r}", BudgetCodes.Run, minutes * 60_000L, 0, runExpires.AddMinutes(minutes), Refundable: false,
+                    CounterKind.Deadline, Label: $"Run limit: a run of {id} may last {minutes} minutes."));
+        }
     }
 
     /// <summary>
     /// An exact sliding window: the calls of the last <paramref name="windowSeconds"/>, kept as a log. (Estimating it
     /// from two fixed windows lets a burst just before a window boundary and its repeat just after it through.)
     /// </summary>
-    private static BudgetCounter Sliding(string key, int windowSeconds, long limit, DateTimeOffset now, string code, string label)
+    internal static BudgetCounter Sliding(string key, int windowSeconds, long limit, DateTimeOffset now, string code, string label)
     {
         var window = TimeSpan.FromSeconds(windowSeconds);
         return new BudgetCounter($"{key}:s", code, limit, 1, now + window, Refundable: false, CounterKind.Sliding,

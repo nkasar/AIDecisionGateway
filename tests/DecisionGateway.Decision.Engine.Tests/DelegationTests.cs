@@ -48,10 +48,18 @@ public sealed class DelegationTests
     }
 
     [Fact]
+    public async Task An_agent_twice_in_a_chain_is_refused()
+    {
+        // Within the depth limit, and every hop allowed: asked back is still a loop (P3.5 slice 4).
+        var r = await new TestHarness().Engine.DecideAsync(Invoice, Chain("invoice-assistant", "support-copilot", "invoice-assistant"), Ct);
+        Assert.Equal("DELEGATION.CYCLE", Assert.Single(r.Reasons).Code);
+    }
+
+    [Fact]
     public async Task A_chain_longer_than_its_strictest_agent_allows_is_refused()
     {
         // Two hops: the default limit.
-        var ok = await new TestHarness().Engine.DecideAsync(Invoice, Chain("support-copilot", "invoice-assistant", "support-copilot"), Ct);
+        var ok = await new TestHarness().Engine.DecideAsync(Invoice, Chain("support-copilot", "invoice-assistant", "report-bot"), Ct);
         Assert.NotEqual(DecisionOutcome.Deny, ok.Decision);
 
         var three = await new TestHarness().Engine.DecideAsync(Invoice, Chain("support-copilot", "invoice-assistant", "support-copilot", "invoice-assistant"), Ct);

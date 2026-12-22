@@ -34,6 +34,18 @@ public static class Delegation
             : new Reason("DELEGATION.TOO_DEEP", $"The chain has {hops} hops; {strictest.Id} allows at most {limit}.");
     }
 
+    /// <summary>
+    /// Why the chain names an agent twice, or null (P3.5): an agent asked back, directly or through others, is how two
+    /// agents keep each other busy for ever.
+    /// </summary>
+    public static Reason? Cycle(IReadOnlyList<AgentDescriptor> chain) =>
+        chain.GroupBy(a => a.Id, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } twice
+            ? new Reason("DELEGATION.CYCLE", $"{twice.Key} is already in the chain; an agent can't be asked back.")
+            : null;
+
+    /// <summary>Why the chain can't stand, whoever may ask whom: too long, or an agent in it twice.</summary>
+    public static Reason? Invalid(IReadOnlyList<AgentDescriptor> chain) => TooDeep(chain) ?? Cycle(chain);
+
     public static Reason NotAllowed(FgaCheck c) =>
         new("DELEGATION.NOT_ALLOWED", $"{c.Object} may not ask {c.User} to act for it (no {Relation}).");
 }

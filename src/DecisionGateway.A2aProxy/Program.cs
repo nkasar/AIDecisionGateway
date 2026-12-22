@@ -13,7 +13,12 @@ builder.Services.Configure<A2aProxyOptions>(builder.Configuration.GetSection(A2a
 // Agents and their pinned cards come from the registry (Gateway:Registry: the git manifest, or the registry service live).
 builder.Services.AddGatewayRegistry(builder.Configuration);
 // No redirects: a server can't move the proxy to another host after its card was checked.
-builder.Services.AddHttpClient(nameof(A2aForwarder)).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+// No retries either: a message sent twice could be acted on twice. A2aForwarder keeps the time.
+#pragma warning disable EXTEXP0001 // RemoveAllResilienceHandlers
+builder.Services.AddHttpClient(nameof(A2aForwarder), c => c.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+    .RemoveAllResilienceHandlers();
+#pragma warning restore EXTEXP0001
 builder.Services.AddHttpClient(AgentCards.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddSingleton<AgentCards>();
 builder.Services.AddSingleton<A2aForwarder>();
@@ -76,11 +81,11 @@ app.MapGet("/", async (AgentCards cards, CancellationToken ct) => Results.Ok(new
 {
     service = "decision-gateway-a2a-proxy",
     endpoint = "/a2a/{agent}",
-    methods = new[] { A2aForwarder.SendMethod },
+    methods = new[] { A2aForwarder.SendMethod, A2aForwarder.StreamMethod },
     agents = (await cards.ListAsync(Tenancy.Default, ct)).Select(e => new
     {
         agent = e.Agent.Id, server = e.Agent.A2a!.Server, status = e.Status.ToString(), pinned = e.Agent.A2a.Pin, current = e.CurrentPin,
-        name = (string?)e.Card?["name"], endpoint = e.Endpoint?.ToString(), e.Error
+        name = e.Card?["name"]?.ToString(), streaming = e.Streams, endpoint = e.Endpoint?.ToString(), e.Error
     })
 }));
 

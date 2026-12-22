@@ -43,6 +43,45 @@ public sealed class BudgetTests
     private static Func<ToolDescriptor, ToolDescriptor> Limit(string id, ToolLimits limits) => t => t.Id == id ? t with { Limits = limits } : t;
     private static Func<AgentDescriptor, AgentDescriptor> Limit(string id, AgentLimits limits) => a => a.Id == id ? a with { Limits = limits } : a;
 
+    // ---- P3.5: chains ----
+
+    [Fact]
+    public async Task An_agent_cannot_get_past_its_own_limits_by_asking_another()
+    {
+        var h = With(agent: Limit("invoice-assistant", new AgentLimits { MaxCallsPerRun = 2 }));
+        var direct = Delegated("alice", "invoice-assistant", "invoices.read") with { TaskId = "t1" };
+        var asked = direct with { Actors = ["agent:support-copilot", "agent:invoice-assistant"] };
+
+        Assert.True((await h.Engine.DecideAsync(Get("INV-42"), direct, Ct)).Decision is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations);
+        // Another run id doesn't start a new budget: the task in the token counts too.
+        Assert.True((await h.Engine.DecideAsync(Get("INV-42") with { RunId = "other" }, asked, Ct)).Decision is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations);
+        var third = await h.Engine.DecideAsync(Get("INV-42") with { RunId = "another" }, asked, Ct);
+        Assert.Equal(DecisionOutcome.Deny, third.Decision);
+        Assert.Equal(BudgetCodes.Run, third.Reasons[0].Code);
+        Assert.Contains("invoice-assistant", third.Reasons[0].Message);
+
+        // support-copilot on its own is not held to them.
+        Assert.NotEqual(DecisionOutcome.Deny, (await h.Engine.DecideAsync(Get("INV-42"), Delegated("alice", "support-copilot", "invoices.read") with { TaskId = "t1" }, Ct)).Decision);
+    }
+
+    [Fact]
+    public void A_call_in_a_chain_is_charged_once_to_each_agent_and_once_to_the_tool()
+    {
+        var limits = new AgentLimits { RatePerMinute = 100, CostPerDayUsd = 50, CostPerRunUsd = 5 };
+        var caller = new AgentDescriptor { Id = "support-copilot", Limits = limits };
+        var ctx = new DecisionContext
+        {
+            Request = Pay(10), Principal = Alice with { TaskId = "t1" }, Now = Noon, Agent = caller,
+            Chain = [caller, new AgentDescriptor { Id = "invoice-assistant", Limits = limits }],
+            Tool = new ToolDescriptor { Id = "payments.pay", RiskTier = 3, Limits = new ToolLimits { CostUsd = 1, DailyQuota = 9 } }
+        };
+        var counters = BudgetStage.BuildCounters(ctx);
+        Assert.Equal(counters.Count, counters.Select(c => c.Key).Distinct().Count());
+        Assert.Equal(["arate:invoice-assistant:s", "cday:invoice-assistant:20261209", "crun:invoice-assistant:t1"], counters.Where(c => c.Agent == "invoice-assistant").Select(c => c.Key));
+        Assert.Contains(counters, c => c.Key == "crun:support-copilot:t1" && c.Agent is null);
+        Assert.Single(counters, c => c.Key.StartsWith("qd:"));
+    }
+
     // ---- P3.9: tenants ----
 
     private static DecisionContext Ctx(GatewayPrincipal p, decimal? cost = null) => new()

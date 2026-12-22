@@ -154,8 +154,8 @@ public sealed class PrincipalStage(IRegistry registry, IPolicyEngine? policy = n
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)
             return StageResult.Deny("PRINCIPAL.DELEGATION_REQUIRED", $"{agent.Id} is a delegated agent and must act on behalf of a user.");
 
-        // P3.5: no chain longer than its strictest agent allows (who may ask whom is checked in OpenFGA, stage Relationship).
-        if (Delegation.TooDeep(chain) is { } deep) return StageResult.Deny(deep.Code, deep.Message);
+        // P3.5: no chain longer than its strictest agent allows, or with an agent in it twice (who may ask whom is checked in OpenFGA, stage Relationship).
+        if (Delegation.Invalid(chain) is { } deep) return StageResult.Deny(deep.Code, deep.Message);
 
         // P3.10: every agent in the chain, so a lower-tier agent gets nothing more by asking a higher-tier one.
         if (chain.FirstOrDefault(a => a.RiskTier < tool.RiskTier) is { } low)
@@ -236,9 +236,11 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
         if (results.FirstOrDefault(r => !r.Allowed) is { } consent)
         {
             var p = ctx.Principal;
-            ctx.Consent = new ConsentNeeded(p.Subject, GatewayPrincipal.IdOf(p.PrimaryAgent!), ctx.Tool!.Id, TaskOf(ctx), null);
+            // delegation:<agent>/<tool>: in a chain, the first agent the user hasn't allowed (P3.5).
+            var agent = consent.Check.Object["delegation:".Length..consent.Check.Object.IndexOf('/')];
+            ctx.Consent = new ConsentNeeded(p.Subject, agent, ctx.Tool!.Id, TaskOf(ctx), null);
             return new StageResult.EscalateResult(DecisionOutcome.RequireConsent, new Reason("CONSENT.REQUIRED",
-                $"{p.Subject} has not allowed {p.PrimaryAgent} to use {ctx.Tool.Id} for them{(TaskOf(ctx) is { } t ? $" in task {t}" : "")}, or that consent has ended."));
+                $"{p.Subject} has not allowed agent:{agent} to use {ctx.Tool.Id} for them{(TaskOf(ctx) is { } t ? $" in task {t}" : "")}, or that consent has ended."));
         }
 
         var cached = results.Count(r => r.FromCache);
@@ -277,14 +279,16 @@ public sealed class RelationshipStage(IFgaAuthorizer fga) : IDecisionStage
             : null;
         if (p.IsDelegated)
         {
-            // The user's consent for this agent and this tool. It depends on the time and the task, so it is never cached.
+            // The user's consent for this tool, for every agent in the chain (P3.5): an agent the user hasn't allowed gets
+            // nothing by asking one they have. It depends on the time and the task, so it is never cached.
             if (includeConsent)
-                checks.Add(new FgaCheck(p.Subject, ConsentRelation, DelegationObject(GatewayPrincipal.IdOf(p.PrimaryAgent!), tool.Id),
-                    new Dictionary<string, object>
-                    {
-                        ["current_time"] = ctx.Now.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
-                        ["current_task"] = TaskOf(ctx) ?? ""
-                    }));
+                foreach (var actor in p.Actors.Distinct(StringComparer.Ordinal))
+                    checks.Add(new FgaCheck(p.Subject, ConsentRelation, DelegationObject(GatewayPrincipal.IdOf(actor), tool.Id),
+                        new Dictionary<string, object>
+                        {
+                            ["current_time"] = ctx.Now.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+                            ["current_task"] = TaskOf(ctx) ?? ""
+                        }));
             checks.Add(new FgaCheck(p.Subject, "allowed_user", toolObj, Cacheable: cacheable, ContextualTuples: membership));
             principalForResource = p.Subject;
         }

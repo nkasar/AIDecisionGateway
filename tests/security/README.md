@@ -162,6 +162,10 @@ Use example values only: the documentation key `AKIAIOSFODNN7EXAMPLE`, test card
   is forwarded; the agent asked gets a 60-second token only it can exchange, once, never the caller's token; another
   agent can't exchange it; the proxy fails closed without a decision. Live: support-copilot asking invoice-assistant
   through the proxy (403, `-32050`), and a bound token sent without its proof (401).
+- **Loops, budgets and consent in chains (P3.5 slice 4).** `A2aTests`: an agent asked back, the same content repeated under
+  new message ids, and a task's messages over the limit are refused; a stream is passed on in whole events only and ended
+  at its limits. `ConsentTests`, `BudgetTests`: each agent in a chain needs the user's consent and pays from its own
+  limits, whatever run id is sent. Live: invoice-assistant asked back by support-copilot (`DELEGATION.CYCLE`).
 - **Agent cards (P3.5 slice 3).** Pinned by `A2aTests`: a card whose description changed is refused (`-32053`, no token
   minted, nothing sent); an unreviewed card likewise; a card whose `url` leaves its server's origin (cloud metadata) is
   refused even when pinned. `RulesTests`: a new or changed pin sends the agent back for review.

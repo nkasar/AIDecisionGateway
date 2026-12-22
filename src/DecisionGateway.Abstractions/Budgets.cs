@@ -136,6 +136,9 @@ public sealed record BudgetCounter(
 {
     /// <summary>When a refused call could succeed again; null when waiting won't help (a run that is over).</summary>
     public DateTimeOffset? RetryAt { get; init; }
+
+    /// <summary>The agent whose limit this is, when it isn't the one calling: another in its chain (P3.5).</summary>
+    public string? Agent { get; init; }
 }
 
 /// <param name="Exceeded">The first counter without room; nothing was charged.</param>

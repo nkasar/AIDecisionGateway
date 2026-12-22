@@ -190,12 +190,12 @@ Agents point any MCP client at `http://localhost:5400/mcp` with their gateway to
 ## Agent to agent (A2A, P3.5)
 
 One agent asks another to act for it through the **A2A proxy** (`src/DecisionGateway.A2aProxy`, port 5450): an A2A
-JSON-RPC `message/send` to `/a2a/{agent}`, with the caller's gateway token and DPoP proof, as at the other proxies.
+JSON-RPC `message/send` or `message/stream` to `/a2a/{agent}`, with the caller's gateway token and DPoP proof, as at the other proxies.
 
 1. The proxy checks the token and proof, then asks the decision service (`POST /v1/a2a/decisions`, enforcement points
    only) whether the caller may ask that agent. The chain grows by the agent asked and must hold: every agent
    registered, approved and not stopped, the caller's token not revoked, a delegated agent asked only for a user, no
-   more hops than the strictest `maxDelegationDepth`, and each hop allowed by the asking agent's manifest
+   more hops than the strictest `maxDelegationDepth`, no agent asked back (`DELEGATION.CYCLE`), and each hop allowed by the asking agent's manifest
    (`delegatesTo`, OpenFGA `can_delegate_to`). One audit record, kind `delegation`, resource `agent:<asked>`.
 2. Refused: HTTP 403 with JSON-RPC error `-32050` and the reasons; nothing is forwarded. The decision service or STS
    down: 503 (`-32052`), nothing is forwarded.
@@ -205,7 +205,20 @@ JSON-RPC `message/send` to `/a2a/{agent}`, with the caller's gateway token and D
 4. The agent asked exchanges that token at the STS, once, for its own gateway token, bound to its own key, in the new
    chain and with only the scopes both hold. Every tool call it then makes is decided as usual, with the user's rights.
 
-Only `message/send` for now (`message/stream` gets `-32004`).
+**Streaming:** `message/stream` is decided the same way and passed on as whole server-sent events. It needs a reviewed
+card with `capabilities.streaming: true` (else `-32004`). A stream ends after `A2aProxy:StreamSeconds` (300) or
+`MaxResponseBytes` (1 MB), with a last event holding a JSON-RPC error; `message/send` may take `AnswerSeconds` (100). The
+proxy never retries: a message sent twice could be acted on twice. A kill switch or a revocation doesn't cut a stream
+that is already open, but every tool call the asked agent makes meanwhile is still decided.
+
+**Loops:** besides cycles, messages count against `Gateway:A2a` on the decision service (0 turns a limit off):
+`LoopMaxRepeats` (5) of the same content between two agents in `LoopWindowSeconds` (60), `RatePerMinute` (60) for one agent
+and user, and `MaxMessagesPerTask` (50) by all agents on one task. Over a limit: 429, `-32054` and `Retry-After` when
+waiting helps. Without the limit store no agent is asked.
+
+**Every agent in a chain counts:** a tool call needs the user's consent for that tool for each agent in the chain (the
+answer names the first one missing), and is charged to each agent's own `limits`, so an agent gets past neither by asking
+another. For the agents that asked, run limits follow the task id in the signed token as well as the run id sent.
 
 **Agent cards are pinned** (slice 3), like MCP tool descriptions. An agent can be asked only if its manifest has an
 `a2a` binding: `{ "server": "<name>", "pin": "sha256:..." }`. The proxy reads its card from

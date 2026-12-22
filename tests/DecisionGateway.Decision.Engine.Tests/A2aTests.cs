@@ -22,8 +22,8 @@ public sealed class A2aTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private static A2aGate Gate(TestHarness h, IAuditSink? audit = null) =>
-        new(h.Registry, h.KillSwitch, h.Fga, audit ?? h.Audit, TimeProvider.System, h.Revocations);
+    private static A2aGate Gate(TestHarness h, IAuditSink? audit = null, A2aLimitOptions? limits = null) =>
+        new(h.Registry, h.KillSwitch, h.Fga, audit ?? h.Audit, h.Clock, h.Budgets, h.Revocations, limits: Options.Create(limits ?? new()));
 
     private static A2aDecisionRequest Ask(string agent) => new() { Agent = agent, Method = "message/send", MessageHash = "sha256:" + new string('a', 64) };
 
@@ -63,10 +63,10 @@ public sealed class A2aTests
     [Fact]
     public async Task The_chain_already_there_counts_too()
     {
-        // alice -> invoice-assistant -> support-copilot, which now asks invoice-assistant: three agents, two hops...
+        // alice -> invoice-assistant -> support-copilot, which now asks report-bot: three agents, two hops...
         var h = new TestHarness();
         var p = new GatewayPrincipal("user:alice", ["agent:support-copilot", "agent:invoice-assistant"], "contoso", new HashSet<string>(), DpopThumbprint: TestKey);
-        var r = (await Gate(h).DecideAsync(p, Ask("invoice-assistant"), "pep", Ct)).Response!;
+        var r = (await Gate(h).DecideAsync(p, Ask("report-bot"), "pep", Ct)).Response!;
         Assert.Equal(DecisionOutcome.Permit, r.Decision);   // the fake allows each hop
         Assert.Equal(2, h.Fga.Received.Count(c => c.Relation == Delegation.Relation));
 
@@ -108,6 +108,60 @@ public sealed class A2aTests
         var o = await Gate(h).DecideAsync(Alice("invoice-assistant"), new A2aDecisionRequest { Agent = agent, Method = method }, "pep", Ct);
         Assert.Equal((400, error), (o.Status, o.Error));
         Assert.Empty(h.Fga.Received);
+    }
+
+    // ---- loops and limits (slice 4) ----------------------------------------------------------------------------
+
+    [Fact]
+    public async Task An_agent_already_in_the_chain_is_not_asked_back()
+    {
+        var p = Alice("support-copilot") with { Actors = ["agent:support-copilot", "agent:invoice-assistant"] };
+        var r = (await Gate(new TestHarness()).DecideAsync(p, Ask("invoice-assistant"), "pep", Ct)).Response!;
+        Assert.Equal((DecisionOutcome.Deny, "DELEGATION.CYCLE"), (r.Decision, r.Reasons[0].Code));
+    }
+
+    [Fact]
+    public async Task The_same_question_again_and_again_is_a_loop_for_a_while()
+    {
+        var clock = new ManualClock(new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero));
+        var h = new TestHarness { Clock = clock };
+        var gate = Gate(h, limits: new() { LoopMaxRepeats = 2 });
+        // Ids differ in every message, so MessageHash does; what it says doesn't.
+        A2aDecisionRequest Same(char id) => Ask("support-copilot") with { MessageHash = "sha256:" + new string(id, 64), ContentHash = "sha256:" + new string('c', 64) };
+        async Task<A2aDecisionResponse> Send(A2aDecisionRequest q) => (await gate.DecideAsync(Alice("invoice-assistant"), q, "pep", Ct)).Response!;
+
+        Assert.Equal(DecisionOutcome.Permit, (await Send(Same('1'))).Decision);
+        Assert.Equal(DecisionOutcome.Permit, (await Send(Same('2'))).Decision);
+        var third = await Send(Same('3'));
+        Assert.Equal((DecisionOutcome.Deny, BudgetCodes.Loop), (third.Decision, third.Reasons[0].Code));
+        Assert.Equal(60, third.RetryAfterSeconds);
+        Assert.Equal(DecisionOutcome.Permit, (await Send(Same('4') with { ContentHash = "sha256:" + new string('d', 64) })).Decision);   // another question
+        clock.Advance(TimeSpan.FromSeconds(61));
+        Assert.Equal(DecisionOutcome.Permit, (await Send(Same('5'))).Decision);
+    }
+
+    [Fact]
+    public async Task A_tasks_messages_are_counted_across_its_agents_and_whatever_run_they_name()
+    {
+        var h = new TestHarness();
+        var gate = Gate(h, limits: new() { MaxMessagesPerTask = 2, LoopMaxRepeats = 0 });
+        var one = Alice("invoice-assistant") with { TaskId = "t1" };
+        var two = one with { Actors = ["agent:support-copilot", "agent:invoice-assistant"] };
+        async Task<string> Code(GatewayPrincipal p, string agent, string? run = null) =>
+            (await gate.DecideAsync(p, Ask(agent) with { RunId = run }, "pep", Ct)).Response!.Reasons[0].Code;
+
+        Assert.Equal("DELEGATION.ALLOWED", await Code(one, "support-copilot"));
+        Assert.Equal("DELEGATION.CYCLE", await Code(two, "invoice-assistant"));   // refused: not counted
+        Assert.Equal("DELEGATION.ALLOWED", await Code(two, "report-bot", "r2"));
+        Assert.Equal(BudgetCodes.Run, await Code(one, "support-copilot", "r3"));
+        Assert.Equal("DELEGATION.ALLOWED", await Code(one with { TaskId = "t2" }, "support-copilot"));
+    }
+
+    [Fact]
+    public async Task Without_the_limit_store_no_agent_is_asked()
+    {
+        var r = (await Gate(new TestHarness { Budgets = new FailingBudgetStore() }).DecideAsync(Alice("invoice-assistant"), Ask("support-copilot"), "pep", Ct)).Response!;
+        Assert.Equal((DecisionOutcome.Deny, "DELEGATION.UNAVAILABLE"), (r.Decision, r.Reasons[0].Code));
     }
 
     // ---- the STS ---------------------------------------------------------------------------------------------
@@ -197,6 +251,7 @@ public sealed class A2aTests
         public string Decision = """{"decisionId":"a2a_1","decision":"Permit","agent":"support-copilot","chain":["agent:support-copilot","agent:invoice-assistant"],"reasons":[]}""";
         public bool PdpDown;
         public string Card = SupportCard;
+        public Func<Stream>? Events;
         public List<(string Url, string? Auth, string Body)> Seen { get; } = [];
 
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
@@ -211,6 +266,12 @@ public sealed class A2aTests
             if (url.EndsWith(AgentCards.CardPath)) return Json(Card);
             if (url.EndsWith("/v1/a2a/decisions"))
                 return PdpDown ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : Json(Decision);
+            if (Events is not null && body.Contains("message/stream"))
+            {
+                var stream = new StreamContent(Events());
+                stream.Headers.ContentType = new("text/event-stream");
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = stream };
+            }
             return Json("""{"jsonrpc":"2.0","id":7,"result":{"kind":"message","role":"agent","parts":[{"kind":"text","text":"done"}]}}""");
         }
 
@@ -231,12 +292,12 @@ public sealed class A2aTests
         return new AgentCards(registry, registry, up, options, TimeProvider.System, NullLogger<AgentCards>.Instance);
     }
 
-    private static A2aForwarder Forwarder(Upstreams up, AgentCards? cards = null)
+    private static A2aForwarder Forwarder(Upstreams up, AgentCards? cards = null, A2aProxyOptions? options = null)
     {
         var enforcement = Options.Create(new EnforcementOptions { PdpUrl = "http://pdp.test", StsTokenUrl = "http://sts.test/connect/token", ClientId = "gateway-a2a-proxy", ClientSecret = "x" });
         var pep = new PepTokenProvider(up, enforcement, TimeProvider.System);
         var client = new A2aClient(up.CreateClient(""), pep, enforcement, NullLogger<A2aClient>.Instance);
-        return new A2aForwarder(client, cards ?? Cards(up), up, Options.Create(new A2aProxyOptions()), enforcement,
+        return new A2aForwarder(client, cards ?? Cards(up), up, Options.Create(options ?? new A2aProxyOptions()), enforcement,
             new DpopGuard(new InMemoryDpopReplayCache(), TimeProvider.System), NullLogger<A2aForwarder>.Instance);
     }
 
@@ -253,7 +314,7 @@ public sealed class A2aTests
         await (await f.ForwardAsync(http, agent, Ct)).ExecuteAsync(http);
         http.Response.Body.Position = 0;
         var text = await new StreamReader(http.Response.Body).ReadToEndAsync(Ct);
-        return (http.Response.StatusCode, text.Length > 0 ? JsonNode.Parse(text) : null, http);
+        return (http.Response.StatusCode, http.Response.ContentType == "text/event-stream" ? JsonValue.Create(text) : text.Length > 0 ? JsonNode.Parse(text) : null, http);
     }
 
     private const string Message = """{"jsonrpc":"2.0","id":7,"method":"message/send","params":{"message":{"kind":"message","role":"user","messageId":"m1","parts":[{"kind":"text","text":"file a ticket"}]}}}""";
@@ -292,7 +353,6 @@ public sealed class A2aTests
     }
 
     [Theory]
-    [InlineData("support-copilot", """{"jsonrpc":"2.0","id":1,"method":"message/stream","params":{}}""", 400, A2aForwarder.UnsupportedOperation)]
     [InlineData("support-copilot", """{"jsonrpc":"2.0","id":1,"method":"tasks/cancel","params":{}}""", 400, A2aForwarder.MethodNotFound)]
     [InlineData("support-copilot", """{"id":1,"method":"message/send"}""", 400, A2aForwarder.InvalidRequest)]
     [InlineData("support-copilot", "not json", 400, A2aForwarder.ParseError)]
@@ -313,6 +373,97 @@ public sealed class A2aTests
         var r = await SendAsync(Forwarder(up), "support-copilot", Message);
         Assert.Equal(503, r.Status);
         Assert.DoesNotContain(up.Seen, s => s.Url == "http://support-copilot.test/a2a");
+    }
+
+    // ---- streaming and limits (slice 4) ------------------------------------------------------------------------
+
+    private const string StreamMessage = """{"jsonrpc":"2.0","id":7,"method":"message/stream","params":{"message":{"kind":"message","role":"user","messageId":"m1","parts":[{"kind":"text","text":"file a ticket"}]}}}""";
+    private static readonly string StreamingCard = SupportCard.Replace("\"streaming\":false", "\"streaming\":true");
+
+    private static (Upstreams Up, A2aForwarder Forwarder) Streaming(Func<Stream> events, A2aProxyOptions? options = null)
+    {
+        var up = new Upstreams { Card = StreamingCard, Events = events };
+        return (up, Forwarder(up, Cards(up, AgentCards.Pin(JsonNode.Parse(StreamingCard)!)), options));
+    }
+
+    /// <summary>Gives its chunks one read at a time; then ends, breaks off or hangs.</summary>
+    private sealed class Chunks(string[] chunks, string then = "end") : MemoryStream
+    {
+        private int _next;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (_next < chunks.Length) return Encoding.UTF8.GetBytes(chunks[_next++], buffer.Span);
+            if (then == "break") throw new IOException("reset");
+            if (then == "hang") await Task.Delay(Timeout.Infinite, ct);
+            return 0;
+        }
+    }
+
+    [Fact]
+    public async Task A_stream_is_passed_on_with_the_asked_agents_token_only()
+    {
+        var (up, f) = Streaming(() => new Chunks(["data: {\"n\":1}\n", "\ndata: {\"n\"", ":2}\r\n\r\ndata: half"]));
+        var (status, body, http) = await SendAsync(f, "support-copilot", StreamMessage);
+
+        Assert.Equal((200, "text/event-stream"), (status, http.Response.ContentType));
+        Assert.Equal("data: {\"n\":1}\n\ndata: {\"n\":2}\r\n\r\n", (string?)body);   // never half an event
+        Assert.Equal("Bearer asked-token", Assert.Single(up.Seen, s => s.Url == "http://support-copilot.test/a2a").Auth);
+        Assert.Contains("message/stream", Assert.Single(up.Seen, s => s.Url.EndsWith("/v1/a2a/decisions")).Body);
+    }
+
+    [Theory]
+    [InlineData("break", 1000, "broke off")]
+    [InlineData("hang", 1000, "longer than 1 seconds")]
+    [InlineData("end", 20, "more than 20 bytes")]
+    public async Task A_stream_that_ends_badly_ends_with_an_error_event(string then, int max, string why)
+    {
+        var (_, f) = Streaming(() => new Chunks(["data: 1\n\n", "data: and more than that\n\n"], then), new() { MaxResponseBytes = max, StreamSeconds = 1 });
+        var text = (string)(await SendAsync(f, "support-copilot", StreamMessage)).Body!;
+
+        Assert.StartsWith("data: 1\n\n", text);
+        var last = JsonNode.Parse(text.TrimEnd().Split("\n\n")[^1]["data: ".Length..])!;
+        Assert.Equal(7, (int)last["id"]!);
+        Assert.Contains(why, (string?)last["error"]!["message"]);
+    }
+
+    [Theory]
+    [InlineData("data: 1\n", 0)]
+    [InlineData("data: 1\n\n", 9)]
+    [InlineData("data: 1\r\n\r\ndata", 11)]
+    [InlineData("a\n\nb\n\nc", 6)]
+    public void Events_are_complete_at_a_blank_line(string data, int length)
+    {
+        var bytes = Encoding.UTF8.GetBytes(data);
+        Assert.Equal(length, A2aForwarder.CompleteEvents(bytes, 0));
+    }
+
+    [Fact]
+    public async Task An_agent_whose_card_doesnt_stream_isnt_asked_to()
+    {
+        var up = new Upstreams();
+        var r = await SendAsync(Forwarder(up), "support-copilot", StreamMessage);
+        Assert.Equal((400, A2aForwarder.UnsupportedOperation), (r.Status, (int)r.Body!["error"]!["code"]!));
+        Assert.DoesNotContain(up.Seen, s => s.Url == "http://support-copilot.test/a2a");
+    }
+
+    [Fact]
+    public async Task Over_a_limit_the_caller_is_told_when_to_try_again()
+    {
+        var up = new Upstreams
+        {
+            Decision = """{"decisionId":"a2a_3","decision":"Deny","agent":"support-copilot","chain":[],"reasons":[{"code":"LOOP.REPEATED","message":"loop"}],"retryAfterSeconds":42}"""
+        };
+        var (status, body, http) = await SendAsync(Forwarder(up), "support-copilot", Message);
+        Assert.Equal((429, A2aForwarder.LimitExceeded, "42"), (status, (int)body!["error"]!["code"]!, http.Response.Headers.RetryAfter.ToString()));
+        Assert.DoesNotContain(up.Seen, s => s.Url == "http://support-copilot.test/a2a");
+    }
+
+    [Fact]
+    public void The_content_hash_ignores_the_messages_ids()
+    {
+        static JsonNode? Params(string m) => JsonNode.Parse(m)!["params"];
+        Assert.Equal(A2aForwarder.ContentHash(Params(Message)), A2aForwarder.ContentHash(Params(Message.Replace("m1", "m2"))));
+        Assert.NotEqual(A2aForwarder.ContentHash(Params(Message)), A2aForwarder.ContentHash(Params(Message.Replace("a ticket", "two"))));
     }
 
     // ---- agent cards (slice 3) ---------------------------------------------------------------------------------
