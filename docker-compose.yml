@@ -67,6 +67,7 @@ services:
       OPENFGA_DATASTORE_ENGINE: memory
       OPENFGA_PLAYGROUND_ENABLED: "false"
       OPENFGA_LOG_FORMAT: json
+      OPENFGA_LOG_LEVEL: warn   # one line per request otherwise; the requests are in the traces
       OPENFGA_TRACE_ENABLED: "true"
       OPENFGA_TRACE_OTLP_ENDPOINT: aspire-dashboard:18889
       OPENFGA_TRACE_OTLP_TLS_ENABLED: "false"
@@ -208,6 +209,7 @@ services:
     image: decision-gateway/mock-siem:dev
     environment:
       MockSiem__JwksUrl: http://siem-export:8080/.well-known/jwks.json
+      Logging__LogLevel__Microsoft.AspNetCore: Warning
     ports:
       - "5920:8080"
     restart: unless-stopped

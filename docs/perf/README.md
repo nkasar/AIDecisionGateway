@@ -126,12 +126,29 @@ the same laptop, which was also running other containers. Every span was kept an
 - CPU is not what makes the tail. Of the CPU samples left after removing idle threads, about 28% were telemetry export,
   30% sockets and 16% the audit writer. The filter is approximate, so read these as an order, not as exact shares.
 
-Not yet confirmed on GitHub's runners. Since then the audit append is timed on its own: stage `Audit` in the decision's
+Since then the audit append is timed on its own: stage `Audit` in the decision's
 `stages` and in `gateway.decision.stage.duration`, and the span `gateway.audit`. `gateway.decision.duration` now
 includes it (it was meant to, but stopped before the write). The load test prints each stage's share of the slowest 1%,
 and the nightly run measures the bare disk first and counts slow commits (`scripts/audit-disk.sh`). A check of all this
 on the laptop: `decide` p99 74.2 ms, with `Audit` 84.3 ms of the mean in the slowest 1%; PostgreSQL logged 46 commits
 over 10 ms, the slowest 80.2 ms.
+
+**On GitHub's runner (load run 51121294932) it is the audit write too, but not because the disk is slow by itself.**
+
+| Scenario | p99 | Mean in the slowest 1%: `Audit` | `Audit` p50 |
+|---|---|---|---|
+| `decide` | 36.8 ms | 38.6 ms | 1.6 ms |
+| `uncached` | 79.9 ms | 83.5 ms | 1.8 ms |
+| `guardrails` | 253.1 ms | 8.4 ms (the checks: 278.6 ms) | 4.1 ms |
+
+- Commits alone, before the load: p99 2.0 ms, max 5.3 ms. During the decisions 1,041 commits took over 10 ms and 799
+  over 25 ms.
+- In the last 14 s of `uncached`, the part of the log that was kept, the slow commits end on a 250 ms beat. That looks
+  like a storage quota refilled four times a second. **Likely, not proven:** the disk's writes weren't measured.
+- Of seven runs, five of the six in Azure regions missed both decision targets and one met them (18.5 and 38.1 ms). The
+  only one in an AWS region was the fastest (11.5 and 15.7 ms). Too few to prove it, but it fits.
+- `uncached` asks OpenFGA on every call, so more is logged to the same disk. That could be why it is worse; not measured.
+- `guardrails` is a separate problem: the time is in the content checks.
 
 ### Soak (30 minutes, 100 decisions a second, 180,001 decisions)
 

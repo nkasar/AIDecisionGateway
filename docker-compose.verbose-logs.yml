@@ -1,0 +1,25 @@
+# Overlay: log every internal call again, as before December 22, 2026. For debugging without the traces, and for the
+# load test's comparison (gh workflow run load -f verbose_logs=true): the default is warnings, failures and retries only.
+#   docker compose -f docker-compose.yml -f docker-compose.verbose-logs.yml up
+x-calls: &calls
+  Logging__LogLevel__Polly: Information
+x-client: &client
+  Logging__LogLevel__Polly: Information
+  Logging__LogLevel__System.Net.Http.HttpClient: Information
+x-all: &all
+  Logging__LogLevel__Polly: Information
+  Logging__LogLevel__System.Net.Http.HttpClient: Information
+  Logging__LogLevel__Microsoft.AspNetCore: Information
+
+services:
+  openfga: { environment: { OPENFGA_LOG_LEVEL: info } }
+  pdp: { environment: *calls }
+  sts: { environment: *client }
+  registry: { environment: *client }
+  approvals: { environment: *client }
+  proxy: { environment: *client }
+  mcp-proxy: { environment: *all }
+  a2a-proxy: { environment: *all }
+  guardrails-ml: { environment: *all }
+  siem-export: { environment: *all }
+  mock-siem: { environment: { Logging__LogLevel__Microsoft.AspNetCore: Information } }
