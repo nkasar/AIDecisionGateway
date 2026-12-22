@@ -167,6 +167,28 @@ over 10 ms, the slowest 80.2 ms.
   newest 10,000 traces (about 150 MB for the decision path alone; the default of 100,000 traces would pass 1 GB). For
   the comparison, `gh workflow run load -f dashboard_on_disk=true` runs with the old setup.
 
+**With the dashboard in memory (ten runs of 978c927 and the two quiet ones above, p99 in ms):**
+
+| Runner | Dashboard | Runs | `decide` (25) | `uncached` (75) | `guardrails` (150) |
+|---|---|---|---|---|---|
+| Azure, NVMe | on disk | 2 | 17.6, 20.7 | 32.7, 41.2 | 97.8, 111.8 |
+| Azure, NVMe | in memory | 4 | 12.9, 12.2, 7.8, **100.4** | 17.9, 17.2, 12.1, 17.1 | 145.3, 116.5, 87.1, **180.5** |
+| Azure, sda | on disk | 1 | **42.0** | **85.2** | **250.6** |
+| Azure, sda | in memory | 0 | – | – | – |
+| AWS, NVMe | on disk | 2 | 10.0, 9.9 | 16.0, 16.3 | 114.3, **155.3** |
+| AWS, NVMe | in memory | 3 | 10.1, 9.8, 8.1 | 12.9, 14.9, 12.5 | 116.5, **157.5**, 125.8 |
+
+- In memory, `decide` met its target in 6 of 7 runs and `uncached` in 7 of 7. Disk writes fell from about 20 GB to 0.4 GB.
+- On Azure's NVMe runners `uncached` p99 fell by half or more. On AWS the disk kept up either way.
+- **Open: the sda runners**, where the targets were missed every time. No in-memory run has landed on one yet; the
+  nightly run prints the machine, so it will show.
+- **Open: one miss** (51137932596, AMD EPYC 9V74): commits stalled for up to 200 ms at scattered moments of `decide`,
+  with little else written and no checkpoint running. Cause unknown.
+- **Open: `guardrails`** missed in 2 of 7. The time is in the checks, and it varies with the processor and between runs
+  on the same one. The target is 150 ms per provider; this scenario times the whole decision, so it is stricter.
+  The load test now also prints each check's own time against the 150 ms, read from the audit records of the measured
+  decisions (agents aren't told these times).
+
 ### Soak (30 minutes, 100 decisions a second, 180,001 decisions)
 
 - **No growth:** decision-service replicas 357 → 361 MB and 326 → 334 MB, proxies +10–15 MB, Redis and OpenFGA flat;
