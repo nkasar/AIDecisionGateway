@@ -1,6 +1,7 @@
 using System.Diagnostics.Metrics;
 using DecisionGateway.Abstractions;
 using DecisionGateway.Decision.Fga;
+using DecisionGateway.Infrastructure.Audit;
 using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -63,6 +64,39 @@ public sealed class MetricsTests
 
         Assert.Equal(3, rec.Tags("gateway.decision.duration").Count());
         Assert.Contains(rec.Tags("gateway.decision.stage.duration"), t => (string)t["gateway.stage"]! == "Relationship");
+    }
+
+    /// <summary>An audit store on a slow disk.</summary>
+    private sealed class SlowAudit(TimeSpan delay) : IAuditSink
+    {
+        private readonly InMemoryAuditSink _inner = new();
+        public async ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default) { await Task.Delay(delay, ct); return await _inner.AppendAsync(record, ct); }
+        public ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default) => _inner.GetAsync(decisionId, ct);
+        public ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default) => _inner.RecentAsync(limit, ct);
+        public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => _inner.VerifyAsync(ct);
+        public ValueTask<AuditVerification> VerifyAsync(string tenant, CancellationToken ct = default) => _inner.VerifyAsync(tenant, ct);
+        public ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default) => _inner.SearchAsync(query, ct);
+        public ValueTask<AuditRecordCheck?> CheckAsync(string decisionId, CancellationToken ct = default) => _inner.CheckAsync(decisionId, ct);
+    }
+
+    [Fact]
+    public async Task The_wait_for_the_audit_write_is_timed()
+    {
+        var factory = Factory();
+        using var rec = new Recorder(factory);
+        var audit = new SlowAudit(TimeSpan.FromMilliseconds(100));
+        var h = new TestHarness { Metrics = new DecisionMetrics(factory), Audit = audit };
+
+        var r = await h.Engine.DecideAsync(Call("invoices.get", new { invoiceId = "INV-42" }), Delegated("alice", "invoice-assistant", "invoices.read"), Ct);
+
+        // Last in the stages the caller gets, and in both metrics (timers may fire a little early).
+        Assert.Equal(DecisionEngine.AuditStage, r.Stages[^1].Stage);
+        Assert.Equal("pass", r.Stages[^1].Result);
+        Assert.True(r.Stages[^1].DurationMs >= 80, $"{r.Stages[^1].DurationMs} ms");
+        Assert.True(rec.Sum("gateway.decision.stage.duration", "gateway.stage", "Audit") >= 80);
+        Assert.True(rec.Sum("gateway.decision.duration", "gateway.outcome", "Permit") >= 80);
+        // The stored record is sealed before the write, so it can't say how long the write took.
+        Assert.DoesNotContain((await audit.GetAsync(r.DecisionId, Ct))!.Stages, s => s.Stage == DecisionEngine.AuditStage);
     }
 
     [Fact]

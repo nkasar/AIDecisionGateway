@@ -51,7 +51,7 @@ var scenarios = new Dictionary<string, Scenario>
             Tool = o.Tool,
             Arguments = new() { ["invoiceId"] = JsonSerializer.SerializeToElement(o.Invoice), ["loadRequest"] = JsonSerializer.SerializeToElement(Next()) }
         }, ct);
-        return d.Decision == DecisionOutcome.Permit ? null : $"{d.Decision} {d.Reasons.FirstOrDefault()?.Code}";
+        return new(d.Decision == DecisionOutcome.Permit ? null : $"{d.Decision} {d.Reasons.FirstOrDefault()?.Code}", d.Stages);
     }),
     // A decision whose relationship check misses every cache: each call asks about a different invoice, so the PDP asks
     // OpenFGA every time. The agent may not read these invoices, so the answer is a Deny (FGA.RELATIONSHIP_MISSING).
@@ -63,7 +63,7 @@ var scenarios = new Dictionary<string, Scenario>
             Arguments = new() { ["invoiceId"] = JsonSerializer.SerializeToElement($"LOAD-{Next()}") }
         }, ct);
         var code = d.Reasons.FirstOrDefault()?.Code;
-        return d.Decision == DecisionOutcome.Deny && code == "FGA.RELATIONSHIP_MISSING" ? null : $"{d.Decision} {code}";
+        return new(d.Decision == DecisionOutcome.Deny && code == "FGA.RELATIONSHIP_MISSING" ? null : $"{d.Decision} {code}", d.Stages);
     }),
     // The HTTP proxy's enforcement path: token and proof check, decision, refusal. Each call reads a different
     // invoice report-bot may not see (the route is the only argument), so the relationship check answers 403 and
@@ -71,7 +71,7 @@ var scenarios = new Dictionary<string, Scenario>
     ["proxy"] = new(Limited: true, async ct =>
     {
         using var resp = await gateway.Http.GetAsync($"tools/invoices/LOAD-{Next()}", ct);
-        return (int)resp.StatusCode == 403 ? null : $"HTTP {(int)resp.StatusCode}";
+        return new((int)resp.StatusCode == 403 ? null : $"HTTP {(int)resp.StatusCode}");
     }),
     // load.scan (load-bot only): one decision whose input guardrails (secrets, PII, injection) scan a short, different
     // text each time. The providers run in parallel, so this p99 bounds each provider's. Each provider's own time is in
@@ -86,13 +86,13 @@ var scenarios = new Dictionary<string, Scenario>
             Arguments = new() { ["text"] = JsonSerializer.SerializeToElement(text) }
         }, ct);
         var slow = d.Reasons.FirstOrDefault(r => r.Code.StartsWith("GUARDRAIL", StringComparison.Ordinal));
-        return d.Decision == DecisionOutcome.Permit && slow is null ? null : $"{d.Decision} {d.Reasons.FirstOrDefault()?.Code}";
+        return new(d.Decision == DecisionOutcome.Permit && slow is null ? null : $"{d.Decision} {d.Reasons.FirstOrDefault()?.Code}", d.Stages);
     }),
     // The tools an agent may see (asked once per agent turn). Not a tool call, so no limits apply.
     ["visible"] = new(Limited: false, async ct =>
     {
         var tools = await gateway.Decisions.VisibleToolsAsync(ct);
-        return tools.Contains(o.Tool) ? null : $"{o.Tool} not visible";
+        return new(tools.Contains(o.Tool) ? null : $"{o.Tool} not visible");
     })
 };
 
@@ -102,7 +102,7 @@ foreach (var name in o.Scenarios)
 // Fail fast with a clear message when the stack isn't up or the agent can't get a token.
 try
 {
-    var first = await scenarios[o.Scenarios[0]].Call(CancellationToken.None);
+    var first = (await scenarios[o.Scenarios[0]].Call(CancellationToken.None)).Error;
     if (first is not null) { Console.Error.WriteLine($"The first {o.Scenarios[0]} request failed: {first}"); return 2; }
 }
 catch (Exception ex) when (ex is HttpRequestException or DecisionGatewayException)
@@ -149,6 +149,12 @@ foreach (var r in results.Where(r => r.Minutes.Count > 0))
     foreach (var m in r.Minutes)
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {m.Minute,3}  {m.Requests,7}  {m.P50,7:F1} {m.P99,8:F1} {m.Max,8:F1}"));
 }
+foreach (var r in results.Where(r => r.Parts.Count > 0))
+{
+    Console.WriteLine($"{r.Scenario}, where the time went (p50 / p99 / mean in the slowest 1% of calls, ms):");
+    foreach (var p in r.Parts.Take(6))
+        Console.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {p.Name,-24}{p.P50,7:F1} {p.P99,8:F1} {p.InSlowest,8:F1}"));
+}
 foreach (var r in results.Where(r => r.Requests is > 0 and < 1000))
     Console.WriteLine($"{r.Scenario}: only {r.Requests} samples, so its p99 is close to its slowest call; run longer (--duration) for a p99 you can rely on.");
 foreach (var r in results.Where(r => r.Errors.Count > 0))
@@ -168,19 +174,27 @@ return failed.Count == 0 ? 0 : 1;
 
 namespace DecisionGateway.LoadTests
 {
-    internal sealed record Scenario(bool Limited, Func<CancellationToken, Task<string?>> Call);
+    internal sealed record Scenario(bool Limited, Func<CancellationToken, Task<CallResult>> Call);
+
+    /// <param name="Stages">The decision's own timings: each check, and the audit write.</param>
+    internal readonly record struct CallResult(string? Error, IReadOnlyList<StageTrace>? Stages = null);
+
+    /// <summary>One part of a decision: its own p50 and p99, and its mean in the 1% of calls the client saw as slowest.</summary>
+    internal sealed record PartResult(string Name, double P50, double P99, double InSlowest);
 
     /// <param name="Starts">When each call started, in seconds from the run's start (same order as Latencies).</param>
-    internal sealed record RunResult(List<double> Latencies, List<double> Starts, Dictionary<string, int> Errors, TimeSpan Elapsed);
+    /// <param name="Stages">Each call's stage timings, or null when it returned none (same order as Latencies).</param>
+    internal sealed record RunResult(List<double> Latencies, List<double> Starts, List<(string Name, float Ms)[]?> Stages, Dictionary<string, int> Errors, TimeSpan Elapsed);
 
     internal static class Runner
     {
         /// <summary>Closed model: each worker sends its next request when the last one returns (optionally paced to a total rate).</summary>
-        public static async Task<RunResult> RunAsync(Func<CancellationToken, Task<string?>> call, int workers, TimeSpan duration, double? rate)
+        public static async Task<RunResult> RunAsync(Func<CancellationToken, Task<CallResult>> call, int workers, TimeSpan duration, double? rate)
         {
             using var stop = new CancellationTokenSource(duration);
             var latencies = new List<double>[workers];
             var starts = new List<double>[workers];
+            var stages = new List<(string, float)[]?>[workers];
             var errors = new Dictionary<string, int>[workers];
             var interval = rate is > 0 ? TimeSpan.FromSeconds(workers / rate.Value) : TimeSpan.Zero;
             var clock = Stopwatch.StartNew();
@@ -188,6 +202,7 @@ namespace DecisionGateway.LoadTests
             {
                 var mine = latencies[w] = new List<double>(4096);
                 var when = starts[w] = new List<double>(4096);
+                var parts = stages[w] = new List<(string, float)[]?>(4096);
                 var bad = errors[w] = new Dictionary<string, int>();
                 var next = clock.Elapsed + interval * ((double)w / workers);   // spread paced workers over one interval
                 while (!stop.IsCancellationRequested)
@@ -200,17 +215,21 @@ namespace DecisionGateway.LoadTests
                     }
                     var started = Stopwatch.GetTimestamp();
                     when.Add(clock.Elapsed.TotalSeconds);
-                    string? error;
-                    try { error = await call(CancellationToken.None); }
-                    catch (Exception ex) { error = ex.GetType().Name + ": " + ex.Message.Split('\n')[0]; }
+                    CallResult result;
+                    try { result = await call(CancellationToken.None); }
+                    catch (Exception ex) { result = new(ex.GetType().Name + ": " + ex.Message.Split('\n')[0]); }
                     mine.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                    // Names interned and times as floats: a soak keeps hundreds of thousands of these.
+                    parts.Add(result.Stages is { Count: > 0 } s ? [.. s.Select(x => (string.Intern(x.Stage), (float)x.DurationMs))] : null);
+                    var error = result.Error;
                     if (error is not null) bad[error] = bad.GetValueOrDefault(error) + 1;
                 }
             })));
             var all = latencies.SelectMany(l => l).ToList();
             var allStarts = starts.SelectMany(l => l).ToList();
+            var allStages = stages.SelectMany(l => l).ToList();
             var errs = errors.SelectMany(e => e).GroupBy(e => e.Key).ToDictionary(g => g.Key, g => g.Sum(e => e.Value));
-            return new RunResult(all, allStarts, errs, clock.Elapsed);
+            return new RunResult(all, allStarts, allStages, errs, clock.Elapsed);
         }
     }
 
@@ -220,7 +239,33 @@ namespace DecisionGateway.LoadTests
         /// <summary>p50 and p99 per minute of the run, to see drift in a soak (runs of 2 minutes or more).</summary>
         public List<MinuteResult> Minutes { get; init; } = [];
 
+        /// <summary>Where the time went, the largest share of the slowest calls first (scenarios that make a decision).</summary>
+        public List<PartResult> Parts { get; init; } = [];
+
         public const double MaxErrorRate = 0.01;
+
+        /// <summary>
+        /// The decision's checks and audit write, as the gateway timed them, and what is left of the client's time:
+        /// network, load balancer, token and proof checks, and for a refusal the risk counter's write.
+        /// </summary>
+        internal static List<PartResult> PartsOf(IReadOnlyList<double> latencies, IReadOnlyList<(string Name, float Ms)[]?> stages)
+        {
+            var calls = latencies.Zip(stages).Where(c => c.Second is not null).OrderByDescending(c => c.First).ToArray();
+            if (calls.Length == 0) return [];
+            var slowest = Math.Max(1, calls.Length / 100);
+            PartResult Part(string name, Func<(double Total, (string Name, float Ms)[]? Stages), double> ms)
+            {
+                var values = calls.Select(c => ms((c.First, c.Second))).ToArray();
+                var inSlowest = values.Take(slowest).Average();
+                Array.Sort(values);
+                double Q(double q) => values[Math.Clamp((int)Math.Ceiling(q * values.Length) - 1, 0, values.Length - 1)];
+                return new PartResult(name, Q(0.50), Q(0.99), inSlowest);
+            }
+            return calls.SelectMany(c => c.Second!.Select(s => s.Name)).Distinct()
+                .Select(name => Part(name, c => c.Stages!.Where(s => s.Name == name).Sum(s => s.Ms)))
+                .Append(Part("(outside the decision)", c => c.Total - c.Stages!.Sum(s => s.Ms)))
+                .OrderByDescending(p => p.InSlowest).ToList();
+        }
 
         public string Verdict => (P99TargetMs, ErrorRate > MaxErrorRate) switch
         {
@@ -248,7 +293,7 @@ namespace DecisionGateway.LoadTests
                     return new MinuteResult(g.Key + 1, m.Length, Q(0.50), Q(0.99), m[^1]);
                 }).ToList();
             return new ScenarioResult(name, sorted.Length, sorted.Length / run.Elapsed.TotalSeconds, errorRate,
-                P(0.50), P(0.90), P(0.95), p99, sorted.LastOrDefault(), target, passed, run.Errors) { Minutes = minutes };
+                P(0.50), P(0.90), P(0.95), p99, sorted.LastOrDefault(), target, passed, run.Errors) { Minutes = minutes, Parts = PartsOf(run.Latencies, run.Stages) };
         }
     }
 

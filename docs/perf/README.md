@@ -94,12 +94,44 @@ is gone.
 The uncached target is met in every run. The cached target was met in the first run only. The p50 stays 9–13 ms; the
 tail is what moves, and it moved between runs on an unchanged stack (restarting the replicas didn't bring it back).
 Each decision-service replica uses about 0.85 of a core at 100 decisions a second (some 8 ms of CPU per decision,
-against about 1 ms in the stages' own spans), and the laptop runs the client, the stack and other work. PostgreSQL is
-not the bottleneck: a commit takes about 1 ms (`pgbench`, one client) and its checkpoints are spread out.
+against about 1 ms in the stages' own spans), and the laptop runs the client, the stack and other work. PostgreSQL's
+average commit is about 1 ms (`pgbench`, one client), which hid the cause: see the profile below.
 
-**Open:** where the decision service's CPU goes per decision (token and proof checks, JSON, telemetry export, GC)
-needs a profile, and the p99 needs measuring on a quiet Linux host. The nightly workflow (`.github/workflows/load.yml`,
+**Open:** the p99 needs measuring on a quiet Linux host. The nightly workflow (`.github/workflows/load.yml`,
 100 decisions a second on GitHub's runner) gives that number from now on.
+
+### Profile of the slow decisions (December 22, 2026)
+
+The decision path alone (two replicas behind nginx, durable stack, no guardrail services) at 100 decisions a second on
+the same laptop, which was also running other containers. Every span was kept and each decision split into its parts.
+
+**The tail of cached decisions is the wait for the audit commit to reach the disk.** Mean of the slowest 1% of permits:
+
+| Part | ms |
+|---|---|
+| Whole request | 123.0 |
+| After the last stage (nearly all the audit append) | 117.1 |
+| Token and proof checks | 3.1 |
+| All stages together | about 2.8 |
+
+- PostgreSQL logged the same thing: 106 of 8,997 commits took over 8 ms, the slowest 152 ms, while the other
+  replica's batch waited for the chain lock.
+- With `synchronous_commit = off` (a test only: a database crash could lose the last records) `decide` p99 was 19.4 ms;
+  before and after it, with the wait on, 109.2 and 66.5 ms.
+- Commits alone at 100 a second, with the gateway idle: p50 1.9, p90 7.2, p99 17.3, max 29.7 ms. The disk uses most of
+  the 25 ms before the gateway does anything.
+- One replica is no better than two: p99 74 and 70 ms against 150 and 65 ms (30 s runs, alternating).
+- `uncached` (p99 50.2 ms): in the slowest 1%, 45.6 of 65.8 ms came after the stages (the audit append and one Redis
+  write) and 9.9 ms was OpenFGA. The p90 of 43 to 56 ms seen on slow nights in CI was not reproduced here.
+- CPU is not what makes the tail. Of the CPU samples left after removing idle threads, about 28% were telemetry export,
+  30% sockets and 16% the audit writer. The filter is approximate, so read these as an order, not as exact shares.
+
+Not yet confirmed on GitHub's runners. Since then the audit append is timed on its own: stage `Audit` in the decision's
+`stages` and in `gateway.decision.stage.duration`, and the span `gateway.audit`. `gateway.decision.duration` now
+includes it (it was meant to, but stopped before the write). The load test prints each stage's share of the slowest 1%,
+and the nightly run measures the bare disk first and counts slow commits (`scripts/audit-disk.sh`). A check of all this
+on the laptop: `decide` p99 74.2 ms, with `Audit` 84.3 ms of the mean in the slowest 1%; PostgreSQL logged 46 commits
+over 10 ms, the slowest 80.2 ms.
 
 ### Soak (30 minutes, 100 decisions a second, 180,001 decisions)
 

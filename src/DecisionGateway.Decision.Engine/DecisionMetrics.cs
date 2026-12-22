@@ -41,8 +41,8 @@ public sealed class DecisionMetrics
             "Time to decide, including audit.",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100, 250, 500, 1000] });
         _stageDuration = meter.CreateHistogram<double>("gateway.decision.stage.duration", "ms",
-            "Time spent in each decision stage.",
-            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100] });
+            "Time spent in each decision stage, and in the audit write that follows them (stage Audit).",
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500] });
         _budgetRefused = meter.CreateCounter<long>("gateway.budget.refusals", "{call}",
             "Calls refused by a rate, quota, cost, run or loop limit, by code, tool and agent.");
         _policyWouldDeny = meter.CreateCounter<long>("gateway.policy.would_deny", "{decision}",
@@ -114,7 +114,7 @@ public sealed class DecisionMetrics
 
     internal void ErrorStorm(AgentDescriptor agent) => _errorStorms.Add(1, new TagList { { "gateway.agent", agent.Id } });
 
-    internal void Record(DecisionResponse response, ToolDescriptor? tool, AgentDescriptor? agent, string? enforcementPoint)
+    internal void Record(DecisionResponse response, ToolDescriptor? tool, AgentDescriptor? agent, string? enforcementPoint, double totalMs)
     {
         var toolTag = tool?.Id ?? "unknown";
         var agentTag = agent?.Id ?? "unknown";
@@ -126,7 +126,7 @@ public sealed class DecisionMetrics
             { "gateway.via_pep", enforcementPoint is not null }
         };
         _decisions.Add(1, tags);
-        _duration.Record(response.DurationMs, new TagList { { "gateway.outcome", response.Decision.ToString() }, { "gateway.tool", toolTag } });
+        _duration.Record(totalMs, new TagList { { "gateway.outcome", response.Decision.ToString() }, { "gateway.tool", toolTag } });
         foreach (var s in response.Stages)
             _stageDuration.Record(s.DurationMs, new TagList { { "gateway.stage", s.Stage }, { "gateway.stage_result", s.Result } });
         if (response.ShadowDecision is { } shadow)

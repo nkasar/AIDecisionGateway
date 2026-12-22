@@ -24,6 +24,9 @@ public sealed class DecisionEngine(
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
+    /// <summary>The audit write in <see cref="DecisionResponse.Stages"/>, last: not a check, but the caller waits for it.</summary>
+    public const string AuditStage = "Audit";
+
     private readonly IDecisionStage[] _stages = stages.OrderBy(s => s.Order).ToArray();
 
     public Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default) =>
@@ -139,7 +142,7 @@ public sealed class DecisionEngine(
         if (response.ShadowDecision is { } sd) activity?.SetTag("gateway.shadow_decision", sd.ToString());
         activity?.SetTag("gateway.decision_id", decisionId);
         if (ctx.Agent is not null) activity?.SetTag("gateway.agent", ctx.Agent.Id);
-        metrics?.Record(response, ctx.Tool, ctx.Agent, enforcementPoint);
+        metrics?.Record(response, ctx.Tool, ctx.Agent, enforcementPoint, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         return response;
     }
 
@@ -371,18 +374,27 @@ public sealed class DecisionEngine(
             Risk = ctx.Risk
         };
 
+        // Timed like a stage, for the caller, the metrics and the trace: under load the wait for the record to be stored
+        // is most of a slow decision (docs/perf). The record itself can't hold it: it is sealed before the write.
+        var t0 = Stopwatch.GetTimestamp();
+        using var span = ActivitySource.StartActivity("gateway.audit");
+        DecisionResponse Timed(DecisionResponse r, string result) => r with
+        {
+            Stages = [.. r.Stages, new StageTrace(AuditStage, result, Stopwatch.GetElapsedTime(t0).TotalMilliseconds)]
+        };
         try
         {
             await audit.AppendAsync(record, ct);
-            return response;
+            return Timed(response, "pass");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Audit must not be lossy for risky tools: no audit, no permit.
             var risky = ctx.Tool is null || ctx.Tool.RiskTier >= 2;
+            span?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
             logger.LogError(ex, "Audit write failed for {DecisionId} (risky tool: {Risky})", response.DecisionId, risky);
-            if (!risky || response.Decision == DecisionOutcome.Deny) return response;
-            return response with
+            if (!risky || response.Decision == DecisionOutcome.Deny) return Timed(response, "error");
+            return Timed(response, "error") with
             {
                 Decision = DecisionOutcome.Deny,
                 ShadowDecision = null, // no audit is enforced even in shadow mode

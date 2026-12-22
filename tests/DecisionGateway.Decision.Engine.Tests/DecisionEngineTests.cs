@@ -218,6 +218,7 @@ public sealed class DecisionEngineTests
         var pay = await h.Engine.DecideAsync(Call("payments.pay", new { invoiceId = "INV-42", amount = 10, currency = "USD" }),
             Delegated("alice", "invoice-assistant", PayScopes), Ct);
         Assert.Equal("AUDIT.UNAVAILABLE", pay.Reasons[0].Code);
+        Assert.Equal((DecisionEngine.AuditStage, "error"), (pay.Stages[^1].Stage, pay.Stages[^1].Result));
 
         var read = await h.Engine.DecideAsync(Call("kb.search", new { query = "x" }), Delegated("alice", "support-copilot", "kb.search"), Ct);
         Assert.Equal(DecisionOutcome.Permit, read.Decision);
