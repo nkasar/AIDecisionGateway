@@ -1,0 +1,29 @@
+name: injection-speed
+# Spike, on this branch only: spikes/guardrails/injection_speed.py on several runners, as their processors differ.
+on:
+  push:
+    branches: [ injection-speed ]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ 1, 2, 3, 4, 5, 6 ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q onnxruntime==1.32.0 onnx onnx-ir sentencepiece numpy sympy
+      - name: The pinned model
+        run: |
+          mkdir model && cd model
+          base=https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/90c9989b1a342275dd0d1a95aad283c04e075671/onnx
+          curl -fsSL -o model.onnx $base/model.onnx && curl -fsSL -o spm.model $base/spm.model
+          printf '%s  %s\n' f0ea7f239f765aedbde7c9e163a7cb38a79c5b8853d3f76db5152172047b228c model.onnx \
+            c679fbf93643d19aab7ee10c0b99e460bdbc02fedf34b92b05af343b4af586fd spm.model | sha256sum -c -
+      - run: python spikes/guardrails/injection_speed.py model .
