@@ -167,27 +167,34 @@ over 10 ms, the slowest 80.2 ms.
   newest 10,000 traces (about 150 MB for the decision path alone; the default of 100,000 traces would pass 1 GB). For
   the comparison, `gh workflow run load -f dashboard_on_disk=true` runs with the old setup.
 
-**With the dashboard in memory (ten runs of 978c927 and the two quiet ones above, p99 in ms):**
+**With the dashboard in memory (ten runs of 978c927, four of 46ae2a8 and the two quiet ones above, p99 in ms):**
 
 | Runner | Dashboard | Runs | `decide` (25) | `uncached` (75) | `guardrails` (150) |
 |---|---|---|---|---|---|
 | Azure, NVMe | on disk | 2 | 17.6, 20.7 | 32.7, 41.2 | 97.8, 111.8 |
-| Azure, NVMe | in memory | 4 | 12.9, 12.2, 7.8, **100.4** | 17.9, 17.2, 12.1, 17.1 | 145.3, 116.5, 87.1, **180.5** |
+| Azure, NVMe | in memory | 5 | 12.9, 12.2, 7.8, **100.4**, **460.5** | 17.9, 17.2, 12.1, 17.1, **445.0** | 145.3, 116.5, 87.1, **180.5**, **283.6** |
 | Azure, sda | on disk | 1 | **42.0** | **85.2** | **250.6** |
-| Azure, sda | in memory | 0 | – | – | – |
+| Azure, sda | in memory | 3 | 14.3, 13.9, 12.0 | 18.9, 24.3, 16.9 | **157.1**, **281.2**, **245.7** |
 | AWS, NVMe | on disk | 2 | 10.0, 9.9 | 16.0, 16.3 | 114.3, **155.3** |
 | AWS, NVMe | in memory | 3 | 10.1, 9.8, 8.1 | 12.9, 14.9, 12.5 | 116.5, **157.5**, 125.8 |
 
-- In memory, `decide` met its target in 6 of 7 runs and `uncached` in 7 of 7. Disk writes fell from about 20 GB to 0.4 GB.
-- On Azure's NVMe runners `uncached` p99 fell by half or more. On AWS the disk kept up either way.
-- **Open: the sda runners**, where the targets were missed every time. No in-memory run has landed on one yet; the
-  nightly run prints the machine, so it will show.
-- **Open: one miss** (51137932596, AMD EPYC 9V74): commits stalled for up to 200 ms at scattered moments of `decide`,
-  with little else written and no checkpoint running. Cause unknown.
-- **Open: `guardrails`** missed in 2 of 7. The time is in the checks, and it varies with the processor and between runs
-  on the same one. The target is 150 ms per provider; this scenario times the whole decision, so it is stricter.
-  The load test now also prints each check's own time against the 150 ms, read from the audit records of the measured
-  decisions (agents aren't told these times).
+- **The sda runners, which missed every time, now meet both decision targets.** On the same processor (AMD EPYC 7763)
+  `decide` went from 42.0 to 13.9 and 12.0. In all, `decide` met its target in 9 of 11 in-memory runs and `uncached` in
+  10 of 11. Disk writes fell from about 20 GB to 0.4 GB.
+- The two misses were both on AMD EPYC 9V74 runners. In 51156726185 the disk was slow before the load began (commits
+  alone: p99 272 ms, against 1 to 3 ms elsewhere), so that run says nothing about the gateway. In 51137932596 it was
+  fine beforehand and commits then stalled for up to 200 ms: cause unknown.
+- **Each content check against its own 150 ms** (the plan's target; read from the audit records of the measured
+  decisions, as agents aren't told these times), p99 in the four runs of 46ae2a8:
+
+  | Runner | injection | pii | secrets |
+  |---|---|---|---|
+  | Intel 8573C | 142.7 | 26.1 | 2.4 |
+  | AMD EPYC 7763 | **267.0**, **233.6** | 37.9, 37.7 | 3.7, 3.5 |
+  | AMD EPYC 9V74 (slow disk) | **184.3** | 33.3 | 2.9 |
+
+- **Open: the prompt-injection check** misses its target on the AMD runners. It runs a 740 MB model on the processor,
+  which it shares with the rest of the stack (4 cores).
 
 ### Soak (30 minutes, 100 decisions a second, 180,001 decisions)
 
