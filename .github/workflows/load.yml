@@ -8,7 +8,8 @@ name: load
 #
 # GitHub's runners have 4 cores and share them with the whole stack, so the nightly rate (100 decisions a second) is
 # lower than the one measured on a developer machine (200). Run it by hand with a higher rate or a soak:
-#   gh workflow run load -f rate=200 -f duration=1800
+#   gh workflow run load -f rate=200
+#   gh workflow run load -f soak=true          30 minutes of cached decisions only, with each container's memory
 
 on:
   schedule:
@@ -19,8 +20,12 @@ on:
         description: "Decisions a second, per scenario"
         default: "100"
       duration:
-        description: "Seconds measured per scenario (1800 for a soak)"
+        description: "Seconds measured per scenario (a soak always takes 1800)"
         default: "120"
+      soak:
+        description: "Soak: 30 minutes of cached decisions only, and whether any container keeps growing"
+        type: boolean
+        default: false
       verbose_logs:
         description: "Log every internal call, as before December 22, 2026 (to compare)"
         type: boolean
@@ -42,7 +47,8 @@ jobs:
       DASHBOARD_TMPFS: ${{ inputs.dashboard_on_disk && '/unused' || '/tmp:size=512m' }}
       DASHBOARD_MAX_TRACES: ${{ inputs.dashboard_on_disk && '100000' || '10000' }}
       RATE: ${{ inputs.rate || '100' }}
-      DURATION: ${{ inputs.duration || '120' }}
+      DURATION: ${{ inputs.soak && '1800' || inputs.duration || '120' }}
+      SCENARIOS: ${{ inputs.soak && 'decide' || 'decide,uncached,visible' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -57,26 +63,32 @@ jobs:
         run: ./scripts/audit-disk.sh baseline
       - name: Start counting disk writes
         run: ./scripts/disk-writes.sh start
+      - name: Start sampling memory
+        if: inputs.soak
+        run: ./scripts/memory.sh start
       - name: Decisions (cached, uncached), as load-bot
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
-          --load-bot --scenarios decide,uncached,visible
+          --load-bot --scenarios "$SCENARIOS"
           --rate "$RATE" --concurrency 16 --warmup 15 --duration "$DURATION" --disk-p99 "$DISK_P99_MS" --out TestResults/load
       - name: Slow commits during the decisions
         if: success() || failure()
         run: |
           ./scripts/audit-disk.sh report
           ./scripts/disk-writes.sh report
+      - name: Memory during the soak
+        if: (success() || failure()) && inputs.soak
+        run: ./scripts/memory.sh report
       # The guardrail SLO (p99 under 150 ms per provider) holds up to 10 scanned calls a second (docs/perf): at the
       # decisions' rate the injection classifier saturates and the queue, not the scan, is what gets measured.
       - name: Guardrails, as load-bot (10 scanned calls a second)
-        if: success() || failure()
+        if: (success() || failure()) && !inputs.soak
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
           --load-bot --scenarios guardrails
           --rate 10 --concurrency 4 --warmup 15 --duration "$DURATION" --disk-p99 "$DISK_P99_MS" --out TestResults/load
       - name: The HTTP proxy path, as report-bot (held to 4 calls a second)
-        if: success() || failure()
+        if: (success() || failure()) && !inputs.soak
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
           --scenarios proxy --target none --warmup 5 --duration 60 --out TestResults/load
