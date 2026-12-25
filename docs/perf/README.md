@@ -229,6 +229,32 @@ by default. `Classifier__Spinning=false` is now the default. Load test, p99 in m
   logged nothing for them and the decision stream had no gap, so they most likely never reached the stack (Docker
   Desktop's port forwarding). Unconfirmed: the nightly run on Linux will show it if it is the gateway.
 
+**On GitHub (4a2005e, December 25, 2026): latency is met, memory is not settled.** Three soaks with
+`gh workflow run load -f soak=true`, cached decisions only, no errors in 540,002 decisions:
+
+| Run | Runner | p50 | p99 (target 25) | p99 of the best and worst minute | max |
+|---|---|---|---|---|---|
+| 51859401879 | AMD EPYC 7763 | 3.9 | **9.7** | 8.7 to 12.1 | 49.6 |
+| 51859405051 | AMD EPYC 7763 | 4.1 | **10.5** | 9.0 to 13.2 | 250.8 |
+| 51859408441 | AMD EPYC 9V45 | 2.2 | **6.4** | 5.4 to 14.3 | 206.0 |
+
+- **No drift in latency:** every minute of every run is under 25 ms, and the last ten are no slower than the first ten.
+- **Memory still creeps up** (MB, change from a quarter of the way through to the end, about 22 minutes):
+
+  | Container | Start of that period | Change |
+  |---|---|---|
+  | decision service, each replica | 237 to 270 | +14 to +32 |
+  | STS | 58 to 61 | +11 to +15 |
+  | HTTP and MCP proxies, no load in this test | 47 to 59 | +7 to +10 |
+  | sample tools and agents, no load in this test | 40 to 49 | +3 to +6 |
+  | Redis, OpenFGA, load balancer | 5 to 21 | 0 |
+
+  **Open:** idle .NET services grow too, so it isn't only the decisions. The containers have no memory limit, so .NET
+  may simply be in no hurry to collect; a slow leak would look the same over 30 minutes. A longer soak, or one with a
+  memory limit, would tell them apart.
+- PostgreSQL logged a wait of 3.6 and 4.5 s for the audit chain's lock on the two 7763 runners. No measured decision
+  took over 251 ms, so it was outside the measured calls (the warm-up is the likely place; not checked).
+
 ### Guardrails (`load.scan`: secrets, PII and injection on a short text)
 
 | Rate | Whole decision p99 | Errors |

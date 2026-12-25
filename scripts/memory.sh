@@ -24,7 +24,7 @@ case "${1:-}" in
       END {
         q = int(last / 4); h = int(last / 2)
         printf "Memory in MB, %d samples a minute apart:\n  %-36s %8s %8s %8s %8s\n", last + 1, "container", "quarter", "half", "end", "change"
-        for (n in names) printf "  %-36s %8.0f %8.0f %8.0f %+8.0f\n", n, mb[n, q], mb[n, h], mb[n, last], mb[n, last] - mb[n, q] | "sort -k5 -rn"
+        for (n in names) printf "  %-36s %8.0f %8.0f %8.0f %+8.0f\n", n, mb[n, q], mb[n, h], mb[n, last], mb[n, last] - mb[n, q] | "sort -k5 -rg"
       }' "$state/samples"
     ;;
   *) echo "Usage: scripts/memory.sh start|report" >&2; exit 2 ;;
