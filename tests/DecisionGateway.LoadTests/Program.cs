@@ -134,7 +134,7 @@ foreach (var name in o.Scenarios)
     Console.Write(" measuring...");
     var started = DateTimeOffset.UtcNow;
     var result = await Runner.RunAsync(scenario.Call, o.Concurrency, TimeSpan.FromSeconds(o.Duration), rate);
-    var res = ScenarioResult.From(name, result, o.Targets.TryGetValue(name, out var target) ? target : null);
+    var res = ScenarioResult.From(name, result, o.Targets.TryGetValue(name, out var target) ? target : null) with { DiskP99Ms = o.DiskP99 };
     if (result.Ids.Any(id => id is not null))
         try { res = res with { Checks = await CheckTimes.ReadAsync(o, result, started) }; }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException)
@@ -183,8 +183,17 @@ await File.WriteAllTextAsync(file, JsonSerializer.Serialize(new { o.Agent, o.Too
     new JsonSerializerOptions { WriteIndented = true }));
 Console.WriteLine($"Results: {Path.GetFullPath(file)}");
 
-var failed = results.Where(r => !r.Passed).ToList();
-Console.WriteLine(failed.Count == 0 ? "All scenarios met their targets." : $"{failed.Count} scenario(s) missed a target: {string.Join(", ", failed.Select(f => f.Scenario))}.");
+var inconclusive = results.Where(r => r.Inconclusive).ToList();
+if (inconclusive.Count > 0)
+{
+    var why = string.Create(CultureInfo.InvariantCulture,
+        $"Inconclusive: {string.Join(", ", inconclusive.Select(r => r.Scenario))} missed the p99 target, but the disk was already slow before the load (commits alone p99 {o.DiskP99:F1} ms, over {ScenarioResult.SlowDiskMs} ms). This run says nothing about the gateway's speed; run it again.");
+    // On GitHub this shows on the run's page, so a green run can't hide it.
+    Console.WriteLine(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" ? $"::warning title=Load test inconclusive::{why}" : why);
+}
+var failed = results.Where(r => !r.Passed && !r.Inconclusive).ToList();
+if (failed.Count > 0 || inconclusive.Count == 0)
+    Console.WriteLine(failed.Count == 0 ? "All scenarios met their targets." : $"{failed.Count} scenario(s) missed a target: {string.Join(", ", failed.Select(f => f.Scenario))}.");
 return failed.Count == 0 ? 0 : 1;
 
 namespace DecisionGateway.LoadTests
@@ -324,6 +333,22 @@ namespace DecisionGateway.LoadTests
         public const double MaxErrorRate = 0.01;
 
         /// <summary>
+        /// A decision waits for its audit commit, so when commits alone take longer than the cached decision's whole
+        /// target, no gateway could meet it. On GitHub's runners this p99 is under 4 ms, or 58 ms and more (docs/perf).
+        /// </summary>
+        public const double SlowDiskMs = 25;
+
+        /// <summary>p99 of commits alone, measured before the load (scripts/audit-disk.sh baseline), if known.</summary>
+        public double? DiskP99Ms { get; init; }
+
+        /// <summary>
+        /// Only the p99 was missed, on a disk that was slow before the load. Errors still fail the run, and so does a
+        /// content check over its own target: checks don't write to the disk.
+        /// </summary>
+        public bool Inconclusive => !Passed && ErrorRate <= MaxErrorRate && DiskP99Ms > SlowDiskMs
+                                    && Checks.All(c => c.P99 <= CheckTimes.TargetMs);
+
+        /// <summary>
         /// The decision's checks and audit write, as the gateway timed them, and what is left of the client's time:
         /// network, load balancer, token and proof checks, and for a refusal the risk counter's write.
         /// </summary>
@@ -349,6 +374,7 @@ namespace DecisionGateway.LoadTests
         public string Verdict => (P99TargetMs, ErrorRate > MaxErrorRate) switch
         {
             (_, true) => "FAIL (errors over 1%)",
+            ({ } t, _) when Inconclusive => $"inconclusive (p99 over {t} ms, slow disk)",
             ({ } t, _) when P99 > t => $"FAIL (p99 over {t} ms)",
             ({ } t, _) => $"ok (p99 under {t} ms)",
             _ => "ok (no latency target)"
@@ -402,6 +428,8 @@ namespace DecisionGateway.LoadTests
         /// under 75 ms when the relationship check has to ask OpenFGA, and guardrails under 150 ms per provider.
         /// </summary>
         public Dictionary<string, double> Targets { get; private set; } = new() { ["decide"] = 25, ["uncached"] = 75, ["guardrails"] = 150 };
+        /// <summary>p99 of commits alone before the load, in ms; null when it wasn't measured.</summary>
+        public double? DiskP99 { get; private set; }
         public string Output { get; private set; } = Path.Combine("TestResults", "load");
         public bool Help { get; private set; }
 
@@ -420,12 +448,14 @@ namespace DecisionGateway.LoadTests
               --tool-rate R        tool calls a second in decide and proxy (default 4; the rate limit is 5)
               --rate R             cap the rate of scenarios without limits, e.g. visible (default: as fast as the workers go)
               --target s=ms,...    p99 targets; 'none' for none (default decide=25,uncached=75,guardrails=150)
+              --disk-p99 MS        p99 of commits alone before the load (scripts/audit-disk.sh baseline). Over 25, a missed
+                                   p99 target counts as inconclusive, not as a failure. Empty: not measured
               --agent ID --secret S  agent to act as (default report-bot, its dev-only secret)
               --invoice ID         invoice decide asks about (default INV-42, which report-bot may read)
               --sts/--pdp/--proxy URL  service URLs (defaults: localhost 5100/5200/5300)
               --out DIR            where to write the JSON results (default TestResults/load)
 
-            Exit code: 0 all targets met, 1 a target missed or over 1% errors, 2 couldn't start.
+            Exit code: 0 all targets met or inconclusive (slow disk), 1 a target missed or over 1% errors, 2 couldn't start.
             """;
 
         public static LoadOptions Parse(string[] args)
@@ -447,6 +477,10 @@ namespace DecisionGateway.LoadTests
                         var t = Next();
                         o.Targets = t == "none" ? new() : t.Split(',').Select(p => p.Split('='))
                             .ToDictionary(p => p[0].Trim(), p => double.Parse(p[1], CultureInfo.InvariantCulture));
+                        break;
+                    case "--disk-p99":
+                        var disk = Next();
+                        o.DiskP99 = disk.Length == 0 ? null : double.Parse(disk, CultureInfo.InvariantCulture);
                         break;
                     case "--agent": o.Agent = Next(); break;
                     case "--secret": o.Secret = Next(); break;

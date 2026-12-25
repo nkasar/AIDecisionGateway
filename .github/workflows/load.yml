@@ -3,7 +3,8 @@ name: load
 # Nightly load test against the SLOs (P3.7, docs/perf/README.md): the durable stack with 2 replicas of the decision
 # service and both proxies behind the load balancer. load-bot's tools have no rate limit, so the test runs at a fixed
 # rate instead of one agent's normal 4 calls a second. A missed p99 target or over 1% errors fails the run; the JSON
-# results are kept as an artifact so nights can be compared.
+# results are kept as an artifact so nights can be compared. If the runner's disk was slow before the load began, a missed
+# p99 target is reported as inconclusive (a warning on the run) instead: it says nothing about the gateway.
 #
 # GitHub's runners have 4 cores and share them with the whole stack, so the nightly rate (100 decisions a second) is
 # lower than the one measured on a developer machine (200). Run it by hand with a higher rate or a soak:
@@ -60,7 +61,7 @@ jobs:
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
           --load-bot --scenarios decide,uncached,visible
-          --rate "$RATE" --concurrency 16 --warmup 15 --duration "$DURATION" --out TestResults/load
+          --rate "$RATE" --concurrency 16 --warmup 15 --duration "$DURATION" --disk-p99 "$DISK_P99_MS" --out TestResults/load
       - name: Slow commits during the decisions
         if: success() || failure()
         run: |
@@ -73,7 +74,7 @@ jobs:
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
           --load-bot --scenarios guardrails
-          --rate 10 --concurrency 4 --warmup 15 --duration "$DURATION" --out TestResults/load
+          --rate 10 --concurrency 4 --warmup 15 --duration "$DURATION" --disk-p99 "$DISK_P99_MS" --out TestResults/load
       - name: The HTTP proxy path, as report-bot (held to 4 calls a second)
         if: success() || failure()
         run: >

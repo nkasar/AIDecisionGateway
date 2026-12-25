@@ -193,8 +193,29 @@ over 10 ms, the slowest 80.2 ms.
   | AMD EPYC 7763 | **267.0**, **233.6** | 37.9, 37.7 | 3.7, 3.5 |
   | AMD EPYC 9V74 (slow disk) | **184.3** | 33.3 | 2.9 |
 
-- **Open: the prompt-injection check** misses its target on the AMD runners. It runs a 740 MB model on the processor,
-  which it shares with the rest of the stack (4 cores).
+- **The prompt-injection check** missed its target on the AMD runners. It runs a 740 MB model on the processor, which it
+  shares with the rest of the stack (4 cores). Fixed as described next.
+
+**Prompt injection: waiting threads no longer spin (a7bf80c, December 23, 2026).** ONNX Runtime keeps idle threads busy
+by default. `Classifier__Spinning=false` is now the default. Load test, p99 in ms (target 150):
+
+| Runner | injection before | injection now | whole decision before | now |
+|---|---|---|---|---|
+| AMD EPYC 7763 | **267.0**, **233.6**, **219.9** | 93.2 | **281.2**, **245.7**, **232.6** | 102.0 |
+| AMD EPYC 9V74 | **184.3** | 66.3, 64.0, 84.6 | **283.6** | 114.9, 126.4, 92.7 |
+| AMD EPYC 9V45 | not measured | 47.2 | 87.1 | 54.7 |
+
+- `spikes/guardrails/injection_speed.py` compared settings on six runners beside simulated load: p99 83 to 151 ms with
+  spinning, 47 to 73 ms without. Fewer than 4 threads was no better. Scores are identical.
+- 8-bit versions: dynamic quantization loses injections in every variant tried. Block-wise 8-bit weights (`nbits8`) lose
+  none and flag nothing new, for 2 to 21% off the p99 and 190 MB less. Not adopted: we would have to build and host
+  our own copy of the model.
+- **Azure runners with an AMD EPYC 9V74 and an NVMe disk:** in 3 of 4 runs the disk was slow before the load began
+  (commits alone p99 58 to 272 ms, against 1 to 4 ms elsewhere), and the decision targets were missed. The same processor
+  with an sda disk met them. Such a run says nothing about the gateway.
+- **So such a run is now inconclusive, not failed.** When commits alone had a p99 over 25 ms before the load (the whole
+  target of a cached decision), a missed p99 target is a warning on the run. Still a failure: over 1% errors, a content
+  check over its own 150 ms, or a disk that turns slow only during the load, because the gateway could be the cause.
 
 ### Soak (30 minutes, 100 decisions a second, 180,001 decisions)
 
