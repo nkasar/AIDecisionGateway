@@ -22,6 +22,28 @@ attach() {
   sudo -n ln -sfn "/proc/$pid/root/tmp/$socket" "/tmp/dotnet-diagnostic-$pid-1-socket" && echo "$pid"
 }
 
+# Memory outside .NET's heap, MB: malloc (native libraries: its main heap and its arenas of 64 MB of address space), code
+# .NET compiled (memfd), and the rest of the private memory, which includes .NET's own heap.
+native() {
+  sudo -n python3 -I - "$1" <<'PY'
+import re, sys
+areas = []
+for line in open(f"/proc/{sys.argv[1]}/smaps"):
+    m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (\S+) \S+ \S+ \S+ *(.*)", line)
+    if m: areas.append([int(m[1], 16), int(m[2], 16), m[3], m[4].strip(), 0])
+    elif line.startswith(("Private_Dirty:", "Private_Clean:")) : areas[-1][4] += int(line.split()[1])
+size, malloc, arenas, code, other = 64 << 20, 0, 0, 0, 0
+for i, (start, end, mode, name, kb) in enumerate(areas):
+    after = areas[i + 1] if i + 1 < len(areas) else None
+    arena = not name and start % size == 0 and mode.startswith("rw") and (end == start + size or
+        (after and not after[3] and after[0] == end and after[1] == start + size and after[2].startswith("---")))
+    if name == "[heap]" or arena: malloc += kb; arenas += arena
+    elif "memfd" in name or "doublemapper" in name: code += kb
+    elif not name: other += kb
+print("malloc", malloc // 1024, "arenas", arenas, "code", code // 1024, "other", other // 1024)
+PY
+}
+
 # One file per stretch of time, so a crash loses little. The first line: memory as the kernel counts it for the limit.
 counters() {
   local pid at
@@ -30,6 +52,7 @@ counters() {
     at=$(date +%s)
     awk '$1 == "anon" || $1 == "file" || $1 == "kernel" { printf "%s %d ", $1, $2 / 1048576 }' \
       "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$1").scope/memory.stat" > "$state/$1.$at.kernel"
+    native "$pid" >> "$state/$1.$at.kernel"
     tool dotnet-counters collect -p "$pid" --counters System.Runtime --refresh-interval 5 --format csv \
       --duration "$(printf '00:%02d:%02d' $((stretch / 60)) $((stretch % 60)))" -o "$state/$1.$at.csv" || sleep 5
   done
@@ -39,8 +62,9 @@ heap() {
   local at pid
   for at in 25 50 75 95; do
     while [ $(($(date +%s) - began)) -lt $((DURATION * at / 100)) ]; do [ -f "$state/on" ] || return; sleep 5; done
-    pid=$(attach "$1") && tool dotnet-gcdump collect -p "$pid" -t 120 -o "$state/heap.gcdump" \
-      && tool dotnet-gcdump report "$state/heap.gcdump" > "$state/heap.$at"
+    pid=$(attach "$1") && tool dotnet-gcdump collect -v -p "$pid" -t 120 -o "$state/heap.gcdump"
+    echo "collect at $at%: exit code $?, $(sudo -n stat -c %s "$state/heap.gcdump" 2>&1) bytes"
+    tool dotnet-gcdump report "$state/heap.gcdump" > "$state/heap.$at"; echo "report at $at%: exit code $?, $(wc -l < "$state/heap.$at") lines"
     sudo -n rm -f "$state/heap.gcdump"
   done
 }
@@ -65,23 +89,23 @@ case "${1:-}" in
     rm "$state/on"; began=$(cat "$state/began")
     for r in $(replicas); do
       echo "$r, MB (threads, queue: the most in that stretch; queue = work waiting for a thread):"
-      printf '  %6s %8s %8s %8s %8s %8s %8s %8s %9s %8s %8s\n' minute anon file kernel gen0+1 gen2 large committed "in use" threads queue
+      printf '  %6s %8s %8s %8s | %8s %8s %8s %8s | %8s %8s %8s %8s | %8s %8s\n' minute anon file kernel gen0+1 gen2 large committed \
+        malloc arenas code other threads queue
       for f in "$state/$r".*.csv; do
         [ -f "$f" ] || continue
         at=${f%.csv}; at=${at##*.}
-        awk -F, -v minute=$(((at - began) / 60)) -v kernel="$(cat "$state/$r.$at.kernel")" '
+        awk -F, -v minute=$(((at - began) / 60)) -v kernel="$(paste -sd' ' "$state/$r.$at.kernel")" '
           function top(k, v) { if (v > most[k]) most[k] = v }
           { v = $NF + 0; n = $3 }
           n ~ /last_collection.heap.size/ { k = n ~ /gen[01]\]?/ ? "young" : n ~ /gen2/ ? "gen2" : "large"; sum[k] += v
                                             if (n ~ /gen2/) samples++; next }
           n ~ /committed_size/ { sum["committed"] += v; c["committed"]++ }
-          n ~ /working_set/ { sum["ws"] += v; c["ws"]++ }
           n ~ /thread_pool.thread.count/ { top("threads", v) }
           n ~ /thread_pool.queue.length/ { top("queue", v) }
           function mb(k, by) { return by ? sum[k] / by / 1048576 : 0 }
-          END { split(kernel, K, " ")
-            printf "  %6d %8d %8d %8d %8.1f %8.1f %8.1f %8.1f %9.1f %8d %8d\n", minute, K[2], K[4], K[6], mb("young", samples), mb("gen2", samples),
-              mb("large", samples), mb("committed", c["committed"]), mb("ws", c["ws"]), most["threads"], most["queue"] }' "$f"
+          END { split(kernel, w, " "); for (i = 1; i in w; i += 2) K[w[i]] = w[i + 1]
+            printf "  %6d %8d %8d %8d | %8.1f %8.1f %8.1f %8.1f | %8d %8d %8d %8d | %8d %8d\n", minute, K["anon"], K["file"], K["kernel"], mb("young", samples), mb("gen2", samples),
+              mb("large", samples), mb("committed", c["committed"]), K["malloc"], K["arenas"], K["code"], K["other"], most["threads"], most["queue"] }' "$f"
       done
     done
     echo "Counter names: $(cat "$state"/*.csv 2>/dev/null | awk -F, '$2 == "System.Runtime" { print $3 }' | sort -u | paste -sd'|')"
@@ -117,7 +141,8 @@ case "${1:-}" in
     done
     redis=$(docker ps --format '{{.Names}}' | grep -m1 -E -- '-redis-1$')
     echo "Commands Redis itself took over 5 ms to run: $(docker exec "$redis" redis-cli slowlog len)"
-    echo "Messages from the tools:"; sort "$state/tools.log" 2>/dev/null | uniq -c | sort -rn | cut -c1-250 | head -15
+    echo "Messages from the tools:"
+    grep -vE '^(File saved|Starting a counter)|^ *$' "$state/tools.log" 2>/dev/null | cut -c1-250 | awk '++n[$0] <= 4' | tail -80 | sed 's/^/  /'
     ;;
   *) echo "Usage: DURATION=<seconds> scripts/pdp-diag.sh start | scripts/pdp-diag.sh report" >&2; exit 2 ;;
 esac
