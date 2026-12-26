@@ -1,0 +1,26 @@
+# Overlay for the load test: a memory limit on our .NET services, a little above what they use after 30 minutes
+# (docs/perf, soak). With no limit .NET puts off collecting garbage, which looks like a slow leak. With one it collects
+# in time, so memory that still climbs is a leak, and the container ends up killed and restarted.
+#   gh workflow run load -f soak=true -f duration=9000 -f memory_limit=true
+# Swap is off for them (memswap_limit = mem_limit): growth would hide there. Not limits recommended for production.
+x-small: &small { mem_limit: 96m, memswap_limit: 96m }
+x-medium: &medium { mem_limit: 192m, memswap_limit: 192m }
+
+services:
+  pdp: { mem_limit: 320m, memswap_limit: 320m }
+  registry: *medium
+  approvals: *medium
+  siem-export: *medium
+  mock-siem: *medium
+  sts: *small
+  proxy: *small
+  mcp-proxy: *small
+  a2a-proxy: *small
+  mock-authenticator: *small
+  invoices-api: *small
+  tickets-api: *small
+  payments-mcp: *small
+  email-mcp: *small
+  analytics-agent: *small
+  invoice-assistant-agent: *small
+  support-copilot-agent: *small

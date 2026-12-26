@@ -10,6 +10,7 @@ name: load
 # lower than the one measured on a developer machine (200). Run it by hand with a higher rate or a soak:
 #   gh workflow run load -f rate=200
 #   gh workflow run load -f soak=true          30 minutes of cached decisions only, with each container's memory
+#   gh workflow run load -f soak=true -f duration=9000 -f memory_limit=true     longer, .NET services limited
 
 on:
   schedule:
@@ -20,10 +21,14 @@ on:
         description: "Decisions a second, per scenario"
         default: "100"
       duration:
-        description: "Seconds measured per scenario (a soak always takes 1800)"
-        default: "120"
+        description: "Seconds measured per scenario (empty: 120, or 1800 for a soak; a soak at most 14400)"
+        default: ""
       soak:
         description: "Soak: 30 minutes of cached decisions only, and whether any container keeps growing"
+        type: boolean
+        default: false
+      memory_limit:
+        description: "Limit the memory of the .NET services (docker-compose.memory-limit.yml), to tell a leak from late garbage collection"
         type: boolean
         default: false
       verbose_logs:
@@ -41,13 +46,13 @@ permissions:
 jobs:
   load:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.soak && 300 || 120 }}
     env:
-      COMPOSE_FILE: docker-compose.yml:docker-compose.durable.yml:docker-compose.ha.yml${{ inputs.verbose_logs && ':docker-compose.verbose-logs.yml' || '' }}
+      COMPOSE_FILE: docker-compose.yml:docker-compose.durable.yml:docker-compose.ha.yml${{ inputs.verbose_logs && ':docker-compose.verbose-logs.yml' || '' }}${{ inputs.memory_limit && ':docker-compose.memory-limit.yml' || '' }}
       DASHBOARD_TMPFS: ${{ inputs.dashboard_on_disk && '/unused' || '/tmp:size=512m' }}
       DASHBOARD_MAX_TRACES: ${{ inputs.dashboard_on_disk && '100000' || '10000' }}
       RATE: ${{ inputs.rate || '100' }}
-      DURATION: ${{ inputs.soak && '1800' || inputs.duration || '120' }}
+      DURATION: ${{ inputs.duration || (inputs.soak && '1800' || '120') }}
       SCENARIOS: ${{ inputs.soak && 'decide' || 'decide,uncached,visible' }}
     steps:
       - uses: actions/checkout@v4
