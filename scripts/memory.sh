@@ -35,7 +35,7 @@ case "${1:-}" in
       }' "$state/samples"
     docker ps -aq | xargs -r docker inspect -f '{{.RestartCount}} {{.State.OOMKilled}} {{.HostConfig.Memory}} {{.Name}}' | awk '
       $3 > 0 { limited++ }
-      $1 > 0 || $2 == "true" { bad++; printf "  RESTARTED %s: %d times, out of memory: %s\n", substr($4, 2), $1, $2 }
+      $1 > 0 || $2 == "true" { bad++; printf "  RESTARTED %s: %d times, out of memory: %s (a restart may clear this flag: see pdp-diag.sh)\n", substr($4, 2), $1, $2 }
       END { printf "  %d containers restarted or ran out of memory; %d have a memory limit.\n", bad, limited }'
     ;;
   *) echo "Usage: scripts/memory.sh start|report" >&2; exit 2 ;;

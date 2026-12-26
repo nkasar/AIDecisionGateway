@@ -70,7 +70,9 @@ jobs:
         run: ./scripts/disk-writes.sh start
       - name: Start sampling memory
         if: inputs.soak
-        run: ./scripts/memory.sh start
+        run: |
+          ./scripts/memory.sh start
+          ./scripts/pdp-diag.sh start
       - name: Decisions (cached, uncached), as load-bot
         run: >
           dotnet run -c Release --no-build --project tests/DecisionGateway.LoadTests --
@@ -83,7 +85,9 @@ jobs:
           ./scripts/disk-writes.sh report
       - name: Memory during the soak
         if: (success() || failure()) && inputs.soak
-        run: ./scripts/memory.sh report
+        run: |
+          ./scripts/memory.sh report
+          ./scripts/pdp-diag.sh report
       # The guardrail SLO (p99 under 150 ms per provider) holds up to 10 scanned calls a second (docs/perf): at the
       # decisions' rate the injection classifier saturates and the queue, not the scan, is what gets measured.
       - name: Guardrails, as load-bot (10 scanned calls a second)
