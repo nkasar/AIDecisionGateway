@@ -120,10 +120,12 @@ case "${1:-}" in
       size ~ /^[0-9]+$/ && count ~ /^[0-9]+$/ && NF > 2 {
         type = $3; for (i = 4; i <= NF; i++) type = type " " $i
         sub(/ *\(Bytes > [^)]*\)/, "", type); sub(/ *\[[^][]*\.dll\]$/, "", type)
-        kb[type, file] += size / 1024; objects[type, file] += count; types[type] }
+        all = size * count / 1024   # the size is one object's
+        kb[type, file] += all; listed[file] += all; objects[type, file] += count; types[type] }
       END {
         printf "  "; for (f = 1; f <= file; f++) printf "%9s%%", name[f]; print "     change   objects  type"
-        printf "  "; for (f = 1; f <= file; f++) printf "%10.0f", total[f] / 1024; print "                       all"
+        printf "  "; for (f = 1; f <= file; f++) printf "%10.0f", total[f] / 1024; print "                       all, as the tool counts it"
+        printf "  "; for (f = 1; f <= file; f++) printf "%10.0f", listed[f]; print "                       all types added up (should be close)"
         for (t in types) { d = kb[t, file] - kb[t, 1]; line = ""
           for (f = 1; f <= file; f++) line = line sprintf("%10.0f", kb[t, f])
           printf "  %s %+10.0f %9d  %s\n", line, d, objects[t, file], substr(t, 1, 120) | ("sort -k" (file + 1) " -rg | head -40") }
