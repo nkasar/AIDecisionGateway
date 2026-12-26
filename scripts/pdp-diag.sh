@@ -62,10 +62,13 @@ heap() {
   local at pid
   for at in 25 50 75 95; do
     while [ $(($(date +%s) - began)) -lt $((DURATION * at / 100)) ]; do [ -f "$state/on" ] || return; sleep 5; done
-    pid=$(attach "$1") && tool dotnet-gcdump collect -v -p "$pid" -t 120 -o "$state/heap.gcdump"
+    # The heap's events carry the process id inside the container, 1, and the tool drops those of any other id: so ask
+    # for 1, with the replica's socket under that name. (The host's own process 1 is not .NET.)
+    pid=$(attach "$1") && sudo -n ln -sfn "$(readlink "/tmp/dotnet-diagnostic-$pid-1-socket")" /tmp/dotnet-diagnostic-1-1-socket \
+      && tool dotnet-gcdump collect -v -p 1 -t 120 -o "$state/heap.gcdump"
     echo "collect at $at%: exit code $?, $(sudo -n stat -c %s "$state/heap.gcdump" 2>&1) bytes"
     tool dotnet-gcdump report "$state/heap.gcdump" > "$state/heap.$at"; echo "report at $at%: exit code $?, $(wc -l < "$state/heap.$at") lines"
-    sudo -n rm -f "$state/heap.gcdump"
+    sudo -n rm -f "$state/heap.gcdump" /tmp/dotnet-diagnostic-1-1-socket
   done
 }
 
