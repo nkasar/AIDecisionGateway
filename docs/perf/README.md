@@ -249,11 +249,38 @@ by default. `Classifier__Spinning=false` is now the default. Load test, p99 in m
   | sample tools and agents, no load in this test | 40 to 49 | +3 to +6 |
   | Redis, OpenFGA, load balancer | 5 to 21 | 0 |
 
-  **Open:** idle .NET services grow too, so it isn't only the decisions. The containers have no memory limit, so .NET
-  may simply be in no hurry to collect; a slow leak would look the same over 30 minutes. A longer soak, or one with a
-  memory limit, would tell them apart.
+  Idle .NET services grow too, so it isn't only the decisions. The containers have no memory limit, so .NET may simply
+  be in no hurry to collect; a slow leak would look the same over 30 minutes. The longer soaks below were run to tell
+  them apart.
 - PostgreSQL logged a wait of 3.6 and 4.5 s for the audit chain's lock on the two 7763 runners. No measured decision
   took over 251 ms, so it was outside the measured calls (the warm-up is the likely place; not checked).
+
+**2.5 hours on GitHub (613511e, December 26, 2026): most services level off, the decision service does not.** Two soaks
+of 900,001 cached decisions each, with no errors, one with `-f memory_limit=true` (`docker-compose.memory-limit.yml`).
+MB at a quarter, half, three quarters and the end:
+
+| Container | No limit (51878358760) | With a limit (51879502751) |
+|---|---|---|
+| decision service, replica 1 | 285, 296, 307, 314 | 293, 297, 310, **restarted** (limit 320) |
+| decision service, replica 2 | 294, 304, 312, 311 | 288, 301, 313, **restarted** (limit 320) |
+| STS | 79, 96, 97, 99 | 72, 86, 88, 88 (limit 96) |
+| HTTP, MCP and A2A proxies, no load | 62–70, then 80–93 at three quarters and at the end | 57–66, then 71–76 at three quarters and at the end (limit 96) |
+| sample tools and agents, no load | 45–53, rising to 63–69 | 44–50, ending at 47–53 (limit 96) |
+
+- **STS, proxies and samples: no sign of a leak.** The STS and the proxies hardly move in the last quarter, and the
+  samples grow by 2 to 4 MB with a limit against 12 to 18 without one: late garbage collection.
+- **Decision service: open, treat it as a possible leak.** Both replicas climbed to about 310 MB under a limit of 320
+  and then restarted once, about 125 and 129 minutes into the test. Running out of memory is the likely cause but not
+  proven: Docker's flag says no (a restart may clear it), and the log from before the restart was not kept. It could
+  also be a cache still filling, with the limit too tight for it. The load balancer sent the calls to the other replica.
+- **Latency: the target was missed in both, on slow disks; not a clean measurement.** p99 286.9 and 302.4 ms, p50 4.4
+  and 4.1. Both runs got an AMD EPYC 9V74 runner; commits alone took 75.6 and 16.9 ms at p99 before the load (0.5 to
+  2.3 on the runners of the 30-minute soaks), and the disk was slow in 375 and 282 seconds of the test (0 to 8 there).
+  The first run counts as inconclusive; the second fails, as its disk was under the 25 ms line before the load.
+  It was slow from the first minutes and shows no steady drift.
+- **Open: waits of 5 s.** In about 100 of 150 minutes without a limit, and 90 with one, the slowest call took over 4.5 s.
+  The decision service's log (kept for the limited run only) shows calls to Redis timing out after 5 s, for the DPoP
+  replay cache and the risk counters; both then carry on without Redis. Why Redis's answers came late is not known.
 
 ### Guardrails (`load.scan`: secrets, PII and injection on a short text)
 
