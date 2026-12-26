@@ -120,7 +120,7 @@ case "${1:-}" in
       size ~ /^[0-9]+$/ && count ~ /^[0-9]+$/ && NF > 2 {
         type = $3; for (i = 4; i <= NF; i++) type = type " " $i
         sub(/ *\(Bytes > [^)]*\)/, "", type); sub(/ *\[[^][]*\.dll\]$/, "", type)
-        all = size * count / 1024   # the size is one object's
+        all = size * count / 1024   # the tool gives the size of one object
         kb[type, file] += all; listed[file] += all; objects[type, file] += count; types[type] }
       END {
         printf "  "; for (f = 1; f <= file; f++) printf "%9s%%", name[f]; print "     change   objects  type"
