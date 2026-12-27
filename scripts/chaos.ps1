@@ -6,7 +6,7 @@
 .DESCRIPTION
   What each outage should do (tier = the tool's risk tier):
     a decision service, HTTP proxy or MCP proxy replica   the other replica answers; nothing is refused
-    one decision service replica frozen (paused)           the other replica answers after 6 s
+    one decision service replica frozen (paused)           the other replica answers after 9.5 s
     every decision service replica frozen                  the proxies answer 503
     OpenFGA                                                relationship checks fail closed (FGA.UNAVAILABLE), every tier
     Redis                                                  kill switches hold, also in a restarted replica and when Redis
@@ -208,6 +208,7 @@ With-Outage "one decision service replica" "pdp" -OneReplica -During {
 
 With-Outage "one frozen decision service replica" "pdp" -OneReplica -Frozen -During {
     # Each call may meet the frozen replica first: it goes to the other one within the time the proxy waits.
+    Start-Sleep -Seconds 6   # the load balancer keeps addresses for 5 s: it knows the replica that was just restarted
     1..4 | ForEach-Object { Get-Timed "pdp replica frozen: tool call $_ through the proxy" { Get-ProxyStatus $bot "/tools/invoices/INV-42" } "200" }
 } -Recovered { (Repeat 4 { Get-Decision $bob "kb.search" (Kb) }) -eq "all Permit" }
 

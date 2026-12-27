@@ -24,6 +24,12 @@ public sealed class LoadBalancerTests : IAsyncLifetime
             location /drop { return 444; }
             location /withheld { return 502; }
             location / { return 200 "ok"; }
+            # Answers after 8.8 s, by waiting for a DNS server that doesn't exist.
+            location = /v1/a2a/decisions {
+                resolver 192.0.2.1; resolver_timeout 8800ms;
+                set $nowhere nowhere.example; proxy_pass http://$nowhere;
+                error_page 502 =200 /slow-answer;
+            }
         }
         """;
 
@@ -100,9 +106,19 @@ public sealed class LoadBalancerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_slow_decision_is_waited_for_and_not_asked_for_twice()
+    {
+        // As slow as a healthy replica may be (Gateway:Decision:LimitSeconds, 9 s). Asked twice, the caller's proof is a replay.
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal(HttpStatusCode.OK, await PostAsync(Pdp, "/v1/a2a/decisions"));
+        Assert.InRange(clock.Elapsed.TotalSeconds, 8.5, 9.5);
+        Assert.Equal(1, await ReceivedAsync("/v1/a2a/decisions"));
+    }
+
+    [Fact]
     public async Task With_a_replica_frozen_every_decision_is_answered_in_the_time_the_proxies_wait()
     {
-        string[] paths = ["/v1/decisions", "/v1/a2a/decisions", "/v1/tools/visible"];
+        string[] paths = ["/v1/decisions", "/v1/tools/visible"];
         foreach (var path in paths) Assert.Equal(HttpStatusCode.OK, await PostAsync(Pdp, path));
         await _replicas[0].PauseAsync(Ct);   // takes connections, answers nothing
         try
@@ -111,7 +127,7 @@ public sealed class LoadBalancerTests : IAsyncLifetime
             {
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 Assert.Equal(HttpStatusCode.OK, await PostAsync(Pdp, paths[i % paths.Length]));
-                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(9), $"{paths[i % paths.Length]} took {clock.Elapsed}");
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"{paths[i % paths.Length]} took {clock.Elapsed}");
             }));
         }
         finally { await _replicas[0].UnpauseAsync(CancellationToken.None); }

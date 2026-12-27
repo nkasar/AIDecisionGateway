@@ -849,7 +849,7 @@ What the replicas share:
 | Stopped | Tier 0-1 calls | Tier 2+ calls |
 |---|---|---|
 | One replica of the decision service, HTTP proxy or MCP proxy | carry on | carry on |
-| One replica of the decision service frozen (connected, no answers) | carry on, some after 6 s | carry on, some after 6 s |
+| One replica of the decision service frozen (connected, no answers) | carry on, some after 9.5 s | carry on, some after 9.5 s |
 | The whole decision service | refused: 503 `gateway_unavailable` | refused: 503 `gateway_unavailable` |
 | OpenFGA | `FGA.UNAVAILABLE` (an unseen relationship) | `FGA.UNAVAILABLE` |
 | Redis | carry on; what a kill switch stops stays stopped, also after a decision service restart and if Redis comes back empty | denied: `CONSENT.REVOCATIONS_UNAVAILABLE` (revoked tokens can't be checked) |
@@ -872,7 +872,8 @@ of audit records after 10 s, with new records failing at once after 5 s. The oth
 decision service (output checks, filters, delegations, visible tools) get `503` after the same 9 s.
 
 **When the decision service itself doesn't answer,** the call isn't run. The load balancer sends a decision to the other
-replica at once when it can't connect, and after 6 s when the connection stays silent (a frozen replica). If neither
+replica at once when it can't connect, and after 9.5 s when the connection stays silent (a frozen replica): later than
+the slowest decision, so one that is only slow isn't asked for twice. If you change the limit, change both. If neither
 answers, the proxies try again for up to 30 s and then answer `503` (HTTP, A2A) or `gateway_unavailable` (MCP). They
 count failures per service: one that keeps failing isn't called for a few seconds, and the others aren't affected.
 
