@@ -28,6 +28,7 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\..\policies\**\*.json" LinkBase="policies" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\deploy\ha\nginx.conf" Link="ha\nginx.conf" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\deploy\keycloak\gateway-realm.json" Link="keycloak\gateway-realm.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

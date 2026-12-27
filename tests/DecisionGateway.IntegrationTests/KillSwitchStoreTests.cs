@@ -56,7 +56,7 @@ public sealed class KillSwitchStoreTests : IAsyncLifetime
         Assert.Equal(Stop.Reason, Assert.Single(await b.GetRequiredService<IKillSwitch>().ListAsync(Ct)).Reason);
 
         var db = a.GetRequiredService<IConnectionMultiplexer>().GetDatabase();
-        await db.ExecuteAsync("FLUSHALL");
+        Assert.Equal(0, (await _redis.ExecAsync(["redis-cli", "FLUSHALL"], Ct)).ExitCode);
         Assert.True(await Stopped(b));
         await using (var fresh = Replica()) Assert.True(await Stopped(fresh));
         for (var i = 0; i < 100 && await db.HashLengthAsync("dg:killswitch") == 0; i++) { await Stopped(b); await Task.Delay(50, Ct); }

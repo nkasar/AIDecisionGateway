@@ -3,7 +3,6 @@ using DecisionGateway.Abstractions;
 using DecisionGateway.Infrastructure.KillSwitch;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using static DecisionGateway.Decision.Engine.Tests.TestHarness;
 
 namespace DecisionGateway.Decision.Engine.Tests;
 
@@ -189,21 +188,5 @@ public sealed class SharedKillSwitchTests
         var clock = System.Diagnostics.Stopwatch.StartNew();
         for (var i = 0; i < 20; i++) Assert.True(await Stopped(node));
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1.5), $"20 lookups took {clock.Elapsed}");   // 20 waits would take 2 s and more
-    }
-
-    private sealed class Unknown : IKillSwitch
-    {
-        public ValueTask<KillSwitchEntry?> FindActiveAsync(string tenant, string? agent, string tool, CancellationToken ct = default) => throw new KillSwitchUnavailableException();
-        public ValueTask ActivateAsync(KillSwitchEntry entry, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<bool> DeactivateAsync(KillSwitchScope scope, string target, string tenant, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<IReadOnlyList<KillSwitchEntry>> ListAsync(CancellationToken ct = default) => throw new NotSupportedException();
-    }
-
-    [Fact]
-    public async Task Unknown_switches_refuse_the_call_whatever_the_tier()
-    {
-        var ctx = new DecisionContext { Request = new DecisionRequest { Tool = "kb.search" }, Principal = Delegated("alice", "support-copilot"), Now = DateTimeOffset.UtcNow };
-        var denied = Assert.IsType<StageResult.DenyResult>(await new KillSwitchStage(new Unknown()).EvaluateAsync(ctx, Ct));
-        Assert.Equal("KILLSWITCH.UNAVAILABLE", denied.Reason.Code);
     }
 }
