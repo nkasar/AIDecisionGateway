@@ -46,6 +46,14 @@ public sealed class HttpApprovalGateway(IHttpClientFactory httpFactory, IApprova
         return true;
     }
 
+    public async Task<bool> ReleaseAsync(ApprovalGrant grant, string decisionId, CancellationToken ct = default)
+    {
+        using var resp = await SendAsync(HttpMethod.Post, $"/v1/approvals/{Uri.EscapeDataString(grant.ApprovalId)}:release",
+            new { jti = grant.Jti, decisionId }, ct);
+        resp.EnsureSuccessStatusCode();
+        return (await resp.Content.ReadFromJsonAsync<JsonElement>(Json, ct)).GetProperty("released").GetBoolean();
+    }
+
     public async Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string tenant, string subject, string agent, CancellationToken ct = default)
     {
         var q = $"?tenant={Uri.EscapeDataString(tenant)}&subject={Uri.EscapeDataString(subject)}&agent={Uri.EscapeDataString(agent)}";

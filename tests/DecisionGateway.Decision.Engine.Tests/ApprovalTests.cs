@@ -11,6 +11,13 @@ public sealed class FakeApprovals : IApprovalGateway
     public Dictionary<string, ApprovalGrant> Grants { get; } = [];
     public HashSet<string> Used { get; } = [];
     public bool Down { get; set; }
+    private readonly Dictionary<string, string> _usedBy = [];
+    /// <summary>The next calls to redeem spend the grant, but their answer is lost.</summary>
+    public bool LoseRedeemAnswer { get; set; }
+    /// <summary>How many calls to release fail before one works.</summary>
+    public int ReleaseFailures { get; set; }
+    /// <summary>Runs once a grant was spent, before the engine knows.</summary>
+    public Action? OnRedeemed { get; set; }
 
     public Task<string> RequestAsync(ApprovalDraft draft, CancellationToken ct = default)
     {
@@ -25,7 +32,22 @@ public sealed class FakeApprovals : IApprovalGateway
     public Task<bool> RedeemAsync(ApprovalGrant grant, string decisionId, CancellationToken ct = default)
     {
         if (Down) throw new HttpRequestException("approvals down");
-        return Task.FromResult(Used.Add(grant.Jti));
+        lock (Used)
+        {
+            if (!Used.Add(grant.Jti)) return Task.FromResult(_usedBy[grant.Jti] == decisionId);
+            _usedBy[grant.Jti] = decisionId;
+        }
+        OnRedeemed?.Invoke();
+        return LoseRedeemAnswer ? throw new HttpRequestException("connection reset") : Task.FromResult(true);
+    }
+
+    public Task<bool> ReleaseAsync(ApprovalGrant grant, string decisionId, CancellationToken ct = default)
+    {
+        lock (Used)
+        {
+            if (Down || ReleaseFailures-- > 0) throw new HttpRequestException("approvals down");
+            return Task.FromResult(_usedBy.GetValueOrDefault(grant.Jti) == decisionId && _usedBy.Remove(grant.Jti) && Used.Remove(grant.Jti));
+        }
     }
 
     public Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string tenant, string subject, string agent, CancellationToken ct = default) =>
@@ -152,6 +174,94 @@ public sealed class ApprovalTests
         var r = await new TestHarness { Approvals = approvals }.Engine.DecideAsync(Pay(2500) with { Approval = grant }, Alice, Ct);
         Assert.Equal(DecisionOutcome.Deny, r.Decision);
         Assert.Equal("APPROVAL.UNAVAILABLE", r.Reasons[0].Code);
+    }
+
+    /// <summary>An audit that fails while <see cref="Down"/>, or runs something first.</summary>
+    private sealed class FlakyAudit : IAuditSink
+    {
+        private readonly DecisionGateway.Infrastructure.Audit.InMemoryAuditSink _inner = new();
+        public bool Down { get; set; }
+        public ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            return Down ? throw new IOException("audit down") : _inner.AppendAsync(record, ct);
+        }
+        public ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default) => _inner.GetAsync(decisionId, ct);
+        public ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default) => _inner.RecentAsync(limit, ct);
+        public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => _inner.VerifyAsync(ct);
+        public ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default) => _inner.SearchAsync(query, ct);
+        public ValueTask<AuditRecordCheck?> CheckAsync(string decisionId, CancellationToken ct = default) => _inner.CheckAsync(decisionId, ct);
+    }
+
+    private static async Task PermitsOnceAsync(TestHarness h, string grant)
+    {
+        var call = Pay(2500) with { Approval = grant };
+        Assert.Equal(DecisionOutcome.PermitWithObligations, (await h.Engine.DecideAsync(call, Alice, Ct)).Decision);
+        Assert.Equal("APPROVAL.GRANT_USED", (await h.Engine.DecideAsync(call, Alice, Ct)).Reasons[0].Code);
+    }
+
+    [Fact]
+    public async Task When_the_audit_fails_the_approval_can_be_used_again_once()
+    {
+        var (approvals, audit) = (new FakeApprovals(), new FlakyAudit { Down = true });
+        var h = new TestHarness { Approvals = approvals, Audit = audit };
+        var grant = approvals.Approve(Pay(2500));
+        var r = await h.Engine.DecideAsync(Pay(2500) with { Approval = grant }, Alice, Ct);
+        Assert.Equal((DecisionOutcome.Deny, "AUDIT.UNAVAILABLE"), (r.Decision, r.Reasons[0].Code));
+        Assert.Empty(approvals.Used);
+
+        audit.Down = false;
+        await PermitsOnceAsync(h, grant);
+    }
+
+    [Fact]
+    public async Task When_the_answer_to_redeeming_is_lost_the_call_is_denied_and_the_approval_can_be_used_again()
+    {
+        var approvals = new FakeApprovals { LoseRedeemAnswer = true };
+        var h = new TestHarness { Approvals = approvals };
+        var grant = approvals.Approve(Pay(2500));
+        Assert.Equal("APPROVAL.UNAVAILABLE", (await h.Engine.DecideAsync(Pay(2500) with { Approval = grant }, Alice, Ct)).Reasons[0].Code);
+        Assert.Empty(approvals.Used);
+
+        approvals.LoseRedeemAnswer = false;
+        await PermitsOnceAsync(h, grant);
+    }
+
+    [Fact]
+    public async Task When_the_caller_goes_away_before_the_decision_is_recorded_the_approval_can_be_used_again()
+    {
+        using var caller = new CancellationTokenSource();
+        var approvals = new FakeApprovals { OnRedeemed = caller.Cancel };
+        var h = new TestHarness { Approvals = approvals, Audit = new FlakyAudit() };
+        var grant = approvals.Approve(Pay(2500));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => h.Engine.DecideAsync(Pay(2500) with { Approval = grant }, Alice, caller.Token));
+        Assert.Empty(approvals.Used);
+
+        approvals.OnRedeemed = null;
+        await PermitsOnceAsync(h, grant);
+    }
+
+    [Fact]
+    public async Task Giving_an_approval_back_is_tried_again_while_the_approval_service_is_down()
+    {
+        var approvals = new FakeApprovals { ReleaseFailures = 1 };
+        var h = new TestHarness { Approvals = approvals, Audit = new FailingAudit() };
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await h.Engine.DecideAsync(Pay(2500) with { Approval = approvals.Approve(Pay(2500)) }, Alice, Ct);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(8), $"the refusal took {clock.Elapsed}");
+        for (var i = 0; i < 100 && approvals.Used.Count > 0; i++) await Task.Delay(50, Ct);
+        Assert.Empty(approvals.Used);
+    }
+
+    [Fact]
+    public async Task A_refused_second_use_does_not_give_the_first_ones_approval_back()
+    {
+        var approvals = new FakeApprovals();
+        var h = new TestHarness { Approvals = approvals };
+        var grant = approvals.Approve(Pay(2500));
+        await PermitsOnceAsync(h, grant);
+        Assert.Single(approvals.Used);
+        Assert.Equal("APPROVAL.GRANT_USED", (await h.Engine.DecideAsync(Pay(2500) with { Approval = grant }, Alice, Ct)).Reasons[0].Code);
     }
 
     [Fact]

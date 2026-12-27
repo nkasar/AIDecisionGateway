@@ -218,6 +218,39 @@ public sealed class ApprovalApiTests(ApprovalsHost host)
     }
 
     [Fact]
+    public async Task A_spent_grant_goes_back_only_for_the_decision_that_spent_it_and_is_then_good_for_one_use()
+    {
+        var id = await OpenAsync(Draft());
+        await Decide(host.Approver("bob"), id, "approve");
+        var gateway = Gateway(host.App);
+        var (grant, _) = await gateway.VerifyAsync((await Status(id)).Grant!, Ct);
+
+        Assert.False(await gateway.ReleaseAsync(grant!, "dec-1", Ct));                                  // not spent yet
+        Assert.True(await gateway.RedeemAsync(grant!, "dec-1", Ct));
+        Assert.True(await gateway.RedeemAsync(grant!, "dec-1", Ct));                                    // the same decision: its answer got lost
+        Assert.False(await gateway.RedeemAsync(grant!, "dec-2", Ct));
+        Assert.False(await gateway.ReleaseAsync(grant!, "dec-2", Ct));                                  // someone else's
+        Assert.False(await gateway.ReleaseAsync(grant! with { Jti = "grt_other" }, "dec-1", Ct));
+        Assert.Equal(ApprovalStatus.Used, (await Status(id)).Status);
+
+        Assert.True(await gateway.ReleaseAsync(grant!, "dec-1", Ct));
+        Assert.False(await gateway.ReleaseAsync(grant!, "dec-1", Ct));
+        Assert.Equal(ApprovalStatus.Approved, (await Status(id)).Status);
+        Assert.True(await gateway.RedeemAsync(grant!, "dec-2", Ct));
+        Assert.False(await gateway.RedeemAsync(grant!, "dec-3", Ct));
+        Assert.False(await gateway.ReleaseAsync(grant!, "dec-1", Ct));                                  // a late one doesn't undo dec-2
+
+        var bob = host.Approver("bob");
+        var log = await bob.GetFromJsonAsync<JsonElement[]>($"/v1/events?approvalId={id}&order=asc", Ct);
+        Assert.Equal(["grant.used", "grant.refused", "grant.released", "grant.used", "grant.refused"],
+            log!.Select(e => e.GetProperty("action").GetString()!).Where(a => a.StartsWith("grant.", StringComparison.Ordinal)));
+        Assert.True((await bob.GetFromJsonAsync<JsonElement>("/v1/events:verify", Ct)).GetProperty("valid").GetBoolean());
+
+        // People can't release: only the decision service.
+        Assert.False((await bob.PostAsJsonAsync($"/v1/approvals/{id}:release", new { jti = grant!.Jti, decisionId = "dec-2" }, Ct)).IsSuccessStatusCode);
+    }
+
+    [Fact]
     public async Task The_decision_service_client_opens_requests_and_reads_status()
     {
         var gateway = Gateway(host.App);

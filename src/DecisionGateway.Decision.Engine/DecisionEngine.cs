@@ -28,6 +28,7 @@ public sealed class DecisionEngine(
     public const string AuditStage = "Audit";
 
     private readonly IDecisionStage[] _stages = stages.OrderBy(s => s.Order).ToArray();
+    private readonly GrantReleases? _releases = approvals is null ? null : new(approvals, clock, logger);
 
     public Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default) =>
         DecideAsync(request, principal, null, ct);
@@ -99,37 +100,47 @@ public sealed class DecisionEngine(
             reasons = [new Reason("SHADOW.NOT_ENFORCED", $"Shadow mode: enforcement would have returned {outcome}."), .. reasons];
             outcome = DecisionOutcome.Permit;
         }
-        string? approvalId = null;
-        if (shadow is null)
-            (outcome, reasons, approvalId) = await ApplyApprovalAsync(ctx, decisionId, outcome, reasons, ct);
-        if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations && !await RecordRunAsync(ctx, decisionId, ct) && shadow is null)
+        DecisionResponse? decided = null;
+        try
         {
-            outcome = DecisionOutcome.Deny;
-            reasons = [new Reason("RUN.LEDGER_UNAVAILABLE", "The run ledger is unavailable, so what this call gives the agent could not be recorded; failing closed.")];
+            string? approvalId = null;
+            if (shadow is null)
+                (outcome, reasons, approvalId) = await ApplyApprovalAsync(ctx, decisionId, outcome, reasons, ct);
+            if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations && !await RecordRunAsync(ctx, decisionId, ct) && shadow is null)
+            {
+                outcome = DecisionOutcome.Deny;
+                reasons = [new Reason("RUN.LEDGER_UNAVAILABLE", "The run ledger is unavailable, so what this call gives the agent could not be recorded; failing closed.")];
+            }
+            AddDefaultObligations(ctx, outcome);
+            if (outcome == DecisionOutcome.Permit && ctx.Obligations.Count > 0)
+                outcome = DecisionOutcome.PermitWithObligations;
+
+            var response = new DecisionResponse
+            {
+                DecisionId = decisionId,
+                Decision = outcome,
+                Reasons = reasons,
+                Obligations = outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations ? ctx.Obligations : [],
+                Stages = traces,
+                Resource = ctx.ResourceObject,
+                DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+                ShadowDecision = shadow,
+                ApprovalId = approvalId,
+                StepUp = outcome == DecisionOutcome.RequireStepUp ? ctx.StepUp : null,
+                Consent = outcome == DecisionOutcome.RequireConsent && ctx.Consent is { } needed ? needed with { Url = consentLinks?.UrlFor(needed) } : null,
+                RetryAfterSeconds = RetryAfter(ctx, outcome, reasons)
+            };
+
+            decided = await AuditAsync(response, ctx, enforcementPoint, ct);
         }
-        AddDefaultObligations(ctx, outcome);
-        if (outcome == DecisionOutcome.Permit && ctx.Obligations.Count > 0)
-            outcome = DecisionOutcome.PermitWithObligations;
-
-        var response = new DecisionResponse
+        finally
         {
-            DecisionId = decisionId,
-            Decision = outcome,
-            Reasons = reasons,
-            Obligations = outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations ? ctx.Obligations : [],
-            Stages = traces,
-            Resource = ctx.ResourceObject,
-            DurationMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-            ShadowDecision = shadow,
-            ApprovalId = approvalId,
-            StepUp = outcome == DecisionOutcome.RequireStepUp ? ctx.StepUp : null,
-            Consent = outcome == DecisionOutcome.RequireConsent && ctx.Consent is { } needed ? needed with { Url = consentLinks?.UrlFor(needed) } : null,
-            RetryAfterSeconds = RetryAfter(ctx, outcome, reasons)
-        };
-
-        response = await AuditAsync(response, ctx, enforcementPoint, ct);
-        if (risk is not null) await risk.ObserveAsync(ctx, response, ct);
-        if (ctx.BudgetRefund is { } refund && response.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
+            // Spent for a call that isn't permitted after all, or whose caller is gone: the approval can be used again.
+            if (ctx.SpentGrant is { } spent && decided?.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
+                await _releases!.ReleaseAsync(spent, decisionId);
+        }
+        if (risk is not null) await risk.ObserveAsync(ctx, decided, ct);
+        if (ctx.BudgetRefund is { } refund && decided.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
         {
             try { await refund(ct); }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -138,16 +149,17 @@ public sealed class DecisionEngine(
                 logger.LogWarning(ex, "Could not give back the budget charged for {DecisionId}", decisionId);
             }
         }
-        activity?.SetTag("gateway.decision", response.Decision.ToString());
-        if (response.ShadowDecision is { } sd) activity?.SetTag("gateway.shadow_decision", sd.ToString());
+        activity?.SetTag("gateway.decision", decided.Decision.ToString());
+        if (decided.ShadowDecision is { } sd) activity?.SetTag("gateway.shadow_decision", sd.ToString());
         activity?.SetTag("gateway.decision_id", decisionId);
         if (ctx.Agent is not null) activity?.SetTag("gateway.agent", ctx.Agent.Id);
-        metrics?.Record(response, ctx.Tool, ctx.Agent, enforcementPoint, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-        return response;
+        metrics?.Record(decided, ctx.Tool, ctx.Agent, enforcementPoint, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        return decided;
     }
 
     /// <summary>
     /// A permitted call that used an approval grant spends it (single use): if it was already spent, the call is denied.
+    /// It is given back if the call isn't permitted after all (<see cref="GrantReleases"/>).
     /// A call that still needs approval opens a request (or finds the open one for the same call) so a person can decide.
     /// </summary>
     private async Task<(DecisionOutcome, IReadOnlyList<Reason>, string?)> ApplyApprovalAsync(
@@ -157,10 +169,14 @@ public sealed class DecisionEngine(
         {
             try
             {
+                ctx.SpentGrant = grant;   // before the answer: a call that fails may have spent it
                 if (!await approvals!.RedeemAsync(grant, decisionId, ct))
+                {
+                    ctx.SpentGrant = null;
                     return (DecisionOutcome.Deny, [new Reason("APPROVAL.GRANT_USED", $"Approval {grant.ApprovalId} was already used, or is no longer valid.", "ApprovalCheck")], null);
+                }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 logger.LogError(ex, "Could not redeem approval {ApprovalId}", grant.ApprovalId);
                 return (DecisionOutcome.Deny, [new Reason("APPROVAL.UNAVAILABLE", "The approval service is unavailable; failing closed.", "ApprovalCheck")], null);

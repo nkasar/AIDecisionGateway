@@ -57,7 +57,7 @@ public sealed record ChainVerification(bool Valid, long Events, long? BrokenAt, 
 /// <summary>
 /// The approval workflow (ADR 0003): a state machine in PostgreSQL. Confirmations (P2.3) use the same states: the user
 /// answers on their device (CIBA) instead of an approver in the inbox.
-/// <code>Pending ─approve─► Approved ─redeem─► Used
+/// <code>Pending ─approve─► Approved ─redeem─► Used (─release─► Approved, when the decision didn't permit the call)
 ///    │ reject / expire      │ expire
 ///    ▼                      ▼
 /// Rejected | Expired     Expired</code>
@@ -285,6 +285,8 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
         {
             var now = Now();
             var row = await db.Approvals.FirstOrDefaultAsync(a => a.Id == id, ct);
+            // The same decision again: its first answer got lost. Decision ids are the decision service's own, never an agent's.
+            if (row is { Status: ApprovalStatus.Used } && row.GrantJti == jti && row.UsedByDecisionId == decisionId) return true;
             if (row is null || row.Status != ApprovalStatus.Approved || row.GrantJti != jti || row.GrantExpiresAt <= now)
             {
                 if (row is not null)
@@ -295,6 +297,22 @@ public sealed class ApprovalService(ApprovalsDbContext db, TimeProvider clock, G
             row.UsedAt = now;
             row.UsedByDecisionId = decisionId;
             AddEvent(actor, "grant.used", id, new { decisionId, jti });
+            return true;
+        }, ct);
+
+    /// <summary>
+    /// Gives the grant back after a decision that spent it didn't permit the call. Only that decision can, and the grant
+    /// keeps its id and expiry, so nothing is approved that wasn't before.
+    /// </summary>
+    public async Task<bool> ReleaseAsync(string id, string jti, string decisionId, string actor, CancellationToken ct) =>
+        await WriteAsync(async () =>
+        {
+            var row = await db.Approvals.FirstOrDefaultAsync(a => a.Id == id, ct);
+            if (row is not { Status: ApprovalStatus.Used } || row.GrantJti != jti || row.UsedByDecisionId != decisionId) return false;
+            row.Status = ApprovalStatus.Approved;
+            row.UsedAt = null;
+            row.UsedByDecisionId = null;
+            AddEvent(actor, "grant.released", id, new { decisionId, jti });
             return true;
         }, ct);
 

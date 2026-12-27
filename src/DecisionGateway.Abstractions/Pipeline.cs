@@ -40,6 +40,9 @@ public sealed class DecisionContext
     /// <summary>Gives back what the Budget and Totals stages charged (quota, cost, run calls, totals) if the call ends up not permitted.</summary>
     public Func<CancellationToken, ValueTask>? BudgetRefund { get; set; }
 
+    /// <summary>The approval this decision spent, or may have spent (no answer came); given back unless the call is permitted.</summary>
+    public ApprovalGrant? SpentGrant { get; set; }
+
     /// <summary>Set by the StepUp stage when the user must sign in again more strongly.</summary>
     public StepUpChallenge? StepUp { get; set; }
 

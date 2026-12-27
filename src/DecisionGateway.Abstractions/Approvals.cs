@@ -85,8 +85,17 @@ public interface IApprovalGateway
     /// <summary>Checks the signature and lifetime of a grant; null with an error when it is not valid.</summary>
     Task<(ApprovalGrant? Grant, string? Error)> VerifyAsync(string grant, CancellationToken ct = default);
 
-    /// <summary>Marks the grant used for this decision. False when it was already used, revoked or expired.</summary>
+    /// <summary>
+    /// Marks the grant used for this decision. False when it was already used by another, revoked or expired; asking again
+    /// for the same decision (the first answer got lost) is true.
+    /// </summary>
     Task<bool> RedeemAsync(ApprovalGrant grant, string decisionId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Makes the grant usable again after <paramref name="decisionId"/> spent it but didn't permit the call. False when that
+    /// decision hadn't spent it: then nothing changes.
+    /// </summary>
+    Task<bool> ReleaseAsync(ApprovalGrant grant, string decisionId, CancellationToken ct = default);
 
     /// <summary>The request's status for the tenant's agent and user that asked (null when it is not theirs or not found).</summary>
     Task<ApprovalStatusView?> GetForRequesterAsync(string approvalId, string tenant, string subject, string agent, CancellationToken ct = default);

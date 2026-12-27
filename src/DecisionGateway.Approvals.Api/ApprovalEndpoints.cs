@@ -33,6 +33,9 @@ public static class ApprovalEndpoints
                 ? Results.Ok(new { redeemed = true })
                 : Results.Problem("The grant was already used, or is no longer valid.", statusCode: 409, title: "GRANT_NOT_USABLE"))
             .RequireAuthorization(ApprovalsAuth.Service);
+        v1.MapPost("/{id}:release", async (string id, RedeemBody body, ClaimsPrincipal user, ApprovalService s, CancellationToken ct) =>
+            Results.Ok(new { released = await s.ReleaseAsync(id, body.Jti, body.DecisionId, user.ServiceActor(), ct) }))
+            .RequireAuthorization(ApprovalsAuth.Service);
 
         // ---- Approvers ----
         v1.MapGet("/", (ApprovalStatus? status, ClaimsPrincipal user, ApprovalService s, CancellationToken ct) =>
