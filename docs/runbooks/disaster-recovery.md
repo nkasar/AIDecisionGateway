@@ -90,12 +90,12 @@ Last rehearsal: see [docs/perf/README.md](../perf/README.md#p37-ha-and-the-slos)
 
 | Key | How it rotates | What keeps working |
 |---|---|---|
-| STS token signing (`sts-keys`) | On its own: at start, if the newest key is older than `Sts:KeyRotationDays` (30), the STS makes a new one. The JWKS publishes the newest three. **To rotate now** (a key may be exposed): stop the STS, delete that key's `key-<kid>.pem`, start it again (it makes a new key if none is left). | Old tokens, after a scheduled rotation (they live 10 minutes). After an emergency rotation, tokens signed with the deleted key stop verifying; agents get new ones. |
+| STS token signing (`sts-keys`) | On its own, also while running: when the newest key is older than `Sts:KeyRotationDays` (30), one replica makes a new one, which signs 10 minutes later. The JWKS publishes the newest three. **To rotate now** (a key may be exposed): delete that key's `key-<kid>.pem`; every replica drops it within 30 s and signs with the next one (a new one if none is left). Restart the STS replicas to make it immediate. | Old tokens, after a scheduled rotation (they live 10 minutes). After an emergency rotation, tokens signed with the deleted key stop verifying; agents get new ones. |
 | Approval grant signing (`approval-keys`) | Only the newest `grant-key-*.pem` signs and is published. To rotate: stop the approval service, delete the key file, start it (it makes a new one). | Approvals not yet decided. Grants already issued with the old key no longer verify, so those approvals must be approved again. |
 | Policy bundle signing | `policy keygen` makes a pair: put the private key in the CI secret `POLICY_SIGNING_KEY`, commit the public key and redeploy the PDPs with it, then publish a bundle signed with the new key. | A PDP keeps its last good bundle until one signed with the key it trusts arrives. |
 | DPoP nonce key (MCP proxy) | Change `Gateway:Dpop:Nonce:Key` on every replica. | Clients holding a nonce from the old key get one `401 use_dpop_nonce` and retry with the new nonce (the SDK and the demo do this). |
 | Database and Redis passwords | Set the new password, update the connection strings, restart the services one replica at a time. | The other replica, behind the load balancer. |
 
-The STS picks its newest key by the key file's creation time. After a restore, all key files are new to the volume,
-so the STS may sign with any of the restored keys; tokens still verify, because the JWKS publishes all of them (up to
-three). Run `scripts/demo.ps1` after a restore or a rotation to check tokens end to end.
+A signing key's name starts with the time it was made (`key-<yyyyMMddHHmmss>-…`), so the STS still knows its newest key
+after a restore. Keys named without it, from earlier versions, go by the file's creation time: after a restore the STS
+may sign with any of those; tokens still verify, because the JWKS publishes all of them (up to three). Run `scripts/demo.ps1` after a restore or a rotation to check tokens end to end.

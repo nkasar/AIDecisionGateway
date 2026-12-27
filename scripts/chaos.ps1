@@ -5,6 +5,8 @@
 
 .DESCRIPTION
   What each outage should do (tier = the tool's risk tier):
+    a token service replica, stopped or frozen             the other replica answers (after 8 s when frozen); used proofs
+                                                           stay used, also when every replica restarts
     a decision service, HTTP proxy or MCP proxy replica   the other replica answers; nothing is refused
     one decision service replica frozen (paused)           the other replica answers after 9.5 s
     every decision service replica frozen                  the proxies answer 503
@@ -43,7 +45,7 @@ param(
     [string]$Keycloak = "http://localhost:8081/realms/gateway",
     [string]$MockSiem = "http://localhost:5920",
     [string[]]$ComposeFiles = @("docker-compose.yml", "docker-compose.durable.yml", "docker-compose.ha.yml"),
-    # Only these outages, by compose service name (pdp, proxy, mcp-proxy, openfga, redis, guardrails-ml, postgres,
+    # Only these outages, by compose service name (sts, pdp, proxy, mcp-proxy, openfga, redis, guardrails-ml, postgres,
     # registry, approvals, mock-siem, siem-export) or "policy"; all of them when empty.
     [string[]]$Only = @()
 )
@@ -169,6 +171,17 @@ function Start-One([string]$Id) { Invoke-Docker @("start", $Id) | Out-Null; $scr
 # Frozen: it keeps its connections and takes new ones, but answers nothing.
 function Freeze-One([string]$Id) { Invoke-Docker @("pause", $Id) | Out-Null; $script:Stopped.Add($Id) }
 function Unfreeze-One([string]$Id) { Invoke-Docker @("unpause", $Id) | Out-Null; $script:Stopped.Remove($Id) | Out-Null }
+# Waits until each replica itself answers, asked from the load balancer's container. One that is frozen while it still
+# starts refuses connections, as a stopped one does, and says nothing about a frozen one.
+function Wait-Ready([string]$Service) {
+    $lb = @(Get-Containers "lb")[0]
+    foreach ($id in (Get-Containers $Service)) {
+        $url = "http://$($id.Substring(0, 12)):8080/health"
+        $ready = Wait-For { try { Invoke-Docker @("exec", $lb, "wget", "-q", "-T", "2", "-O", "/dev/null", $url) | Out-Null; $true } catch { $false } } 60
+        if (-not $ready) { throw "The $Service replica $id isn't ready." }
+    }
+    Start-Sleep -Seconds 6   # the load balancer keeps addresses for 5 s: now it knows them all
+}
 # Stops a service's containers (or the first one only), runs the checks, and always starts them again.
 function With-Outage([string]$Name, [string]$Service, [scriptblock]$During, [scriptblock]$Recovered, [switch]$OneReplica, [switch]$Frozen) {
     if ($Only.Count -gt 0 -and $Only -notcontains $Service) { return }
@@ -202,13 +215,62 @@ Add-Check "baseline: tickets.create (tier 2)" (Get-Decision $bob "tickets.create
 Add-Check "baseline: report-bot GET INV-42 through the proxy" (Get-ProxyStatus $bot "/tools/invoices/INV-42") "200"
 Add-Check "baseline: MCP tools/list" (Get-McpStatus $bob) "200"
 
+# A token for report-bot, asked for with this DPoP proof: "200", or the status and what the STS said.
+function Get-TokenStatus([string]$Proof) {
+    $body = @{ grant_type = "client_credentials"; client_id = "report-bot"; client_secret = $Secrets["report-bot"] }
+    try {
+        Invoke-RestMethod -Method Post "$Sts/connect/token" -Headers @{ DPoP = $Proof } -ContentType "application/x-www-form-urlencoded" -Body $body -TimeoutSec 30 | Out-Null
+        return "200"
+    } catch {
+        $status = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { "unreachable" }
+        $text = "$($_.ErrorDetails.Message)"
+        if (-not $text -and $_.Exception.Response -is [Net.HttpWebResponse]) {   # Windows PowerShell leaves the body unread
+            $text = (New-Object IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd()
+        }
+        $why = try { ($text | ConvertFrom-Json).error_description } catch { "" }
+        return "$status $why".Trim()
+    }
+}
+function New-TokenProof { New-DpopProof (New-DpopKey) "POST" "$Sts/connect/token" "" }
+if ($Only.Count -eq 0 -or $Only -contains "sts") {
+    # Two replicas, one memory: whichever a proof reaches first, neither takes it again.
+    $proof = New-TokenProof
+    Add-Check "sts: a proof works once" (Get-TokenStatus $proof) "200"
+    Add-Check "sts: and never again, on either replica" (Repeat 8 { Get-TokenStatus $proof }) "all 400 This DPoP proof was already used."
+    Add-Check "sts: both replicas publish the same signing keys" "$(@(1..8 | ForEach-Object { @((Invoke-RestMethod "$Sts/.well-known/jwks.json").keys | ForEach-Object { $_.kid }) -join "," } | Select-Object -Unique).Count)" "1"
+}
+With-Outage "one token service replica" "sts" -OneReplica -During {
+    Add-Check "sts replica down: 10 tokens" (Repeat 10 { Get-TokenStatus (New-TokenProof) }) "all 200"
+} -Recovered { (Repeat 4 { Get-TokenStatus (New-TokenProof) }) -eq "all 200" }
+if ($Only.Count -eq 0 -or $Only -contains "sts") { Wait-Ready "sts" }
+With-Outage "one frozen token service replica" "sts" -OneReplica -Frozen -During {
+    $met = "no request met it"
+    foreach ($i in 1..15) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $got = Get-TokenStatus (New-TokenProof)
+        $took = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        if ($got -ne "200" -or $took -gt 10) { $met = "$got after $took s"; break }
+        if ($took -ge 7.5) { $met = "200"; Write-Host "  token request $i met the frozen replica: $took s"; break }
+    }
+    Add-Check "sts replica frozen: a request that met it is answered by the other" $met "200"
+} -Recovered { (Repeat 4 { Get-TokenStatus (New-TokenProof) }) -eq "all 200" }
+if ($Only.Count -eq 0 -or $Only -contains "sts") {
+    Write-Host "Restarting every token service replica" -ForegroundColor Cyan
+    $proof = New-TokenProof
+    $first = Get-TokenStatus $proof
+    foreach ($id in (Get-Containers "sts")) { Invoke-Docker @("restart", "-t", "5", $id) | Out-Null }
+    Add-Check "sts restarted: tokens again" $(if (Wait-For { (Get-TokenStatus (New-TokenProof)) -eq "200" } 40) { "yes" } else { "no" }) "yes"
+    Add-Check "sts restarted: a proof used before is still refused" "$first, then $(Get-TokenStatus $proof)" "200, then 400 This DPoP proof was already used."
+    Add-Check "sts restarted: a token from before still works" (Get-Decision $bob "kb.search" (Kb)) "Permit"
+}
+
 With-Outage "one decision service replica" "pdp" -OneReplica -During {
     Add-Check "pdp replica down: 20 decisions" (Repeat 20 { Get-Decision $bob "kb.search" (Kb) }) "all Permit"
 } -Recovered { (@(Get-Containers "pdp")).Count -ge 2 -and (Get-Decision $bob "kb.search" (Kb)) -eq "Permit" }
 
+if ($Only.Count -eq 0 -or $Only -contains "pdp") { Wait-Ready "pdp" }
 With-Outage "one frozen decision service replica" "pdp" -OneReplica -Frozen -During {
     # Each call may meet the frozen replica first: it goes to the other one within the time the proxy waits.
-    Start-Sleep -Seconds 6   # the load balancer keeps addresses for 5 s: it knows the replica that was just restarted
     # Which replica a call meets is chance, so ask until one has met the frozen one (15 misses in a row: 1 in 30,000).
     $met = "no call met it"
     foreach ($i in 1..15) {

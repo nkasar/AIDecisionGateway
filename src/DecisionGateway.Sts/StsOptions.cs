@@ -30,8 +30,14 @@ public sealed class StsOptions
     /// </summary>
     public string? KeysPath { get; set; }
 
-    /// <summary>Create a new signing key at startup when the newest one is older than this.</summary>
+    /// <summary>Create a new signing key when the newest one is older than this.</summary>
     public int KeyRotationDays { get; set; } = 30;
+
+    /// <summary>How often the keys folder is read again, for keys another replica made or an operator deleted.</summary>
+    public int KeyRefreshSeconds { get; set; } = 30;
+
+    /// <summary>A new key is published this long before it signs. Longer than <see cref="KeyRefreshSeconds"/>, so every replica has it by then.</summary>
+    public int KeyActivationMinutes { get; set; } = 10;
 
     /// <summary>Stand-in for OIDC sign-in, for unit tests and offline runs only. Never enable outside local development.</summary>
     public bool EnableDevLogin { get; set; }

@@ -9,6 +9,7 @@
   <ItemGroup>
     <ProjectReference Include="..\DecisionGateway.ServiceDefaults\DecisionGateway.ServiceDefaults.csproj" />
     <ProjectReference Include="..\DecisionGateway.Registry.Client\DecisionGateway.Registry.Client.csproj" />
+    <ProjectReference Include="..\DecisionGateway.Enforcement.Core\DecisionGateway.Enforcement.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />

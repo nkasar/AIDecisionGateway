@@ -826,8 +826,8 @@ docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-com
 ./scripts/chaos.ps1
 ```
 
-The HA overlay runs **two replicas** each of the decision service, the HTTP proxy and the MCP proxy behind an nginx
-load balancer (`deploy/ha/nginx.conf`) on the usual ports (5200, 5300, 5400). nginx looks the replicas up in Docker's
+The HA overlay runs **two replicas** each of the token service (STS), the decision service, the HTTP proxy and the MCP
+proxy behind an nginx load balancer (`deploy/ha/nginx.conf`) on the usual ports (5100, 5200, 5300, 5400). nginx looks the replicas up in Docker's
 DNS on every request, and a request that can't reach one replica goes to the other, POSTs included: a decision that
 never reached a replica was never made, and calls that change things carry an idempotency key.
 
@@ -836,7 +836,8 @@ What the replicas share:
 | State | How |
 |---|---|
 | Audit chain | PostgreSQL. Records are written in batches through one in-process queue per replica: one transaction and one chain lock per batch, so the chain stays linear across replicas, and a decision is answered only once its record is committed. |
-| DPoP replay cache | Redis (`SET NX` per proof, `Gateway__Dpop__ReplayCache: Redis`). If Redis is down, each node falls back to its own memory: a proof could then be replayed once on the other replica within its 60 s window. |
+| DPoP replay cache | Redis (`SET NX` per proof, `Gateway__Dpop__ReplayCache: Redis`). If Redis is down, each node falls back to its own memory: a proof could then be replayed once on the other replica within its 60 s window. The STS keeps its used proofs and one-time A2A tokens there too, so a restart doesn't forget them. |
+| STS signing keys | A shared folder (volume `sts-keys`). One replica at a time makes a key; each reads the folder again every 30 s (`Sts__KeyRefreshSeconds`), and a new key is published 10 minutes before it signs (`Sts__KeyActivationMinutes`), so no replica signs with a key the other doesn't publish. |
 | DPoP nonces (MCP proxy) | Stateless: an HMAC of the 5-minute window with a key the replicas share (`Gateway__Dpop__Nonce__Key`). Every response carries `DPoP-Nonce`; a proof without a current nonce gets `401 use_dpop_nonce`, and the SDK and the demo retry once with it. |
 | Limits, run ledger | Redis |
 | Kill switch | PostgreSQL (`kill_switch`, next to the audit), with Redis as the fast copy. A change is announced on a Redis channel, so every replica applies it at once instead of within its 1 s snapshot. |
@@ -848,6 +849,7 @@ What the replicas share:
 
 | Stopped | Tier 0-1 calls | Tier 2+ calls |
 |---|---|---|
+| One replica of the token service, stopped or frozen | carry on; a token request that meets a frozen replica takes 8 s | likewise |
 | One replica of the decision service, HTTP proxy or MCP proxy | carry on | carry on |
 | One replica of the decision service frozen (connected, no answers) | carry on, some after 9.5 s | carry on, some after 9.5 s |
 | The whole decision service | refused: 503 `gateway_unavailable` | refused: 503 `gateway_unavailable` |

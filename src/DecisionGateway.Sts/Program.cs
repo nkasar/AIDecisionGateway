@@ -1,4 +1,5 @@
 using DecisionGateway.Abstractions;
+using DecisionGateway.Enforcement.Core;
 using DecisionGateway.Sts;
 using DecisionGateway.Registry.Client;
 using Microsoft.Extensions.Options;
@@ -9,10 +10,12 @@ builder.Services.Configure<StsOptions>(builder.Configuration.GetSection(StsOptio
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient("jwks", c => c.Timeout = TimeSpan.FromSeconds(5));
 builder.Services.AddSingleton<SigningKeyStore>();
+builder.Services.AddHostedService<SigningKeyRefresh>();
 builder.Services.AddSingleton<ExternalIssuers>();
 builder.Services.AddSingleton<TokenService>();
-// Each DPoP proof is accepted once (P2.8).
-builder.Services.AddSingleton<IDpopReplayCache>(sp => new InMemoryDpopReplayCache(sp.GetRequiredService<TimeProvider>()));
+// Each DPoP proof (P2.8) and each A2A token (P3.5) is accepted once; with Gateway:Dpop:ReplayCache=Redis by all replicas
+// together, and also after a restart.
+builder.Services.AddDpopReplayCache(builder.Configuration);
 
 // Agent registry check (optional): with Gateway:Registry configured, agent clients get tokens only while Approved.
 // The STS reads the registry service with a token it signs itself.
@@ -56,6 +59,8 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens, IDpop
         var client = tokens.AuthenticateClient(clientId, clientSecret);
         var grant = form["grant_type"].ToString();
         var agentToken = (grant == "client_credentials" || grant == TokenService.TokenExchangeGrant) && string.IsNullOrEmpty(form["audience"]);
+        // Before the proof is used up: the same request can then go to another replica.
+        if (agentToken) tokens.RequireRegistry(client);
         // DPoP (RFC 9449): a valid proof binds the agent's gateway token to the proof's key.
         var jkt = agentToken ? await DpopThumbprintAsync(req, replay, clock.GetUtcNow()) : null;
         if (agentToken) await tokens.CheckAgentAsync(client, jkt, req.HttpContext.RequestAborted);

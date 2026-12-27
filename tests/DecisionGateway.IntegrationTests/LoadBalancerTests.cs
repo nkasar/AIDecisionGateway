@@ -8,13 +8,13 @@ namespace DecisionGateway.IntegrationTests;
 
 /// <summary>
 /// The HA load balancer (deploy/ha/nginx.conf, as shipped) in front of two stand-in replicas that note every request:
-/// a tool call that reached a replica is never sent to the other one; a decision is.
+/// a tool call that reached a replica is never sent to the other one; a decision or token request is.
 /// </summary>
 [Trait("Category", "Integration")]
 public sealed class LoadBalancerTests : IAsyncLifetime
 {
     private const string Image = "nginx:1.29-alpine";   // as docker-compose.ha.yml
-    private const int Pdp = 5200, Proxy = 5300, McpProxy = 5400;
+    private const int Sts = 5100, Pdp = 5200, Proxy = 5300, McpProxy = 5400;
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     // 444: closes the connection without an answer, after taking the request.
@@ -43,13 +43,13 @@ public sealed class LoadBalancerTests : IAsyncLifetime
         _network = new NetworkBuilder().Build();
         await _network.CreateAsync();
         _replicas = Enumerable.Range(0, 2).Select(_ => new ContainerBuilder(Image)
-            .WithNetwork(_network).WithNetworkAliases("pdp", "proxy", "mcp-proxy")
+            .WithNetwork(_network).WithNetworkAliases("sts", "pdp", "proxy", "mcp-proxy")
             .WithResourceMapping(Encoding.UTF8.GetBytes(Replica), "/etc/nginx/conf.d/default.conf")
             .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("start worker process"))
             .Build()).ToArray();
         await Task.WhenAll(_replicas.Select(r => r.StartAsync()));
         _lb = new ContainerBuilder(Image).WithNetwork(_network)
-            .WithPortBinding(Pdp, true).WithPortBinding(Proxy, true).WithPortBinding(McpProxy, true).WithPortBinding(8088, true)
+            .WithPortBinding(Sts, true).WithPortBinding(Pdp, true).WithPortBinding(Proxy, true).WithPortBinding(McpProxy, true).WithPortBinding(8088, true)
             .WithResourceMapping(await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "ha", "nginx.conf")), "/etc/nginx/nginx.conf")
             .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(8088).ForPath("/health")))
             .Build();
@@ -84,7 +84,9 @@ public sealed class LoadBalancerTests : IAsyncLifetime
     [InlineData(McpProxy, "/withheld", 1)]
     [InlineData(Pdp, "/drop", 2)]       // asking for a decision again is safe
     [InlineData(Pdp, "/withheld", 2)]
-    public async Task A_request_that_reached_a_replica_goes_to_the_other_only_for_decisions(int port, string what, int times)
+    [InlineData(Sts, "/drop", 2)]
+    [InlineData(Sts, "/withheld", 2)]
+    public async Task A_request_that_reached_a_replica_goes_to_the_other_only_for_decisions_and_tokens(int port, string what, int times)
     {
         var path = $"{what}/{port}";
         Assert.Equal(HttpStatusCode.BadGateway, await PostAsync(port, path));
@@ -94,7 +96,7 @@ public sealed class LoadBalancerTests : IAsyncLifetime
     [Fact]
     public async Task With_a_replica_gone_every_call_still_gets_through_once()
     {
-        int[] ports = [Pdp, Proxy, McpProxy];
+        int[] ports = [Sts, Pdp, Proxy, McpProxy];
         foreach (var port in ports) Assert.Equal(HttpStatusCode.OK, await PostAsync(port, "/warm"));   // both addresses are known
         await _replicas[0].StopAsync(Ct);
         foreach (var port in ports)
@@ -116,18 +118,19 @@ public sealed class LoadBalancerTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task With_a_replica_frozen_every_decision_is_answered_in_the_time_the_proxies_wait()
+    public async Task With_a_replica_frozen_every_decision_and_token_is_answered_in_the_time_the_proxies_wait()
     {
-        string[] paths = ["/v1/decisions", "/v1/tools/visible"];
-        foreach (var path in paths) Assert.Equal(HttpStatusCode.OK, await PostAsync(Pdp, path));
+        (int Port, string Path)[] calls = [(Pdp, "/v1/decisions"), (Pdp, "/v1/tools/visible"), (Sts, "/connect/token")];
+        foreach (var (port, path) in calls) Assert.Equal(HttpStatusCode.OK, await PostAsync(port, path));
         await _replicas[0].PauseAsync(Ct);   // takes connections, answers nothing
         try
         {
             await Task.WhenAll(Enumerable.Range(0, 12).Select(async i =>
             {
                 var clock = System.Diagnostics.Stopwatch.StartNew();
-                Assert.Equal(HttpStatusCode.OK, await PostAsync(Pdp, paths[i % paths.Length]));
-                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"{paths[i % paths.Length]} took {clock.Elapsed}");
+                var (port, path) = calls[i % calls.Length];
+                Assert.Equal(HttpStatusCode.OK, await PostAsync(port, path));
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), $"{path} took {clock.Elapsed}");
             }));
         }
         finally { await _replicas[0].UnpauseAsync(CancellationToken.None); }

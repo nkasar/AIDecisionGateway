@@ -1,8 +1,9 @@
 # Overlay: high availability (P3.7). On top of the durable overlay:
 #   docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-compose.ha.yml up --build
-# The decision service, the HTTP proxy and the MCP proxy run as two replicas each behind a load balancer (nginx) on the
-# usual ports (5200, 5300, 5400). Everything they share lives outside them: audit and kill switches
-# in PostgreSQL (kill switches also in Redis); revocations, budgets, the run ledger and used DPoP proofs in Redis; DPoP nonces come from one shared key.
+# The token service (STS), the decision service, the HTTP proxy and the MCP proxy run as two replicas each behind a load balancer (nginx) on the
+# usual ports (5100, 5200, 5300, 5400). Everything they share lives outside them: audit and kill switches
+# in PostgreSQL (kill switches also in Redis); revocations, budgets, the run ledger and used DPoP proofs in Redis; DPoP nonces come from one shared key;
+# the STS replicas share their signing keys' volume.
 # A replica can stop at any time; the other one carries on (scripts/chaos.ps1 checks this).
 
 x-shared-dpop: &shared-dpop
@@ -15,6 +16,7 @@ services:
     volumes:
       - ./deploy/ha/nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
+      - "5100:5100"   # token service
       - "5200:5200"   # decision service
       - "5300:5300"   # HTTP proxy
       - "5400:5400"   # MCP proxy
@@ -24,10 +26,16 @@ services:
       timeout: 3s
       retries: 20
     depends_on:
+      - sts
       - pdp
       - proxy
       - mcp-proxy
     restart: unless-stopped
+
+  sts:
+    deploy:
+      replicas: 2
+    ports: !reset []
 
   pdp:
     deploy:
@@ -35,6 +43,9 @@ services:
     ports: !reset []
     environment:
       <<: *shared-dpop
+      # Tokens a waiting call needs come through the load balancer, which knows what to do with a frozen replica. The
+      # rest (signing keys, registry tokens) is fetched in the background from "sts", either replica.
+      Gateway__Approvals__TokenUrl: http://lb:5100/connect/token
 
   proxy:
     deploy:
@@ -44,6 +55,7 @@ services:
       <<: *shared-dpop
       # Through the load balancer, so calls spread over both decision service replicas.
       Gateway__Enforcement__PdpUrl: http://lb:5200
+      Gateway__Enforcement__StsTokenUrl: http://lb:5100/connect/token
     depends_on:
       - redis
 
@@ -54,17 +66,25 @@ services:
     environment:
       <<: *shared-dpop
       Gateway__Enforcement__PdpUrl: http://lb:5200
+      Gateway__Enforcement__StsTokenUrl: http://lb:5100/connect/token
     depends_on:
       - redis
 
+  a2a-proxy:
+    environment:
+      Gateway__Enforcement__PdpUrl: http://lb:5200
+      Gateway__Enforcement__StsTokenUrl: http://lb:5100/connect/token
+
   analytics-agent: &through-lb
     environment:
+      Gateway__Agent__StsTokenUrl: http://lb:5100/connect/token
       Gateway__Agent__ProxyUrl: http://lb:5300
   invoice-assistant-agent: *through-lb
   support-copilot-agent: *through-lb
 
   sample-agent:
     environment:
+      AGENT_STS_URL: http://lb:5100
       AGENT_PDP_URL: http://lb:5200
       AGENT_PROXY_URL: http://lb:5300
       AGENT_MCP_URL: http://lb:5400/mcp

@@ -85,8 +85,7 @@ public sealed partial class TokenService
             if (client.RequireDpop && dpopThumbprint is null) throw DpopRequired(agentId);
             return;
         }
-        if (_feed is { IsLoaded: false })
-            throw new TokenError("temporarily_unavailable", "The agent registry is not available yet; try again shortly.");
+        RequireRegistry(client);
         var agent = await _registry.ForTenant(TenantOf(client)).GetAgentAsync(agentId, ct);   // P3.9: in the client's tenant
         if (agent is { Status: LifecycleStatus.Approved })
         {
@@ -102,6 +101,13 @@ public sealed partial class TokenService
         throw new TokenError("unauthorized_client", agent is null
             ? $"Agent '{agentId}' is not registered in the agent registry."
             : $"Agent '{agentId}' is {agent.Status} in the agent registry.");
+    }
+
+    /// <summary>An STS that just started and hasn't read the registry yet can't answer for agents.</summary>
+    public void RequireRegistry(StsClient client)
+    {
+        if (AgentIdOf(client) is not null && _registry is not null && _feed is { IsLoaded: false })
+            throw new TokenError("temporarily_unavailable", "The agent registry is not available yet; try again shortly.");
     }
 
     private static TokenError DpopRequired(string agentId) => new(Dpop.InvalidProof,

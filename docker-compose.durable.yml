@@ -30,6 +30,15 @@ services:
       openfga-migrate:
         condition: service_completed_successfully
 
+  sts:
+    environment:
+      # Used DPoP proofs and one-time A2A tokens, remembered across restarts and shared by replicas.
+      Gateway__Dpop__ReplayCache: Redis
+      ConnectionStrings__redis: redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+
   pdp:
     environment:
       Gateway__Audit__Provider: Postgres
