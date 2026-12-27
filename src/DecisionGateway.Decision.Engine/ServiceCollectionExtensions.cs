@@ -49,6 +49,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IDecisionStage, Risk.RiskStage>();
         services.AddMetrics();
         services.AddSingleton<DecisionMetrics>();
+        // After the audit store's own service, so it stops first and can still write what waits.
+        services.AddOptions<AuditBacklogOptions>().BindConfiguration(AuditBacklogOptions.Section);
+        services.AddSingleton<AuditBacklog>();
+        services.AddHostedService(sp => sp.GetRequiredService<AuditBacklog>());
         services.AddSingleton<IDecisionEngine, DecisionEngine>();
         services.AddSingleton<ToolVisibility>();
         return services;

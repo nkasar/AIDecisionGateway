@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DecisionGateway.Abstractions;
+using Microsoft.AspNetCore.Mvc;
+using DecisionGateway.Decision.Engine;
 using Microsoft.Extensions.Options;
 
 namespace DecisionGateway.Decision.Api;
@@ -38,7 +40,7 @@ public static partial class ConsentEndpoints
             });
         });
 
-        me.MapPost("/", async (ConsentGrantRequest body, HttpContext http, IConsentStore store, IRegistry registry, IAuditSink audit,
+        me.MapPost("/", async (ConsentGrantRequest body, HttpContext http, IConsentStore store, IRegistry registry, IAuditSink audit, [FromServices] AuditBacklog? backlog,
             IOptions<AdminOptions> admin, IOptions<ConsentOptions> options, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
         {
             var caller = AdminCaller.From(http.User);
@@ -83,24 +85,24 @@ public static partial class ConsentEndpoints
             var records = tools.Select(t => new ConsentRecord(caller.Actor, agent.Id, t, body.Kind, now, expires, task, true)).ToList();
             await store.ForTenant(PrincipalFactory.TenantOf(http.User)).GrantAsync(records, ct);
             var audited = await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), caller.Actor, agent.Id, tools, "CONSENT.GRANTED",
-                $"{body.Kind}{(expires is { } x ? $" until {x:u}" : "")}{(task is null ? "" : $" for task {task}")}", DecisionOutcome.Permit, now), logs, ct);
+                $"{body.Kind}{(expires is { } x ? $" until {x:u}" : "")}{(task is null ? "" : $" for task {task}")}", DecisionOutcome.Permit, now), logs, ct, backlog);
             return Results.Ok(new { consents = records, auditId = audited?.DecisionId });
         });
 
         // Revoke one tool.
-        me.MapDelete("/{agent}/{tool}", async (string agent, string tool, HttpContext http, IConsentStore store, IAuditSink audit,
+        me.MapDelete("/{agent}/{tool}", async (string agent, string tool, HttpContext http, IConsentStore store, IAuditSink audit, [FromServices] AuditBacklog? backlog,
             TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
         {
             var user = AdminCaller.From(http.User).Actor;
             var revoked = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, agent, tool, ct);
             if (revoked.Count == 0) return Results.NotFound();
-            await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), user, agent, revoked, "CONSENT.REVOKED", "revoked by the user", DecisionOutcome.Deny, clock.GetUtcNow()), logs, ct);
+            await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), user, agent, revoked, "CONSENT.REVOKED", "revoked by the user", DecisionOutcome.Deny, clock.GetUtcNow()), logs, ct, backlog);
             return Results.NoContent();
         });
 
         // Revoke the agent altogether: every tool, and the tokens it already holds for this user.
         me.MapPost("/{agent}:revoke", async (string agent, ConsentRevokeRequest? body, HttpContext http, IConsentStore store,
-            ITokenRevocations tokens, IAuditSink audit, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
+            ITokenRevocations tokens, IAuditSink audit, [FromServices] AuditBacklog? backlog, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
         {
             var user = AdminCaller.From(http.User).Actor;
             var now = clock.GetUtcNow();
@@ -108,7 +110,7 @@ public static partial class ConsentEndpoints
             await tokens.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, $"agent:{agent}", now, ct);
             var revoked = await store.ForTenant(PrincipalFactory.TenantOf(http.User)).RevokeAsync(user, agent, null, ct);
             var audited = await AdminEndpoints.TryAuditAsync(audit, Record(PrincipalFactory.TenantOf(http.User), user, agent, revoked, "CONSENT.AGENT_REVOKED",
-                string.IsNullOrWhiteSpace(body?.Reason) ? "revoked by the user, with the agent's tokens" : body.Reason.Trim(), DecisionOutcome.Deny, now), logs, ct);
+                string.IsNullOrWhiteSpace(body?.Reason) ? "revoked by the user, with the agent's tokens" : body.Reason.Trim(), DecisionOutcome.Deny, now), logs, ct, backlog);
             return Results.Ok(new { agent, tools = revoked, tokensRevokedBefore = now, auditId = audited?.DecisionId });
         });
 

@@ -55,6 +55,9 @@ public sealed class TestHarness
     public FakeFga Fga { get; } = new();
     public InMemoryKillSwitch KillSwitch { get; } = new();
     public IAuditSink Audit { get; init; } = new InMemoryAuditSink();
+
+    /// <summary>Keeps records the audit couldn't store. Default: one that isn't running, so nothing is written later.</summary>
+    public AuditBacklog? Backlog { get; init; } = new(new FailingAudit(), Microsoft.Extensions.Options.Options.Create(new AuditBacklogOptions()), NullLogger<AuditBacklog>.Instance);
     public IRegistry Registry { get; init; } = LoadRegistry();
     public DecisionMetrics? Metrics { get; init; }
     public IApprovalGateway? Approvals { get; init; }
@@ -110,7 +113,7 @@ public sealed class TestHarness
 
     public DecisionGateway.Decision.Engine.Risk.RiskMonitor? Monitor => Risk is null ? null :
         new(RiskCounters, Microsoft.Extensions.Options.Options.Create(Risk), Audit, Clock,
-            NullLogger<DecisionGateway.Decision.Engine.Risk.RiskMonitor>.Instance, Metrics, Alerts);
+            NullLogger<DecisionGateway.Decision.Engine.Risk.RiskMonitor>.Instance, Metrics, Alerts, Backlog);
 
     /// <summary>The output check, sharing this harness's audit trail, registry, providers and ledger.</summary>
     public DecisionGateway.Decision.Engine.Guardrails.OutputGuard Output => new(Audit, Registry, Providers(), Metrics, Ledger, Clock);
@@ -146,7 +149,7 @@ public sealed class TestHarness
             new ApprovalStage(Approvals)
         ],
         Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals,
-        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })), Ledger, Monitor);
+        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })), Ledger, Monitor, Backlog);
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
     public static IRegistry LoadRegistry(Func<AgentDescriptor, AgentDescriptor>? agent = null, Func<ToolDescriptor, ToolDescriptor>? tool = null)

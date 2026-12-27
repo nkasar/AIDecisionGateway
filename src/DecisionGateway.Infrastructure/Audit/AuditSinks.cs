@@ -291,11 +291,39 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
                 Interlocked.Increment(ref _batches);
                 for (var i = 0; i < batch.Count; i++) batch[i].Done.TrySetResult(written[i]);
             }
+            catch (PostgresException ex) when (IsAboutOneRecord(ex))
+            {
+                await WriteOneByOneAsync(batch, stopping);
+            }
             catch (Exception ex)
             {
                 // Nothing in the batch was committed: every caller fails (its decision fails closed).
                 logger.LogError(ex, "Audit batch of {Count} records failed", batch.Count);
                 foreach (var p in batch) p.Done.TrySetException(ex);
+            }
+        }
+    }
+
+    /// <summary>Content PostgreSQL can't store (class 22, such as a null character), or a decision already stored: the store works.</summary>
+    private static bool IsAboutOneRecord(PostgresException ex) =>
+        ex.SqlState.StartsWith("22", StringComparison.Ordinal) || ex.SqlState == PostgresErrorCodes.UniqueViolation;
+
+    /// <summary>After a batch failed over one record: that one fails alone, not the decisions that share its batch.</summary>
+    private async Task WriteOneByOneAsync(List<Pending> batch, CancellationToken stopping)
+    {
+        foreach (var p in batch)
+        {
+            try
+            {
+                var written = await WriteBatchAsync([p], stopping);
+                Interlocked.Increment(ref _batches);
+                p.Done.TrySetResult(written[0]);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Audit record {DecisionId} failed", p.Record.DecisionId);
+                p.Done.TrySetException(ex is PostgresException pg && pg.SqlState.StartsWith("22", StringComparison.Ordinal)
+                    ? new AuditRecordRejectedException($"The audit store can't store record {p.Record.DecisionId}.", ex) : ex);
             }
         }
     }

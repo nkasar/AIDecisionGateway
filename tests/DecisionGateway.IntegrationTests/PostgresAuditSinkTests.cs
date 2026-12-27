@@ -67,6 +67,26 @@ public sealed class PostgresAuditSinkTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_record_that_cannot_be_stored_fails_alone_and_a_repeated_one_is_not_stored_twice()
+    {
+        AuditRecord Good(int i) => Record(i, "user:alice", ["agent:invoice-assistant"], "invoices.get", DecisionOutcome.Permit) with { DecisionId = $"dec_g{i}" };
+        await _sink.AppendAsync(Good(0), Ct);
+
+        // Queued together, so they share batches: PostgreSQL text can't hold a null character.
+        var good = Enumerable.Range(1, 100).Select(i => _sink.AppendAsync(Good(i), Ct).AsTask()).ToList();
+        var bad = _sink.AppendAsync(Good(101) with { Tool = "a\0b" }, Ct).AsTask();
+        var again = _sink.AppendAsync(Good(0), Ct).AsTask();
+        good.AddRange(Enumerable.Range(102, 100).Select(i => _sink.AppendAsync(Good(i), Ct).AsTask()));
+
+        await Task.WhenAll(good);
+        await Assert.ThrowsAsync<AuditRecordRejectedException>(() => bad);
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, (await Assert.ThrowsAsync<PostgresException>(() => again)).SqlState);
+        var verified = await _sink.VerifyAsync(Ct);
+        Assert.True(verified.Valid, verified.Message);
+        Assert.Equal(201, verified.RecordsChecked);
+    }
+
+    [Fact]
     public async Task Tenants_get_their_own_chains_after_the_shared_one_from_before()
     {
         // Two records from before P3.9: one chain across tenants, no tenant_seq.

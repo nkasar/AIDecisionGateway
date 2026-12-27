@@ -20,7 +20,8 @@ public sealed class DecisionEngine(
     IApprovalGateway? approvals = null,
     ConsentLinks? consentLinks = null,
     IRunLedger? ledger = null,
-    Risk.RiskMonitor? risk = null) : IDecisionEngine
+    Risk.RiskMonitor? risk = null,
+    AuditBacklog? backlog = null) : IDecisionEngine
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
@@ -409,14 +410,22 @@ public sealed class DecisionEngine(
             var risky = ctx.Tool is null || ctx.Tool.RiskTier >= 2;
             span?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
             logger.LogError(ex, "Audit write failed for {DecisionId} (risky tool: {Risky})", response.DecisionId, risky);
-            if (!risky || response.Decision == DecisionOutcome.Deny) return Timed(response, "error");
-            return Timed(response, "error") with
+            var denied = response.Decision == DecisionOutcome.Deny;
+            // Low-risk calls go on only when their record is kept, to be written once the store works again.
+            var kept = (denied || !risky) && backlog?.TryKeep(record, ex) == true;
+            if (denied || kept) return Timed(response, "error");
+            var refused = response with
             {
                 Decision = DecisionOutcome.Deny,
                 ShadowDecision = null, // no audit is enforced even in shadow mode
                 Obligations = [],
-                Reasons = [new Reason("AUDIT.UNAVAILABLE", "Decision could not be audited; failing closed for a tier 2+ tool.")]
+                Reasons = [new Reason("AUDIT.UNAVAILABLE", risky
+                    ? "Decision could not be audited; failing closed for a tier 2+ tool."
+                    : "Decision could not be audited, and no more unaudited decisions can be kept; failing closed.")]
             };
+            // What was decided in the end, not the permit nobody got.
+            backlog?.TryKeep(record with { Decision = refused.Decision, ShadowDecision = null, Obligations = [], Reasons = refused.Reasons }, ex);
+            return Timed(refused, "error");
         }
     }
 

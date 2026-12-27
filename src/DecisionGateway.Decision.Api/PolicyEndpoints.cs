@@ -65,7 +65,8 @@ public static class PolicyEndpoints
         var audit = app.Services.GetRequiredService<IAuditSink>();
         var clock = app.Services.GetRequiredService<TimeProvider>();
         var logs = app.Services.GetRequiredService<ILoggerFactory>();
-        store.Changed += change => _ = AdminEndpoints.TryAuditAsync(audit, Record(change, clock), logs, CancellationToken.None);
+        var backlog = app.Services.GetService<DecisionGateway.Decision.Engine.AuditBacklog>();
+        store.Changed += change => _ = AdminEndpoints.TryAuditAsync(audit, Record(change, clock), logs, CancellationToken.None, backlog);
     }
 
     internal static AuditRecord Record(PolicyChange change, TimeProvider clock)

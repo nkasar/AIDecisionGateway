@@ -67,7 +67,8 @@ public sealed class KillSwitchUnavailableTests
             new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "gateway-admin"), new Claim("scope", "gateway.admin")], "test")), Scheme.Name)));
     }
 
-    private static async Task<(WebApplication App, HttpClient Http, InMemoryAuditSink Audit)> AdminApiAsync(IKillSwitch killSwitch)
+    private static async Task<(WebApplication App, HttpClient Http, InMemoryAuditSink Audit)> AdminApiAsync(
+        IKillSwitch killSwitch, IAuditSink? store = null, AuditBacklog? backlog = null)
     {
         var b = WebApplication.CreateSlimBuilder();
         b.WebHost.UseUrls("http://127.0.0.1:0");
@@ -77,7 +78,8 @@ public sealed class KillSwitchUnavailableTests
             .AddScheme<AuthenticationSchemeOptions, Admin>(AdminAuth.UserScheme, null);
         b.Services.AddAuthorizationBuilder().AddAdminPolicies();
         var audit = new InMemoryAuditSink();
-        b.Services.AddSingleton(killSwitch).AddSingleton<IAuditSink>(audit).AddSingleton(TimeProvider.System);
+        b.Services.AddSingleton(killSwitch).AddSingleton(store ?? audit).AddSingleton(TimeProvider.System);
+        if (backlog is not null) b.Services.AddSingleton(backlog);
         var app = b.Build();
         app.UseAuthentication();
         app.UseAuthorization();
@@ -96,6 +98,23 @@ public sealed class KillSwitchUnavailableTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await http.PostAsJsonAsync("/v1/killswitch", new { scope = "Tool", target = "kb.search", reason = "incident" }, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await http.DeleteAsync("/v1/killswitch/Tool/kb.search", Ct)).StatusCode);
         Assert.Empty((await audit.SearchAsync(new AuditQuery { Limit = 10 }, Ct)).Items);   // nothing was engaged or released, so nothing says so
+    }
+
+    [Fact]
+    public async Task A_switch_engaged_while_the_audit_is_down_is_recorded_later()
+    {
+        var store = new AuditBacklogTests.Store { Down = true };
+        var backlog = AuditBacklogTests.Backlog(store);
+        var (app, http, _) = await AdminApiAsync(new DecisionGateway.Infrastructure.KillSwitch.InMemoryKillSwitch(), store, backlog);
+        await using var __ = app;
+        using var ___ = http;
+        var r = await http.PostAsJsonAsync("/v1/killswitch", new { scope = "Tool", target = "kb.search", reason = "incident" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Contains("\"auditId\":null", await r.Content.ReadAsStringAsync(Ct));   // not stored yet
+
+        store.Down = false;
+        Assert.True(await backlog.DrainAsync(Ct));
+        Assert.Equal("KILLSWITCH.ENGAGED", Assert.Single(await store.RecentAsync(10, Ct)).Reasons[0].Code);
     }
 
     [Fact]

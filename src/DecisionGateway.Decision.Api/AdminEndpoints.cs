@@ -1,7 +1,9 @@
 using System.Security.Claims;
 using System.Text.Json;
 using DecisionGateway.Abstractions;
+using DecisionGateway.Decision.Engine;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Mvc;
 
 namespace DecisionGateway.Decision.Api;
 
@@ -181,7 +183,7 @@ public static class AdminEndpoints
         ks.MapGet("/", async (IKillSwitch k, HttpContext http, CancellationToken ct) =>
                 Results.Ok((await k.ListAsync(ct)).Where(AdminCaller.From(http.User).MaySee)))
             .RequireAuthorization(AdminAuth.AdminReadPolicy);
-        ks.MapPost("/", async (KillSwitchRequest body, HttpContext http, IKillSwitch k, IAuditSink audit,
+        ks.MapPost("/", async (KillSwitchRequest body, HttpContext http, IKillSwitch k, IAuditSink audit, [FromServices] AuditBacklog? backlog,
             Microsoft.Extensions.Options.IOptions<AdminOptions> o, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
         {
             var caller = AdminCaller.From(http.User);
@@ -197,12 +199,12 @@ public static class AdminEndpoints
                 return Results.Problem($"Only the deployment's operators can stop {(entry.Scope == KillSwitchScope.Global ? "everything" : $"tenant {entry.Stops}")}.", statusCode: 403);
             // Stopping traffic comes first: if the audit is down, the switch still engages, and the response says it wasn't recorded.
             await k.ActivateAsync(entry, ct);
-            var recorded = await TryAuditAsync(audit, Record(entry.Scope, entry.Target, caller.Actor, engaged: true, entry.Reason, clock, entry.Stops), logs, ct);
+            var recorded = await TryAuditAsync(audit, Record(entry.Scope, entry.Target, caller.Actor, engaged: true, entry.Reason, clock, entry.Stops), logs, ct, backlog);
             return Results.Ok(new { entry.Scope, entry.Target, entry.Tenant, entry.Reason, entry.ActivatedBy, entry.ActivatedAt, auditId = recorded?.DecisionId });
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
         // ?tenant= names another tenant's agent or tool switch (the deployment's operators only); by default, the caller's.
         ks.MapDelete("/{scope}/{target}", async (KillSwitchScope scope, string target, string? reason, string? tenant, HttpContext http, IKillSwitch k,
-            IAuditSink audit, Microsoft.Extensions.Options.IOptions<AdminOptions> o, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
+            IAuditSink audit, [FromServices] AuditBacklog? backlog, Microsoft.Extensions.Options.IOptions<AdminOptions> o, TimeProvider clock, ILoggerFactory logs, CancellationToken ct) =>
         {
             var caller = AdminCaller.From(http.User);
             if (caller.NeedsStepUp(OperatorPolicy(o.Value), clock.GetUtcNow()) is { } challenge) return StepUp(http, challenge);
@@ -225,7 +227,7 @@ public static class AdminEndpoints
             {
                 // The audit says released, so it must also say that it wasn't.
                 logs.CreateLogger(typeof(AdminEndpoints)).LogError(ex, "Could not release {Scope} {Target}", scope, target);
-                await TryAuditAsync(audit, Record(scope, target, caller.Actor, engaged: true, "release failed, still engaged: " + entry.Reason, clock, entry.Stops), logs, CancellationToken.None);
+                await TryAuditAsync(audit, Record(scope, target, caller.Actor, engaged: true, "release failed, still engaged: " + entry.Reason, clock, entry.Stops), logs, CancellationToken.None, backlog);
                 return Results.Problem("The kill switch stores can't both be changed right now, so the switch stays engaged. Try again.", statusCode: 503);
             }
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
@@ -267,12 +269,14 @@ public static class AdminEndpoints
         };
     }
 
-    internal static async Task<AuditRecord?> TryAuditAsync(IAuditSink audit, AuditRecord record, ILoggerFactory logs, CancellationToken ct)
+    /// <summary>Records what happened anyway. Null when it isn't stored now; then it waits in the backlog.</summary>
+    internal static async Task<AuditRecord?> TryAuditAsync(IAuditSink audit, AuditRecord record, ILoggerFactory logs, CancellationToken ct, AuditBacklog? backlog = null)
     {
         try { return await audit.AppendAsync(record, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logs.CreateLogger(typeof(AdminEndpoints)).LogError(ex, "Could not audit {Action} on {Resource}", record.Reasons[0].Code, record.Resource);
+            var later = backlog?.TryKeep(record, ex) == true;
+            logs.CreateLogger(typeof(AdminEndpoints)).LogError(ex, "Could not audit {Action} on {Resource} (written later: {Later})", record.Reasons[0].Code, record.Resource, later);
             return null;
         }
     }

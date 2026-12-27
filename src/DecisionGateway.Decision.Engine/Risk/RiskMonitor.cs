@@ -13,7 +13,7 @@ namespace DecisionGateway.Decision.Engine.Risk;
 /// the pause is audited and the agent's owner is told. Never fails or delays a decision for long: everything here is best effort.
 /// </summary>
 public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> options, IAuditSink audit, TimeProvider clock,
-    ILogger<RiskMonitor> logger, DecisionMetrics? metrics = null, IOwnerAlerts? alerts = null)
+    ILogger<RiskMonitor> logger, DecisionMetrics? metrics = null, IOwnerAlerts? alerts = null, AuditBacklog? backlog = null)
 {
     public async ValueTask ObserveAsync(DecisionContext ctx, DecisionResponse response, CancellationToken ct)
     {
@@ -60,8 +60,13 @@ public sealed class RiskMonitor(IRiskCounters counters, IOptions<RiskOptions> op
 
         metrics?.ErrorStorm(agent);
         logger.LogWarning("Error storm: {Agent} paused for {Subject} until {Until} ({Reason})", agent.Id, subject, pause.Until, reason);
-        try { await audit.AppendAsync(PauseRecord(pause, "RISK.PAUSED", "system:risk", tenant: tenant), ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { logger.LogError(ex, "Could not audit the pause of {Agent}", agent.Id); }
+        var record = PauseRecord(pause, "RISK.PAUSED", "system:risk", tenant: tenant);
+        try { await audit.AppendAsync(record, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            var later = backlog?.TryKeep(record, ex) == true;
+            logger.LogError(ex, "Could not audit the pause of {Agent} (written later: {Later})", agent.Id, later);
+        }
         alerts?.Send(new OwnerAlert(agent.Owner, agent.Id, "error_storm",
             $"{agent.Id} paused for {subject} after an error storm",
             $"""

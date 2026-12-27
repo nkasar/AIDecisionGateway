@@ -14,7 +14,8 @@
     the injection classifier (a guardrail provider)        tier 0-1 calls carry on; tier 2+ fail closed (GUARDRAIL.UNAVAILABLE)
     PostgreSQL                                             with the durable overlay it is also OpenFGA's datastore, so
                                                            relationship checks fail closed (FGA.UNAVAILABLE); audit
-                                                           failures alone fail closed from tier 2 (AUDIT.UNAVAILABLE)
+                                                           failures alone fail closed from tier 2 (AUDIT.UNAVAILABLE);
+                                                           the audit records of the outage are written afterwards
     the registry service                                   every service keeps its last snapshot; nothing changes
     the approval service                                   calls that need a person aren't run (APPROVAL.UNAVAILABLE);
                                                            the rest carry on
@@ -101,6 +102,7 @@ function Get-Decision([string]$Token, [string]$Tool, [hashtable]$Arguments, [str
     $body = $request | ConvertTo-Json -Depth 5
     try {
         $r = Invoke-RestMethod -Method Post "$Pdp/v1/decisions" -Headers (Add-Auth @{} $Token "POST" "$Pdp/v1/decisions") -ContentType "application/json" -Body $body -TimeoutSec 30
+        $script:LastDecision = $r.decisionId
         $code = if ($r.decision -like "Permit*") { "" } else { " $(@($r.reasons)[-1].code)" }
         return "$($r.decision -replace 'WithObligations', '')$code"
     } catch {
@@ -249,7 +251,16 @@ With-Outage "the injection classifier" "guardrails-ml" -During {
 
 With-Outage "PostgreSQL" "postgres" -During {
     Add-Check "postgres down: tickets.create (tier 2) fails closed" (Get-Decision $bob "tickets.create" (Ticket)) "Deny FGA.UNAVAILABLE"
+    $script:DuringOutage = $script:LastDecision
 } -Recovered $healthy
+if ($Only.Count -eq 0 -or $Only -contains "postgres") {
+    # Its audit record couldn't be stored then: the decision service kept it and writes it now.
+    $auditor = @{ Authorization = "Bearer $((Invoke-RestMethod -Method Post "$Sts/connect/token" -ContentType "application/x-www-form-urlencoded" `
+        -Body @{ grant_type = "client_credentials"; client_id = "gateway-admin"; client_secret = "dev-only-gateway-admin-secret" }).access_token)" }
+    $found = Wait-For { try { (Invoke-RestMethod "$Pdp/v1/audit/decisions/$script:DuringOutage" -Headers $auditor).decisionId -eq $script:DuringOutage } catch { $false } }
+    Add-Check "postgres back: the refusal during the outage is in the audit" $(if ($found) { "yes" } else { "no" }) "yes"
+    Add-Check "postgres back: the audit chain is intact" "$((Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers $auditor).valid)" "True"
+}
 
 With-Outage "the registry service" "registry" -During {
     Add-Check "registry down: kb.search (last snapshot)" (Get-Decision $bob "kb.search" (Kb)) "Permit"

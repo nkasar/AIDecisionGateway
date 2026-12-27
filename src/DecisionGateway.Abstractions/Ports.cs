@@ -230,9 +230,15 @@ public sealed record AuditRecordCheck(long Sequence, bool HashValid, bool Linked
     public bool Valid => HashValid && LinkedToPrevious && LinkedToNext != false;
 }
 
+/// <summary>The store will never take this record (its content can't be stored), so trying again is no use.</summary>
+public sealed class AuditRecordRejectedException(string message, Exception inner) : Exception(message, inner);
+
 public interface IAuditSink
 {
-    /// <summary>Appends the record to the hash chain; returns it with sequence and hashes filled in.</summary>
+    /// <summary>
+    /// Appends the record to the hash chain; returns it with sequence and hashes filled in. Throws
+    /// <see cref="AuditRecordRejectedException"/> for a record it can never store.
+    /// </summary>
     ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default);
     ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default);
     ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default);

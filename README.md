@@ -852,12 +852,21 @@ What the replicas share:
 | OpenFGA | `FGA.UNAVAILABLE` (an unseen relationship) | `FGA.UNAVAILABLE` |
 | Redis | carry on; what a kill switch stops stays stopped, also after a decision service restart and if Redis comes back empty | denied: `CONSENT.REVOCATIONS_UNAVAILABLE` (revoked tokens can't be checked) |
 | The injection classifier | carry on (noted) | denied: `GUARDRAIL.UNAVAILABLE` |
-| PostgreSQL (OpenFGA's datastore in durable mode) | `FGA.UNAVAILABLE` | `FGA.UNAVAILABLE` |
+| PostgreSQL (OpenFGA's datastore in durable mode) | `FGA.UNAVAILABLE`; the refusals' audit records are written once it is back | `FGA.UNAVAILABLE`, likewise |
+| The audit store alone | carry on; their audit records wait and are written later | denied: `AUDIT.UNAVAILABLE` (not a chaos check: unit and database tests) |
 | The registry | carry on with the last snapshot | carry on with the last snapshot |
 | The approval service | carry on | a call that needs a person stays `RequireApproval` (`APPROVAL.UNAVAILABLE`) and isn't run |
 | The policy bundle (a broken file on every replica) | last good bundle | last good bundle |
 
 Run one outage with `-Only redis` (service names, or `policy`).
+
+**When an audit record can't be stored,** a tier 2+ call is denied (no audit, no permit). What goes ahead anyway (tier 0-1
+calls, refusals, engaging a kill switch, consent changes) keeps its record in the decision service's memory, and the
+record is written once the store works again, with the time of the decision. Each process keeps up to
+`Gateway__Audit__Backlog__MaxRecords` (10,000) of them; when that is full, tier 0-1 calls are denied too. A decision
+service that is stopped tries once more, then puts each remaining record in its log as JSON (level Critical). One that
+is killed or crashes during the outage loses what was waiting. Metrics: `gateway.audit.waiting` (records waiting) and
+`gateway.audit.not_stored` (records that were never stored: alert on any).
 
 **Disaster recovery:** `scripts/dr.ps1 backup|restore|verify|drill` backs up the four databases, OpenFGA, Redis and the
 signing keys, restores them, and checks the audit and registry chains and every table's row count. The runbook,
@@ -868,6 +877,7 @@ including key rotation, is [docs/runbooks/disaster-recovery.md](docs/runbooks/di
 | Setting (env var form) | Values | Default |
 |---|---|---|
 | `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` (`Postgres` in compose) |
+| `Gateway__Audit__Backlog__MaxRecords` | Audit records each process keeps while the store is down; `0` denies tier 0-1 calls as well, as no record can be kept | `10000` |
 | `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`; with `Gateway__Audit__Provider=Postgres` also kept in PostgreSQL, without it a Redis crash can lose switches) | `InMemory` |
 | `Gateway__Budget__Provider` | `InMemory` (single node) · `Redis` (shared counters, needs `ConnectionStrings__redis`) | `InMemory` |
 | `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 (not for OpenFGA answers, which stay in each replica) | unset |

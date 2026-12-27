@@ -37,7 +37,9 @@ time, the row count of every table and the audit chain's head, so a restore can 
 Run it at least daily, and before every upgrade. The databases are small: about 1 KB per audited decision.
 
 **Note:** the decision audit is written in batches (P3.7) and a decision is permitted only once its record is
-committed. A backup therefore holds every decision whose answer was sent before the dump started.
+committed. A backup therefore holds every decision whose answer was sent before the dump started. The exception is an
+audit store outage: tier 0-1 calls, refusals and stopping traffic go ahead, and their records wait in the decision
+services until the store works again (metric `gateway.audit.waiting`). Take the backup once it reads 0.
 
 ## Restore
 
