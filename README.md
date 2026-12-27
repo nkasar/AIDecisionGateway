@@ -150,6 +150,10 @@ Gateway metrics (dashboard → Metrics):
 | | `gateway.fga.batch.duration` (ms) | failed |
 | `DecisionGateway.Enforcement` (proxies) | `gateway.enforcement.calls` | pep (http, mcp), tool, result (forwarded or refusal code) |
 | | `gateway.enforcement.overhead` (ms): time added before forwarding | same |
+| | `gateway.check.failures`: a check couldn't be done | code |
+| | `gateway.audit.waiting`, `.not_stored`, `.chain.broken`, `.chain.unchecked` (s) | |
+| `DecisionGateway.Dependencies` (pdp) | `gateway.dependency.up` | dependency: postgres, redis |
+| `DecisionGateway.Service` (all) | `gateway.up`: missing when a replica stops or freezes | |
 | `DecisionGateway.Decision` (pdp) | `gateway.budget.refusals`, `gateway.budget.soft_limit` (a counter past 80%) | code, tool, agent |
 
 Tool and agent tags only hold registered ids (anything else is `unknown`), so callers can't inflate metric cardinality. Outside compose, set `OTEL_EXPORTER_OTLP_ENDPOINT` to send telemetry anywhere OTLP is accepted; without it nothing is exported. Agents using the SDK get the `DecisionGateway.Sdk` activity source for their side of the trace.
@@ -890,6 +894,16 @@ is killed or crashes during the outage loses what was waiting. Metrics: `gateway
 **Disaster recovery:** `scripts/dr.ps1 backup|restore|verify|drill` backs up the four databases, OpenFGA, Redis and the
 signing keys, restores them, and checks the audit and registry chains and every table's row count. The runbook,
 including key rotation, is [docs/runbooks/disaster-recovery.md](docs/runbooks/disaster-recovery.md).
+
+### Alerts
+
+`docker-compose.alerts.yml`, on top of the HA overlay, adds Prometheus (http://localhost:9490) and Alertmanager (http://localhost:9493). An email goes out when something breaks and when it is over (Mailpit, http://localhost:8025):
+
+- a service or one of its replicas is stopped or frozen; Redis, PostgreSQL, OpenFGA, Keycloak or the load balancer doesn't answer;
+- calls are refused because a check can't be done, or decisions get slow;
+- audit records wait or are lost, the audit chain is broken or unchecked (the decision service now checks it once a day), the SIEM export fails.
+
+Services send their metrics to Prometheus when `Telemetry__PrometheusUrl` is set, next to the OTLP endpoint. Rules and their tests are in `deploy/alerts`, what to do for each alert in [docs/runbooks/alerts.md](docs/runbooks/alerts.md); `scripts/alerts.ps1` breaks two things and waits for the emails.
 
 ## Storage and caching options
 

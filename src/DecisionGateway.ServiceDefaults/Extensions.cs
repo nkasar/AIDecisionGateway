@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using OpenTelemetry;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 
 namespace Microsoft.Extensions.Hosting;
@@ -33,10 +34,15 @@ public static class ServiceDefaultsExtensions
         });
         builder.Logging.AddOpenTelemetry(o => { o.IncludeFormattedMessage = true; o.IncludeScopes = true; });
 
+        var prometheus = builder.Configuration[Monitoring.UrlSetting];
         builder.Services.AddOpenTelemetry()
-            .WithMetrics(m => m
-                .AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddRuntimeInstrumentation()
-                .AddMeter("DecisionGateway.*"))   // decisions, stages, FGA cache, enforcement overhead
+            .ConfigureResource(r => r.AddAttributes(Monitoring.Instance(builder.Configuration["OTEL_RESOURCE_ATTRIBUTES"])))
+            .WithMetrics(m =>
+            {
+                m.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddRuntimeInstrumentation()
+                    .AddMeter("DecisionGateway.*");   // decisions, stages, FGA cache, enforcement overhead
+                if (!string.IsNullOrWhiteSpace(prometheus)) m.AddReader(Monitoring.PrometheusReader(prometheus));   // for the alerts
+            })
             .WithTracing(t => t
                 .AddSource(builder.Environment.ApplicationName)
                 .AddSource("DecisionGateway.*")

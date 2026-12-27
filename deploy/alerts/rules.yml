@@ -1,0 +1,105 @@
+# What the gateway warns about. What to do for each: docs/runbooks/alerts.md. Tests: rules.test.yml.
+# critical: calls are refused, or the audit is at risk. warning: it still works, with less in reserve.
+groups:
+  # How many copies of each service should run: change this together with the replicas in docker-compose.ha.yml.
+  - name: expected
+    rules:
+      - { record: "gateway:replicas:expected", expr: vector(2), labels: { job: sts } }
+      - { record: "gateway:replicas:expected", expr: vector(2), labels: { job: pdp } }
+      - { record: "gateway:replicas:expected", expr: vector(2), labels: { job: gateway-proxy } }
+      - { record: "gateway:replicas:expected", expr: vector(2), labels: { job: gateway-mcp-proxy } }
+      - { record: "gateway:replicas:expected", expr: vector(1), labels: { job: gateway-a2a-proxy } }
+      - { record: "gateway:replicas:expected", expr: vector(1), labels: { job: registry } }
+      - { record: "gateway:replicas:expected", expr: vector(1), labels: { job: approvals } }
+      - { record: "gateway:replicas:expected", expr: vector(1), labels: { job: guardrails-ml } }
+      - { record: "gateway:replicas:expected", expr: vector(1), labels: { job: siem-export } }
+      # Copies heard from in the last 45 s (each sends every 10 s); 0 for a service nobody hears from.
+      - record: gateway:replicas:running
+        expr: count by (job) (count_over_time(gateway_up[45s])) or gateway:replicas:expected * 0
+
+  - name: down
+    rules:
+      - alert: ServiceDown
+        expr: gateway:replicas:running == 0 and gateway:replicas:expected > 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} is down: no copy of it runs or answers"
+          runbook: docs/runbooks/alerts.md#servicedown
+      - alert: ReplicaMissing
+        expr: gateway:replicas:expected - gateway:replicas:running > 0 and gateway:replicas:running > 0
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} copy of {{ $labels.job }} is missing; the other one does the work alone"
+          runbook: docs/runbooks/alerts.md#replicamissing
+      - alert: DependencyDown
+        expr: >
+          min by (dependency) (label_replace(gateway_dependency_up, "dependency", "$1", "gateway_dependency", "(.+)")) == 0
+          or min by (dependency) (label_replace(up, "dependency", "$1", "job", "(.+)")) == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.dependency }} doesn't answer"
+          runbook: docs/runbooks/alerts.md#dependencydown
+
+  - name: calls
+    rules:
+      # 3 or more in 5 minutes: one check that was too slow once is not worth a message.
+      - alert: ChecksFailing
+        expr: sum by (gateway_code) (increase(gateway_check_failures_total[5m])) > 2
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "Checks can't be done, so calls are refused or held: {{ $labels.gateway_code }}"
+          runbook: docs/runbooks/alerts.md#checksfailing
+      - alert: GatewayUnavailable
+        expr: sum by (job) (increase(gateway_enforcement_calls_total{gateway_result="gateway_unavailable"}[5m])) > 2
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} refuses calls because it gets no decision or token"
+          runbook: docs/runbooks/alerts.md#gatewayunavailable
+      # Normal is some 10 ms, the limit 9 s.
+      - alert: DecisionsSlow
+        expr: histogram_quantile(0.99, sum by (le) (rate(gateway_decision_duration_milliseconds_bucket[5m]))) > 1000
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "1 in 100 decisions takes longer than {{ $value | printf \"%.0f\" }} ms"
+          runbook: docs/runbooks/alerts.md#decisionsslow
+
+  - name: audit
+    rules:
+      - alert: AuditRecordsWaiting
+        expr: sum(gateway_audit_waiting) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} audit records are only in memory, waiting for the database"
+          runbook: docs/runbooks/alerts.md#auditrecordswaiting
+      - alert: AuditRecordsLost
+        expr: sum(increase(gateway_audit_not_stored_total[1h])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Audit records were not stored; they are in the decision service's log"
+          runbook: docs/runbooks/alerts.md#auditrecordslost
+      - alert: AuditChainBroken
+        expr: max(gateway_audit_chain_broken) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "An audit record was changed or deleted"
+          runbook: docs/runbooks/alerts.md#auditchainbroken
+      - alert: AuditChainUnchecked
+        expr: min(gateway_audit_chain_unchecked_seconds) > 2 * 86400
+        labels: { severity: warning }
+        annotations:
+          summary: "The audit chain hasn't been checked for {{ $value | humanizeDuration }}"
+          runbook: docs/runbooks/alerts.md#auditchainunchecked
+      - alert: SiemExportFailing
+        expr: sum(increase(gateway_siem_failures_total[5m])) > 2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The audit export to the SIEM fails; it catches up by itself once the SIEM answers"
+          runbook: docs/runbooks/alerts.md#siemexportfailing

@@ -1,0 +1,51 @@
+# Overlay: alerts. On top of the high-availability overlay:
+#   docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-compose.ha.yml -f docker-compose.alerts.yml up --build
+# Prometheus (http://localhost:9490) watches the services, Alertmanager (http://localhost:9493) sends an email when
+# something is wrong and another when it is over: read them in Mailpit, http://localhost:8025. Rules: deploy/alerts.
+# Neither has a sign-in, and anything on this network could send Prometheus numbers: they listen on this computer only.
+
+x-watched: &watched
+  environment:
+    Telemetry__PrometheusUrl: http://prometheus:9090
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-otlp-receiver
+    volumes:
+      - ./deploy/alerts/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts/rules.yml:/etc/prometheus/rules.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9490:9090"
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    command: [ "--config.file=/etc/alertmanager/alertmanager.yml", "--cluster.listen-address=" ]
+    volumes:
+      - ./deploy/alerts/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "127.0.0.1:9493:9093"
+    restart: unless-stopped
+
+  keycloak:
+    environment:
+      KC_METRICS_ENABLED: "true"
+
+  sts: *watched
+  pdp: *watched
+  proxy: *watched
+  mcp-proxy: *watched
+  a2a-proxy: *watched
+  registry: *watched
+  approvals: *watched
+  guardrails-ml: *watched
+  siem-export: *watched
+
+volumes:
+  prometheus-data:

@@ -34,7 +34,7 @@ public sealed class AuditBacklog : BackgroundService
     private readonly ILogger<AuditBacklog> _logger;
     private readonly int _max;
     private readonly ConcurrentQueue<AuditRecord> _waiting = new();
-    private readonly Counter<long>? _lost;
+    private long _lost;
     private int _count;
 
     public AuditBacklog(IAuditSink audit, IOptions<AuditBacklogOptions> options, ILogger<AuditBacklog> logger, IMeterFactory? meters = null)
@@ -42,7 +42,8 @@ public sealed class AuditBacklog : BackgroundService
         (_audit, _logger, _max) = (audit, logger, options.Value.MaxRecords);
         var meter = meters?.Create(DecisionMetrics.MeterName);
         meter?.CreateObservableGauge("gateway.audit.waiting", () => Waiting, "{record}", "Audit records waiting for the store to work again.");
-        _lost = meter?.CreateCounter<long>("gateway.audit.not_stored", "{record}", "Audit records that were not stored: the backlog was full, or the store refused them.");
+        // From 0, not from the first loss: an increase needs something before it.
+        meter?.CreateObservableCounter("gateway.audit.not_stored", () => Interlocked.Read(ref _lost), "{record}", "Audit records that were not stored: the backlog was full, or the store refused them.");
     }
 
     /// <summary>Records waiting to be written.</summary>
@@ -60,7 +61,7 @@ public sealed class AuditBacklog : BackgroundService
             }
             Interlocked.Decrement(ref _count);
         }
-        _lost?.Add(1);
+        Interlocked.Increment(ref _lost);
         return false;
     }
 
@@ -139,7 +140,7 @@ public sealed class AuditBacklog : BackgroundService
 
     private void Lost(AuditRecord record, string why, Exception? ex)
     {
-        _lost?.Add(1);
+        Interlocked.Increment(ref _lost);
         _logger.LogCritical(ex, "Audit record {DecisionId} was not stored: {Why}. The record: {Record}", record.DecisionId, why, JsonSerializer.Serialize(record, Json));
     }
 }

@@ -1,0 +1,19 @@
+# Who hears about an alert. DEVELOPMENT ONLY: emails go to Mailpit, http://localhost:8025. For real use, set your mail
+# server (with TLS and a login) or a paging service here.
+global:
+  smtp_smarthost: mailpit:1025
+  smtp_from: gateway-alerts@contoso.test
+  smtp_require_tls: false
+
+route:
+  receiver: platform-sre
+  group_by: [ alertname, job, dependency ]   # one email per thing that is down, without waiting for others
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: platform-sre
+    email_configs:
+      - to: platform-sre@contoso.test
+        send_resolved: true

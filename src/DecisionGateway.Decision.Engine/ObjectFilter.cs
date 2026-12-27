@@ -48,7 +48,8 @@ public sealed record FilterOutcome(int Status, FilterResponse? Response = null, 
 /// for tool calls), one audit record (kind <c>filter</c>). Fails closed: if any check errors, nothing is kept.
 /// </summary>
 public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwitch, IFgaAuthorizer fga, IAuditSink audit,
-    IOptions<FilterOptions> options, TimeProvider clock, ITokenRevocations? revocations = null, ILogger<ObjectFilter>? logger = null)
+    IOptions<FilterOptions> options, TimeProvider clock, ITokenRevocations? revocations = null, ILogger<ObjectFilter>? logger = null,
+    DecisionMetrics? metrics = null)
 {
     private const int ListedInReason = 20;
 
@@ -164,6 +165,7 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
         IReadOnlyList<string> kept, DecisionOutcome decision, IReadOnlyList<Reason> reasons, string? pep, long started, CancellationToken ct,
         int removed = -1)
     {
+        metrics?.Failed(reasons);
         var id = "flt_" + Guid.CreateVersion7().ToString("N");
         var type = asked.Select(x => x[..x.IndexOf(':')]).Distinct().ToList();
         await audit.AppendAsync(new AuditRecord

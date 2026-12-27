@@ -35,7 +35,8 @@ public sealed class AuditBacklogTests
         }
         public ValueTask<AuditRecord?> GetAsync(string decisionId, CancellationToken ct = default) => Down ? throw new IOException("audit down") : Inner.GetAsync(decisionId, ct);
         public ValueTask<IReadOnlyList<AuditRecord>> RecentAsync(int limit, CancellationToken ct = default) => Inner.RecentAsync(limit, ct);
-        public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => Inner.VerifyAsync(ct);
+        public Func<AuditVerification>? Verify { get; set; }
+        public ValueTask<AuditVerification> VerifyAsync(CancellationToken ct = default) => Verify is null ? Inner.VerifyAsync(ct) : ValueTask.FromResult(Verify());
         public ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default) => Inner.SearchAsync(query, ct);
         public ValueTask<AuditRecordCheck?> CheckAsync(string decisionId, CancellationToken ct = default) => Inner.CheckAsync(decisionId, ct);
     }

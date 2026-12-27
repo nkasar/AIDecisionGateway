@@ -60,7 +60,8 @@ public sealed record A2aDecisionOutcome(int Status, A2aDecisionResponse? Respons
 /// <c>delegation</c>); fails closed.
 /// </summary>
 public sealed partial class A2aGate(IRegistry registry, IKillSwitch killSwitch, IFgaAuthorizer fga, IAuditSink audit, TimeProvider clock,
-    IBudgetStore budgets, ITokenRevocations? revocations = null, ILogger<A2aGate>? logger = null, IOptions<A2aLimitOptions>? limits = null)
+    IBudgetStore budgets, ITokenRevocations? revocations = null, ILogger<A2aGate>? logger = null, IOptions<A2aLimitOptions>? limits = null,
+    DecisionMetrics? metrics = null)
 {
     public const string SendMethod = "message/send";
     public const string StreamMethod = "message/stream";
@@ -97,6 +98,7 @@ public sealed partial class A2aGate(IRegistry registry, IKillSwitch killSwitch, 
             reasons = [new Reason("DELEGATION.UNAVAILABLE", "The delegation can't be checked right now; failing closed.")];
         }
         var decision = reasons[0].Code == "DELEGATION.ALLOWED" ? DecisionOutcome.Permit : DecisionOutcome.Deny;
+        metrics?.Failed(reasons);
         var id = "a2a_" + Guid.CreateVersion7().ToString("N");
         await audit.AppendAsync(new AuditRecord
         {

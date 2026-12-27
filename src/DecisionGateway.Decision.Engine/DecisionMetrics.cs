@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using DecisionGateway.Abstractions;
@@ -30,6 +31,14 @@ public sealed class DecisionMetrics
     private readonly Counter<long> _errorStorms;
     private readonly Histogram<double> _guardrailDuration;
 
+    // Counted here and read by the meter, from 0: a counter that first appears with its first failure shows no increase.
+    private readonly ConcurrentDictionary<string, long> _failures = new(new[]
+    {
+        "APPROVAL.UNAVAILABLE", "AUDIT.UNAVAILABLE", "BUDGET.UNAVAILABLE", "CONSENT.REVOCATIONS_UNAVAILABLE", "DELEGATION.UNAVAILABLE",
+        "ENGINE.STAGE_ERROR", "ENGINE.TIMEOUT", "FGA.UNAVAILABLE", "GUARDRAIL.UNAVAILABLE", "KILLSWITCH.UNAVAILABLE", "OUTPUT.UNAVAILABLE",
+        "POLICY.EVALUATION_ERROR", "POLICY.UNAVAILABLE", "RUN.LEDGER_UNAVAILABLE", "STEPUP.CONFIRMATION_UNAVAILABLE"
+    }.Select(c => KeyValuePair.Create(c, 0L)));
+
     public DecisionMetrics(IMeterFactory meters)
     {
         var meter = meters.Create(MeterName);
@@ -39,7 +48,7 @@ public sealed class DecisionMetrics
             "Shadow-mode calls let through that enforcement would have stopped (\"would deny\"), by the outcome enforcement would have returned.");
         _duration = meter.CreateHistogram<double>("gateway.decision.duration", "ms",
             "Time to decide, including audit.",
-            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100, 250, 500, 1000] });
+            advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.5, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100, 250, 500, 1000, 2500, 5000, 9000] });
         _stageDuration = meter.CreateHistogram<double>("gateway.decision.stage.duration", "ms",
             "Time spent in each decision stage, and in the audit write that follows them (stage Audit).",
             advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.1, 0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500] });
@@ -68,6 +77,17 @@ public sealed class DecisionMetrics
         _riskSignals = meter.CreateCounter<long>("gateway.risk.signals", "{signal}", "Risk signals raised, by code.");
         _toolFailures = meter.CreateCounter<long>("gateway.tool.failures", "{call}", "Permitted calls whose tool failed, as reported by enforcement points.");
         _errorStorms = meter.CreateCounter<long>("gateway.risk.error_storms", "{pause}", "Agents paused for a user after an error storm.");
+        meter.CreateObservableCounter("gateway.check.failures",
+            () => _failures.Select(f => new Measurement<long>(f.Value, new KeyValuePair<string, object?>("gateway.code", f.Key))),
+            "{answer}", "Answers that say a check could not be done (something is down or too slow), by reason code. Not the refusals a policy or limit makes.");
+    }
+
+    /// <summary>Counts the reasons that say a check couldn't be done. The codes are the gateway's own, never a caller's.</summary>
+    internal void Failed(IEnumerable<Reason> reasons)
+    {
+        foreach (var r in reasons)
+            if (_failures.ContainsKey(r.Code) || r.Code.EndsWith("UNAVAILABLE", StringComparison.Ordinal))
+                _failures.AddOrUpdate(r.Code, 1, (_, n) => n + 1);
     }
 
     internal void BudgetRefused(string code, ToolDescriptor tool, AgentDescriptor? agent) =>
@@ -126,6 +146,7 @@ public sealed class DecisionMetrics
             { "gateway.via_pep", enforcementPoint is not null }
         };
         _decisions.Add(1, tags);
+        Failed(response.Reasons);
         _duration.Record(totalMs, new TagList { { "gateway.outcome", response.Decision.ToString() }, { "gateway.tool", toolTag } });
         foreach (var s in response.Stages)
             _stageDuration.Record(s.DurationMs, new TagList { { "gateway.stage", s.Stage }, { "gateway.stage_result", s.Result } });

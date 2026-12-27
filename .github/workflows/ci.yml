@@ -187,9 +187,11 @@ jobs:
     needs: build-test
     runs-on: ubuntu-latest
     env:
-      COMPOSE_FILE: docker-compose.yml:docker-compose.durable.yml:docker-compose.ha.yml
+      COMPOSE_FILE: docker-compose.yml:docker-compose.durable.yml:docker-compose.ha.yml:docker-compose.alerts.yml
     steps:
       - uses: actions/checkout@v4
+      - name: Alert rules (each fires when it should, and not when it shouldn't)
+        run: docker run --rm -v "$PWD/deploy/alerts:/alerts:ro" --entrypoint promtool prom/prometheus:v3.17.0 test rules /alerts/rules.test.yml
       - name: Start the stack (HA overlay)
         run: ./scripts/ci-up.sh
       - name: Run the end-to-end demo through the load balancer
@@ -197,6 +199,9 @@ jobs:
         run: ./scripts/demo.ps1
       - name: Run the sample agent through the load balancer
         run: docker compose --profile agent run --rm --build sample-agent
+      - name: Alerts arrive by email
+        shell: pwsh
+        run: ./scripts/alerts.ps1
       - name: Chaos checks (replicas, OpenFGA, Redis, guardrails, PostgreSQL, registry, approvals, policy bundle)
         shell: pwsh
         run: ./scripts/chaos.ps1

@@ -184,6 +184,7 @@ public sealed class OutputGuard(
         };
         await audit.AppendAsync(record, ct);
         metrics?.Output(decision.Tool, verdict, tainted);
+        metrics?.Failed(reasons);
 
         return new(200, new OutputCheckResponse { CheckId = checkId, Verdict = verdict, Content = content, Reasons = reasons, Tainted = tainted });
     }

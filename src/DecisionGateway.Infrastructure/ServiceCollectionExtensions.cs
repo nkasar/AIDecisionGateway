@@ -28,6 +28,9 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddGatewayInfrastructure(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddGatewayRegistry(configuration);
+        services.AddMetrics();
+        services.AddHostedService(sp => new DependencyMonitor(sp.GetServices<DependencyProbe>(), sp.GetRequiredService<ILogger<DependencyMonitor>>(),
+            sp.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>()));
 
         var redisConnection = configuration.GetConnectionString("redis");
         if (!string.IsNullOrWhiteSpace(redisConnection))
@@ -44,6 +47,7 @@ public static class ServiceCollectionExtensions
                 if (!redisConnection.Contains("asyncTimeout", StringComparison.OrdinalIgnoreCase)) options.AsyncTimeout = 1000;
                 return ConnectionMultiplexer.Connect(options);
             });
+            services.AddSingleton(sp => new DependencyProbe("redis", _ => sp.GetRequiredService<IConnectionMultiplexer>().GetDatabase().PingAsync()));
             // Redis as HybridCache L2, sharing the one multiplexer.
             services.AddStackExchangeRedisCache(o => o.InstanceName = "dg:cache:");
             services.AddOptions<RedisCacheOptions>()
@@ -61,6 +65,11 @@ public static class ServiceCollectionExtensions
             var cs = configuration.GetConnectionString("auditdb")
                      ?? throw new InvalidOperationException("Gateway:Audit:Provider is Postgres but ConnectionStrings:auditdb is not set.");
             services.AddSingleton(_ => NpgsqlDataSource.Create(cs));
+            services.AddSingleton(sp => new DependencyProbe("postgres", async ct =>
+            {
+                await using var ask = sp.GetRequiredService<NpgsqlDataSource>().CreateCommand("SELECT 1");
+                await ask.ExecuteScalarAsync(ct);
+            }));
             services.AddSingleton<PostgresAuditSink>();
             services.AddSingleton<IAuditSink>(sp => sp.GetRequiredService<PostgresAuditSink>());
             services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<PostgresAuditSink>());
