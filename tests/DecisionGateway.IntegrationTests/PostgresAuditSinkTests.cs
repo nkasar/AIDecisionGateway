@@ -166,6 +166,61 @@ public sealed class PostgresAuditSinkTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_full_check_gives_the_same_answer_whatever_the_page_size()
+    {
+        // Two tenants taking turns: a chain's neighbours are never next to each other, and often on different pages.
+        for (var i = 1; i <= 12; i++)
+            await _sink.AppendAsync(Record(i, "user:alice", [], "invoices.get", DecisionOutcome.Permit) with { Tenant = i % 2 == 0 ? "fabrikam" : "contoso" }, Ct);
+        async Task ExpectAsync(AuditVerification all, AuditVerification fabrikam)
+        {
+            foreach (var size in new[] { 1, 2, 5, 6, 12, 1000 })   // 6 and 12: the last page is exactly full
+            {
+                await using var reader = new PostgresAuditSink(_db, NullLogger<PostgresAuditSink>.Instance, verifyPage: size);
+                Assert.Equal((size, all), (size, await reader.VerifyAsync(Ct)));
+                Assert.Equal((size, fabrikam), (size, await reader.VerifyAsync("fabrikam", Ct)));
+            }
+        }
+        async Task SqlAsync(string sql) { await using var cmd = _db.CreateCommand(sql); await cmd.ExecuteNonQueryAsync(Ct); }
+        static AuditVerification Broken(long n, long at) => new(false, n, at, $"Chain broken at sequence {at}.");
+        var intact = new AuditVerification(true, 6, null, "Chain intact.");
+
+        await ExpectAsync(new(true, 12, null, "2 chains intact."), intact);
+        Assert.Equal(new AuditVerification(true, 0, null, "No records yet."), await _sink.VerifyAsync("nobody", Ct));
+
+        await SqlAsync("UPDATE decision_audit SET payload = 'x' || payload WHERE seq = 8");             // no longer JSON
+        await ExpectAsync(Broken(8, 8), Broken(4, 8));
+        await SqlAsync("UPDATE decision_audit SET payload = substr(payload, 2) WHERE seq = 8");
+        await ExpectAsync(new(true, 12, null, "2 chains intact."), intact);
+        await SqlAsync("DELETE FROM decision_audit WHERE seq = 7");                                    // contoso's: only its chain breaks
+        await ExpectAsync(Broken(8, 9), intact);
+    }
+
+    [Fact]
+    public async Task The_full_check_ends_and_holds_while_records_keep_coming()
+    {
+        await FillAsync();
+        await using var reader = new PostgresAuditSink(_db, NullLogger<PostgresAuditSink>.Instance, verifyPage: 1);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var writing = Task.Run(async () =>
+        {
+            var n = 100;
+            while (!stop.IsCancellationRequested) await _sink.AppendAsync(Record(n++, "user:bob", ["agent:support-copilot"], "kb.search", DecisionOutcome.Permit), Ct);
+            return n;
+        }, Ct);
+        try
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                // One record a page: slower than the writer, so without an end it would never catch up.
+                var r = await reader.VerifyAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Ct);
+                Assert.True(r.Valid, r.Message);
+                Assert.True(r.RecordsChecked >= 5);
+            }
+        }
+        finally { await stop.CancelAsync(); await writing; }
+    }
+
+    [Fact]
     public async Task The_feed_reads_oldest_first_from_a_sequence_for_the_siem_export()
     {
         await FillAsync();

@@ -351,7 +351,8 @@ rows. The demo then passed against the restored stack (216 of 216 checks).
 
 **Found:** a full audit-chain check reads every record, about a minute per 400,000 here. It ran past nginx's 60 s
 read timeout and was retried on the other replica; the audit admin paths now get 600 s and no retry. A chain this
-long wants checkpoints (verify from the last signed checkpoint) rather than a full scan: a follow-up.
+long wants checkpoints (verify from the last signed checkpoint) rather than a full scan: a follow-up. (Since then the
+check reads 1,000 records at a time instead of holding them all in memory; it still reads every one.)
 
 ### Fixed along the way
 

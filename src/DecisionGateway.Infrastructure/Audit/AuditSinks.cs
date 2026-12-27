@@ -40,18 +40,10 @@ public static class AuditHasher
     /// </summary>
     public static AuditVerification Verify(IEnumerable<AuditRecord> ordered, Func<AuditRecord, string>? startOf = null)
     {
-        var last = new Dictionary<string, string>(StringComparer.Ordinal);
-        long n = 0;
+        var check = new AuditChainCheck(startOf);
         foreach (var r in ordered)
-        {
-            n++;
-            var chain = AuditRecord.ChainOf(r);
-            var prev = last.TryGetValue(chain, out var p) ? p : startOf?.Invoke(r) ?? Genesis;
-            if (r.PrevHash != prev || Compute(r) != r.Hash)
-                return new AuditVerification(false, n, r.Sequence, $"Chain broken at sequence {r.Sequence}.");
-            last[chain] = r.Hash;
-        }
-        return new AuditVerification(true, n, null, n == 0 ? "No records yet." : last.Count > 1 ? $"{last.Count} chains intact." : "Chain intact.");
+            if (check.Add(r) is { } broken) return broken;
+        return check.Intact();
     }
 
     /// <summary>The first record of its chain, which must start at genesis.</summary>
@@ -72,6 +64,43 @@ public static class AuditHasher
     /// <summary>A page from records already filtered and ordered newest first (one more than the limit, if there are more).</summary>
     public static AuditPage Page(List<AuditRecord> newestFirst, int limit) =>
         newestFirst.Count > limit ? new AuditPage(newestFirst.Take(limit).ToList(), newestFirst[limit - 1].Sequence) : new AuditPage(newestFirst, null);
+}
+
+/// <summary>
+/// Checks audit records one after another (see <see cref="AuditHasher.Verify"/>), keeping only the last hash of each
+/// chain: a store hands it a page at a time.
+/// </summary>
+internal sealed class AuditChainCheck(Func<AuditRecord, string>? startOf = null)
+{
+    private readonly Dictionary<string, string> _last = new(StringComparer.Ordinal);
+    private long _checked;
+
+    /// <summary>Checks the next record; an answer means the chain is broken there.</summary>
+    public AuditVerification? Add(AuditRecord r)
+    {
+        _checked++;
+        var chain = AuditRecord.ChainOf(r);
+        var prev = _last.TryGetValue(chain, out var p) ? p : startOf?.Invoke(r) ?? AuditHasher.Genesis;
+        if (r.PrevHash != prev || AuditHasher.Compute(r) != r.Hash) return Broken(r.Sequence);
+        _last[chain] = r.Hash;
+        return null;
+    }
+
+    /// <summary>The next record as stored; one that can't be read was changed, so the chain is broken there.</summary>
+    public AuditVerification? Add(long sequence, string payload)
+    {
+        AuditRecord? r;
+        try { r = AuditHasher.Deserialize(payload); }
+        catch (JsonException) { r = null; }
+        if (r is not null) return Add(r);
+        _checked++;
+        return Broken(sequence);
+    }
+
+    public AuditVerification Intact() =>
+        new(true, _checked, null, _checked == 0 ? "No records yet." : _last.Count > 1 ? $"{_last.Count} chains intact." : "Chain intact.");
+
+    private AuditVerification Broken(long sequence) => new(false, _checked, sequence, $"Chain broken at sequence {sequence}.");
 }
 
 /// <summary>Development / test audit store. Bounded, lost on restart.</summary>
@@ -168,7 +197,7 @@ public sealed class InMemoryAuditSink(int capacity = 10_000) : IAuditSink, IAudi
 /// returns only once its record is committed ("no audit, no permit" is unchanged); under load, concurrent decisions
 /// share a commit. The record is stored as exact JSON text so it can be re-hashed byte for byte.
 /// </summary>
-public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAuditSink> logger, int maxBatch = 256) : IAuditSink, IAuditFeed, IHostedService, IAsyncDisposable
+public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAuditSink> logger, int maxBatch = 256, int verifyPage = 1000) : IAuditSink, IAuditFeed, IHostedService, IAsyncDisposable
 {
     private const long ChainLockKey = 0x4447_4155_4449_54; // "DGAUDIT"
     private const long SchemaLockKey = 0x4447_4155_4453_43; // "DGAUDSC"
@@ -444,14 +473,32 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
 
     public async ValueTask<AuditVerification> VerifyAsync(string? tenant, CancellationToken ct = default)
     {
-        await using var cmd = db.CreateCommand(tenant is null
-            ? "SELECT payload FROM decision_audit ORDER BY seq"
-            : "SELECT payload FROM decision_audit WHERE tenant = @t AND tenant_seq IS NOT NULL ORDER BY seq");
-        if (tenant is not null) cmd.Parameters.AddWithValue("t", tenant);
-        var list = new List<AuditRecord>();
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) list.Add(AuditHasher.Deserialize(reader.GetString(0)));
-        return AuditHasher.Verify(list);
+        // The audit only grows, so it is read a page at a time: never all of it in memory, and no query that runs for minutes.
+        // Up to the last record there is now; under load the check would otherwise run after new ones for as long as they come.
+        await using var end = db.CreateCommand("SELECT COALESCE(max(seq), 0) FROM decision_audit");
+        var last = (long)(await end.ExecuteScalarAsync(ct))!;
+        var check = new AuditChainCheck();
+        var page = new List<(long Position, long Seq, string Payload)>(verifyPage);
+        for (var after = long.MinValue; ; after = page[^1].Position)
+        {
+            page.Clear();
+            // A tenant's chain by its own numbers (ux_decision_audit_tenant_seq), so other tenants' records aren't read.
+            await using (var cmd = db.CreateCommand(tenant is null
+                ? "SELECT seq, seq, payload FROM decision_audit WHERE seq > @after AND seq <= @last ORDER BY seq LIMIT @n"
+                : "SELECT tenant_seq, seq, payload FROM decision_audit WHERE tenant = @t AND tenant_seq > @after AND seq <= @last ORDER BY tenant_seq LIMIT @n"))
+            {
+                cmd.Parameters.AddWithValue("after", after);
+                cmd.Parameters.AddWithValue("last", last);
+                cmd.Parameters.AddWithValue("n", verifyPage);
+                if (tenant is not null) cmd.Parameters.AddWithValue("t", tenant);
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) page.Add((reader.GetInt64(0), reader.GetInt64(1), reader.GetString(2)));
+            }
+            // Checked after the connection went back to the pool.
+            foreach (var (_, seq, payload) in page)
+                if (check.Add(seq, payload) is { } broken) return broken;
+            if (page.Count < verifyPage) return check.Intact();
+        }
     }
 
     public async ValueTask<AuditPage> SearchAsync(AuditQuery query, CancellationToken ct = default)

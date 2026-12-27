@@ -597,7 +597,7 @@ The admin portal (http://localhost:5600) has three groups of screens: **Approval
 - each stage with its result and time;
 - the approval or confirmation it opened or used, and the other decisions linked to it (each decision now records `approvalId`);
 - a link to its trace in the Aspire dashboard (`traceUrl` in the portal's `config.json`);
-- `GET /v1/audit/decisions/{id}/check`: whether its hash still matches its content and it links to the records before and after it. "Verify the whole chain" runs `GET /v1/audit/verify`.
+- `GET /v1/audit/decisions/{id}/check`: whether its hash still matches its content and it links to the records before and after it. "Verify the whole chain" runs `GET /v1/audit/verify`: every record there is when it starts, read 1,000 at a time, so its memory doesn't grow with the audit (its time does). A record that can't be read counts as broken.
 
 The audit keeps a hash of the arguments, not the values; an approval request shows the values to its approvers.
 
