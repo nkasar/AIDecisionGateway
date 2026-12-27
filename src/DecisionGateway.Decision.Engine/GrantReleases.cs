@@ -12,7 +12,7 @@ namespace DecisionGateway.Decision.Engine;
 internal sealed class GrantReleases(IApprovalGateway approvals, TimeProvider clock, ILogger logger)
 {
     /// <summary>How long the (already refused) call waits, so that a retry right after it finds the approval usable.</summary>
-    internal static readonly TimeSpan Wait = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan Wait = TimeSpan.FromMilliseconds(500);
     /// <summary>The first pause between tries; it doubles up to 30 s.</summary>
     internal TimeSpan FirstPause { get; init; } = TimeSpan.FromSeconds(1);
     /// <summary>Most approvals retried at once: an agent that keeps asking during a long outage adds one each time.</summary>

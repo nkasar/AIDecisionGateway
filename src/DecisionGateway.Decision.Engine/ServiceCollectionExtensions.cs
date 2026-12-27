@@ -53,6 +53,8 @@ public static class ServiceCollectionExtensions
         services.AddOptions<AuditBacklogOptions>().BindConfiguration(AuditBacklogOptions.Section);
         services.AddSingleton<AuditBacklog>();
         services.AddHostedService(sp => sp.GetRequiredService<AuditBacklog>());
+        services.AddOptions<DecisionLimitOptions>().BindConfiguration(DecisionLimitOptions.Section)
+            .Validate(o => o.LimitSeconds is >= 1 and <= 60, "Gateway:Decision:LimitSeconds must be between 1 and 60.").ValidateOnStart();
         services.AddSingleton<IDecisionEngine, DecisionEngine>();
         services.AddSingleton<ToolVisibility>();
         return services;

@@ -39,6 +39,9 @@ public static class ServiceCollectionExtensions
                 // P3.7: while Redis is down, fail at once (each caller fails open or closed per tier) instead of
                 // queuing commands for up to 5 s, which would hold every decision.
                 options.BacklogPolicy = BacklogPolicy.FailFast;
+                // A frozen Redis (connected, no answers) costs a decision several of these: 5 s each by default is too
+                // long. After a few, the client drops the connection and fails at once, as when Redis is down.
+                if (!redisConnection.Contains("asyncTimeout", StringComparison.OrdinalIgnoreCase)) options.AsyncTimeout = 1000;
                 return ConnectionMultiplexer.Connect(options);
             });
             // Redis as HybridCache L2, sharing the one multiplexer.

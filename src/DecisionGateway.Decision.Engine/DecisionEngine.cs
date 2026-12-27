@@ -21,7 +21,8 @@ public sealed class DecisionEngine(
     ConsentLinks? consentLinks = null,
     IRunLedger? ledger = null,
     Risk.RiskMonitor? risk = null,
-    AuditBacklog? backlog = null) : IDecisionEngine
+    AuditBacklog? backlog = null,
+    Microsoft.Extensions.Options.IOptions<DecisionLimitOptions>? limits = null) : IDecisionEngine
 {
     public static readonly ActivitySource ActivitySource = new("DecisionGateway.Decision");
 
@@ -29,6 +30,7 @@ public sealed class DecisionEngine(
     public const string AuditStage = "Audit";
 
     private readonly IDecisionStage[] _stages = stages.OrderBy(s => s.Order).ToArray();
+    private readonly TimeSpan _limit = TimeSpan.FromSeconds((limits?.Value ?? new()).LimitSeconds);
     private readonly GrantReleases? _releases = approvals is null ? null : new(approvals, clock, logger);
 
     public Task<DecisionResponse> DecideAsync(DecisionRequest request, GatewayPrincipal principal, CancellationToken ct = default) =>
@@ -42,6 +44,7 @@ public sealed class DecisionEngine(
         if (enforcementPoint is not null) activity?.SetTag("gateway.pep", enforcementPoint);
 
         var started = Stopwatch.GetTimestamp();
+        using var time = new DecisionTime(_limit, started, ct);
         var decisionId = "dec_" + Guid.CreateVersion7().ToString("N");
         var ctx = new DecisionContext { Request = request, Principal = principal, Now = clock.GetUtcNow() };
         var traces = new List<StageTrace>(_stages.Length);
@@ -56,7 +59,13 @@ public sealed class DecisionEngine(
             {
                 try
                 {
-                    result = await stage.EvaluateAsync(ctx, ct);
+                    result = await DecisionTime.Bounded(stage.EvaluateAsync(ctx, time.Checks), time.Checks);
+                }
+                catch (OperationCanceledException ex) when (time.Failed(ex))
+                {
+                    logger.LogError(ex, "Decision {DecisionId} ran out of time in stage {Stage}", decisionId, stage.Name);
+                    stageSpan?.SetStatus(ActivityStatusCode.Error, "timeout");
+                    result = StageResult.Deny("ENGINE.TIMEOUT", $"The check {stage.Name} didn't finish in time; failing closed.", stage.Name);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -106,8 +115,8 @@ public sealed class DecisionEngine(
         {
             string? approvalId = null;
             if (shadow is null)
-                (outcome, reasons, approvalId) = await ApplyApprovalAsync(ctx, decisionId, outcome, reasons, ct);
-            if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations && !await RecordRunAsync(ctx, decisionId, ct) && shadow is null)
+                (outcome, reasons, approvalId) = await ApplyApprovalAsync(ctx, decisionId, outcome, reasons, time);
+            if (outcome is DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations && !await RecordRunAsync(ctx, decisionId, time) && shadow is null)
             {
                 outcome = DecisionOutcome.Deny;
                 reasons = [new Reason("RUN.LEDGER_UNAVAILABLE", "The run ledger is unavailable, so what this call gives the agent could not be recorded; failing closed.")];
@@ -132,7 +141,7 @@ public sealed class DecisionEngine(
                 RetryAfterSeconds = RetryAfter(ctx, outcome, reasons)
             };
 
-            decided = await AuditAsync(response, ctx, enforcementPoint, ct);
+            decided = await AuditAsync(response, ctx, enforcementPoint, time);
         }
         finally
         {
@@ -140,11 +149,12 @@ public sealed class DecisionEngine(
             if (ctx.SpentGrant is { } spent && decided?.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
                 await _releases!.ReleaseAsync(spent, decisionId);
         }
-        if (risk is not null) await risk.ObserveAsync(ctx, decided, ct);
+        try { if (risk is not null) await DecisionTime.Bounded(risk.ObserveAsync(ctx, decided, time.After), time.After); }
+        catch (OperationCanceledException ex) when (time.Failed(ex)) { logger.LogWarning("Decision {DecisionId} was not counted in time", decisionId); }
         if (ctx.BudgetRefund is { } refund && decided.Decision is not (DecisionOutcome.Permit or DecisionOutcome.PermitWithObligations))
         {
-            try { await refund(ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            try { await DecisionTime.Bounded(refund(time.After), time.After); }
+            catch (Exception ex) when (time.Failed(ex))
             {
                 // Errs towards the caller's limits running out a little early, never towards extra calls.
                 logger.LogWarning(ex, "Could not give back the budget charged for {DecisionId}", decisionId);
@@ -164,20 +174,20 @@ public sealed class DecisionEngine(
     /// A call that still needs approval opens a request (or finds the open one for the same call) so a person can decide.
     /// </summary>
     private async Task<(DecisionOutcome, IReadOnlyList<Reason>, string?)> ApplyApprovalAsync(
-        DecisionContext ctx, string decisionId, DecisionOutcome outcome, IReadOnlyList<Reason> reasons, CancellationToken ct)
+        DecisionContext ctx, string decisionId, DecisionOutcome outcome, IReadOnlyList<Reason> reasons, DecisionTime time)
     {
         if (ctx.Approval is { } grant && outcome == DecisionOutcome.Permit)
         {
             try
             {
                 ctx.SpentGrant = grant;   // before the answer: a call that fails may have spent it
-                if (!await approvals!.RedeemAsync(grant, decisionId, ct))
+                if (!await approvals!.RedeemAsync(grant, decisionId, time.Checks).WaitAsync(time.Checks))
                 {
                     ctx.SpentGrant = null;
                     return (DecisionOutcome.Deny, [new Reason("APPROVAL.GRANT_USED", $"Approval {grant.ApprovalId} was already used, or is no longer valid.", "ApprovalCheck")], null);
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            catch (Exception ex) when (time.Failed(ex))
             {
                 logger.LogError(ex, "Could not redeem approval {ApprovalId}", grant.ApprovalId);
                 return (DecisionOutcome.Deny, [new Reason("APPROVAL.UNAVAILABLE", "The approval service is unavailable; failing closed.", "ApprovalCheck")], null);
@@ -188,14 +198,14 @@ public sealed class DecisionEngine(
         }
 
         if (outcome == DecisionOutcome.RequireStepUp && ctx.Request.ConfirmOnDevice)
-            return await RequestConfirmationAsync(ctx, decisionId, reasons, ct);
+            return await RequestConfirmationAsync(ctx, decisionId, reasons, time);
         if (outcome != DecisionOutcome.RequireApproval || approvals is null || ctx.Tool is null || ctx.Agent is null) return (outcome, reasons, null);
         try
         {
-            var id = await approvals.RequestAsync(Draft(ctx, decisionId, reasons) with { StepUpMet = ctx.StepUpMet }, ct);
+            var id = await approvals.RequestAsync(Draft(ctx, decisionId, reasons) with { StepUpMet = ctx.StepUpMet }, time.Checks).WaitAsync(time.Checks);
             return (outcome, [.. reasons, new Reason("APPROVAL.REQUESTED", $"Approval request {id} is waiting for an approver.", "ApprovalCheck")], id);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (time.Failed(ex))
         {
             // Still not forwarded (RequireApproval is never executed); the agent just can't resume this time.
             logger.LogError(ex, "Could not open an approval request for {DecisionId}", decisionId);
@@ -209,7 +219,7 @@ public sealed class DecisionEngine(
     /// with the confirmation grant. Only for a user the agent acts for: an autonomous agent has nobody to ask.
     /// </summary>
     private async Task<(DecisionOutcome, IReadOnlyList<Reason>, string?)> RequestConfirmationAsync(
-        DecisionContext ctx, string decisionId, IReadOnlyList<Reason> reasons, CancellationToken ct)
+        DecisionContext ctx, string decisionId, IReadOnlyList<Reason> reasons, DecisionTime time)
     {
         const DecisionOutcome outcome = DecisionOutcome.RequireStepUp;
         if (approvals is null || ctx.Tool is null || ctx.Agent is null || !ctx.Principal.IsDelegated) return (outcome, reasons, null);
@@ -219,11 +229,11 @@ public sealed class DecisionEngine(
             {
                 Kind = ApprovalKind.Confirmation,
                 Policy = new ApprovalPolicy { Approvers = [ctx.Principal.Subject] }
-            }, ct);
+            }, time.Checks).WaitAsync(time.Checks);
             return (outcome, [.. reasons, new Reason("STEPUP.CONFIRMATION_REQUESTED",
                 $"Confirmation {id} was sent to the user's device; retry with its grant once they confirm.", "ApprovalCheck")], id);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (time.Failed(ex))
         {
             logger.LogError(ex, "Could not send a confirmation to the user's device for {DecisionId}", decisionId);
             return (outcome, [.. reasons, new Reason("STEPUP.CONFIRMATION_UNAVAILABLE",
@@ -293,7 +303,7 @@ public sealed class DecisionEngine(
     /// gateway), so the run ledger records it now: a tool whose results are untrusted taints the run, and confidential
     /// or restricted data raises the run's classification. False when the ledger could not record it.
     /// </summary>
-    private async ValueTask<bool> RecordRunAsync(DecisionContext ctx, string decisionId, CancellationToken ct)
+    private async ValueTask<bool> RecordRunAsync(DecisionContext ctx, string decisionId, DecisionTime time)
     {
         if (ledger is null || ctx.Tool is not { } tool) return true;
         var seen = ctx.Run?.MaxClassification;
@@ -304,13 +314,13 @@ public sealed class DecisionEngine(
         {
             if (taint)
             {
-                await ledger.MarkTaintedAsync(ctx.RunKey, tool.Id, ct);
+                await DecisionTime.Bounded(ledger.MarkTaintedAsync(ctx.RunKey, tool.Id, time.Checks), time.Checks);
                 metrics?.RunTainted("untrusted", tool.Id);
             }
-            if (raise is { } level) await ledger.RaiseClassificationAsync(ctx.RunKey, level, ct);
+            if (raise is { } level) await DecisionTime.Bounded(ledger.RaiseClassificationAsync(ctx.RunKey, level, time.Checks), time.Checks);
             return true;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (time.Failed(ex))
         {
             logger.LogError(ex, "Could not record {Tool} in the run ledger for {DecisionId}", tool.Id, decisionId);
             return false;
@@ -363,7 +373,7 @@ public sealed class DecisionEngine(
         }
     }
 
-    private async Task<DecisionResponse> AuditAsync(DecisionResponse response, DecisionContext ctx, string? enforcementPoint, CancellationToken ct)
+    private async Task<DecisionResponse> AuditAsync(DecisionResponse response, DecisionContext ctx, string? enforcementPoint, DecisionTime time)
     {
         var record = new AuditRecord
         {
@@ -401,10 +411,10 @@ public sealed class DecisionEngine(
         };
         try
         {
-            await audit.AppendAsync(record, ct);
+            await DecisionTime.Bounded(audit.AppendAsync(record, time.Audit), time.Audit);
             return Timed(response, "pass");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (time.Failed(ex))
         {
             // Audit must not be lossy for risky tools: no audit, no permit.
             var risky = ctx.Tool is null || ctx.Tool.RiskTier >= 2;

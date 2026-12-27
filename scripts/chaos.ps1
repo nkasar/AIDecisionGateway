@@ -16,6 +16,7 @@
                                                            relationship checks fail closed (FGA.UNAVAILABLE); audit
                                                            failures alone fail closed from tier 2 (AUDIT.UNAVAILABLE);
                                                            the audit records of the outage are written afterwards
+    OpenFGA, Redis or PostgreSQL frozen (paused)           as when it is stopped, and every answer within the time limit
     the registry service                                   every service keeps its last snapshot; nothing changes
     the approval service                                   calls that need a person aren't run (APPROVAL.UNAVAILABLE);
                                                            the rest carry on
@@ -155,18 +156,21 @@ function Invoke-Docker([string[]]$Arguments) {
 function Get-Containers([string]$Service) { @((Invoke-Docker ($compose + @("ps", "-q", $Service))) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
 function Stop-One([string]$Id) { Invoke-Docker @("stop", "-t", "5", $Id) | Out-Null; $script:Stopped.Add($Id) }
 function Start-One([string]$Id) { Invoke-Docker @("start", $Id) | Out-Null; $script:Stopped.Remove($Id) | Out-Null }
+# Frozen: it keeps its connections and takes new ones, but answers nothing.
+function Freeze-One([string]$Id) { Invoke-Docker @("pause", $Id) | Out-Null; $script:Stopped.Add($Id) }
+function Unfreeze-One([string]$Id) { Invoke-Docker @("unpause", $Id) | Out-Null; $script:Stopped.Remove($Id) | Out-Null }
 # Stops a service's containers (or the first one only), runs the checks, and always starts them again.
-function With-Outage([string]$Name, [string]$Service, [scriptblock]$During, [scriptblock]$Recovered, [switch]$OneReplica) {
+function With-Outage([string]$Name, [string]$Service, [scriptblock]$During, [scriptblock]$Recovered, [switch]$OneReplica, [switch]$Frozen) {
     if ($Only.Count -gt 0 -and $Only -notcontains $Service) { return }
     Write-Host "Outage: $Name" -ForegroundColor Cyan
     $ids = Get-Containers $Service
     if ($OneReplica) { $ids = @($ids[0]) }
     if ($ids.Count -eq 0) { Add-Check "$Name`: service is running" "no container" "running"; return }
     try {
-        foreach ($id in $ids) { Stop-One $id }
+        foreach ($id in $ids) { if ($Frozen) { Freeze-One $id } else { Stop-One $id } }
         & $During
     } finally {
-        foreach ($id in $ids) { Start-One $id }
+        foreach ($id in $ids) { if ($Frozen) { Unfreeze-One $id } else { Start-One $id } }
     }
     Add-Check "$Name`: recovered after restart" $(if (Wait-For $Recovered 120) { "yes" } else { "no" }) "yes"
 }
@@ -261,6 +265,25 @@ if ($Only.Count -eq 0 -or $Only -contains "postgres") {
     Add-Check "postgres back: the refusal during the outage is in the audit" $(if ($found) { "yes" } else { "no" }) "yes"
     Add-Check "postgres back: the audit chain is intact" "$((Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers $auditor).valid)" "True"
 }
+
+# The same services frozen instead of stopped: the answers are the same, and none takes longer than a decision may (9 s,
+# plus up to 1 s for the caller's proof before it starts).
+function Get-Timed([string]$Name, [scriptblock]$Call, [string]$Want) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $got = & $Call
+    $took = $sw.Elapsed.TotalSeconds
+    Add-Check $Name $(if ($took -le 11) { $got } else { "$got after $([Math]::Round($took, 1)) s" }) $Want
+}
+With-Outage "frozen OpenFGA" "openfga" -Frozen -During {
+    Get-Timed "openfga frozen: tickets.create (tier 2) fails closed in time" { Get-Decision $bob "tickets.create" (Ticket) } "Deny FGA.UNAVAILABLE"
+} -Recovered $healthy
+With-Outage "frozen Redis" "redis" -Frozen -During {
+    Get-Timed "redis frozen: kb.search (tier 0) carries on in time" { Get-Decision $bob "kb.search" (Kb) } "Permit"
+    Get-Timed "redis frozen: tickets.create (tier 2) fails closed in time" { Get-Decision $bob "tickets.create" (Ticket) } "Deny CONSENT.REVOCATIONS_UNAVAILABLE"
+} -Recovered $healthy
+With-Outage "frozen PostgreSQL" "postgres" -Frozen -During {
+    Get-Timed "postgres frozen: tickets.create (tier 2) fails closed in time" { Get-Decision $bob "tickets.create" (Ticket) } "Deny FGA.UNAVAILABLE"
+} -Recovered $healthy
 
 With-Outage "the registry service" "registry" -During {
     Add-Check "registry down: kb.search (last snapshot)" (Get-Decision $bob "kb.search" (Kb)) "Permit"

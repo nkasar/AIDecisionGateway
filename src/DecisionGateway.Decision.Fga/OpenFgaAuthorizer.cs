@@ -23,6 +23,9 @@ public sealed class OpenFgaOptions
     public string? StoreId { get; set; }
     public string? AuthorizationModelId { get; set; }
 
+    /// <summary>Longest one batch of checks may take, retries included. After it, the checks fail as when OpenFGA is down.</summary>
+    public double TimeoutSeconds { get; set; } = 3;
+
     /// <summary>How long cacheable (tier 0-1) check results are kept, in each replica's memory.</summary>
     public int CacheSeconds { get; set; } = 30;
 
@@ -83,11 +86,12 @@ public sealed class FgaState
 public sealed record FgaStore(string StoreId, string ModelId);
 
 /// <summary>Runs all checks for one decision as a single OpenFGA BatchCheck call.</summary>
-public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILogger<OpenFgaAuthorizer> logger, string tenant = Tenancy.Default) : IFgaAuthorizer
+public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILogger<OpenFgaAuthorizer> logger,
+    string tenant = Tenancy.Default, Microsoft.Extensions.Options.IOptions<OpenFgaOptions>? settings = null) : IFgaAuthorizer
 {
     public string Tenant => tenant;
 
-    public IFgaAuthorizer ForTenant(string other) => other == tenant ? this : new OpenFgaAuthorizer(client, state, logger, other);
+    public IFgaAuthorizer ForTenant(string other) => other == tenant ? this : new OpenFgaAuthorizer(client, state, logger, other, settings);
 
     public async Task<IReadOnlyList<FgaCheckResult>> CheckAsync(
         IReadOnlyList<FgaCheck> checks, FgaConsistency consistency, CancellationToken ct = default)
@@ -121,7 +125,9 @@ public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILog
 
         try
         {
-            var response = await client.BatchCheck(request, options, ct);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds((settings?.Value ?? new()).TimeoutSeconds));
+            var response = await client.BatchCheck(request, options, limit.Token).WaitAsync(limit.Token);
             var byId = response.Result.ToDictionary(r => r.CorrelationId);
             return checks.Select((c, i) =>
             {
@@ -131,7 +137,7 @@ public sealed class OpenFgaAuthorizer(OpenFgaClient client, FgaState state, ILog
                     : new FgaCheckResult(c, r.Allowed);
             }).ToList();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             logger.LogError(ex, "OpenFGA BatchCheck failed");
             return checks.Select(c => new FgaCheckResult(c, false, ex.GetType().Name)).ToList();

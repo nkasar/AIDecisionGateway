@@ -24,6 +24,8 @@ public sealed class AuditBacklogOptions
 /// </summary>
 public sealed class AuditBacklog : BackgroundService
 {
+    /// <summary>Added to the decision's id when its first record, a permit, was stored although the call was refused.</summary>
+    internal const string RefusedSuffix = "_refused";
     private const int Together = 16;   // written at once; also the most database connections this takes
     private static readonly TimeSpan FirstPause = TimeSpan.FromSeconds(1), LongestPause = TimeSpan.FromSeconds(15), WriteLimit = TimeSpan.FromSeconds(30);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -116,7 +118,14 @@ public sealed class AuditBacklog : BackgroundService
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(WriteLimit);
             // The write that "failed" may have been committed with its answer lost: never store a decision twice.
-            if (await _audit.GetAsync(record.DecisionId, limit.Token) is null) await _audit.AppendAsync(record, limit.Token);
+            var stored = await _audit.GetAsync(record.DecisionId, limit.Token);
+            // Stored as a permit that nobody got, because no answer came in time: say what was decided in the end.
+            if (stored is not null && stored.Decision != record.Decision)
+            {
+                record = record with { DecisionId = record.DecisionId + RefusedSuffix };
+                stored = await _audit.GetAsync(record.DecisionId, limit.Token);
+            }
+            if (stored is null) await _audit.AppendAsync(record, limit.Token);
         }
         catch (AuditRecordRejectedException ex) { Lost(record, "the audit store refuses it", ex); }
         catch (Exception ex)

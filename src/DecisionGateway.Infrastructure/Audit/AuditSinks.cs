@@ -181,6 +181,12 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
     private Task? _writer;
     private readonly Lock _startGate = new();
 
+    /// <summary>Longest one batch may take. A frozen database (connected, no answers) fails it, as one that is down does.</summary>
+    private static readonly TimeSpan WriteLimit = TimeSpan.FromSeconds(10);
+    /// <summary>Once a batch takes this long, new records fail at once instead of queueing behind it.</summary>
+    private static readonly TimeSpan StuckAfter = TimeSpan.FromSeconds(5);
+    private long _writingSince;   // a timestamp; 0 between batches
+
     /// <summary>Batches committed and records written, for tests and the batch-size metric.</summary>
     public long Batches => Interlocked.Read(ref _batches);
     private long _batches;
@@ -271,6 +277,8 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
     public async ValueTask<AuditRecord> AppendAsync(AuditRecord record, CancellationToken ct = default)
     {
         EnsureWriter();
+        if (Interlocked.Read(ref _writingSince) is var since and not 0 && System.Diagnostics.Stopwatch.GetElapsedTime(since) > StuckAfter)
+            throw new TimeoutException("The audit store doesn't answer.");
         var pending = new Pending(record, new TaskCompletionSource<AuditRecord>(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!_queue.Writer.TryWrite(pending)) throw new InvalidOperationException("The audit store is shutting down.");
         // The caller may stop waiting; the record is still written in order.
@@ -287,7 +295,7 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
             if (batch.Count == 0) continue;
             try
             {
-                var written = await WriteBatchAsync(batch, stopping);
+                var written = await WriteInTimeAsync(batch, stopping);
                 Interlocked.Increment(ref _batches);
                 for (var i = 0; i < batch.Count; i++) batch[i].Done.TrySetResult(written[i]);
             }
@@ -311,21 +319,35 @@ public sealed class PostgresAuditSink(NpgsqlDataSource db, ILogger<PostgresAudit
     /// <summary>After a batch failed over one record: that one fails alone, not the decisions that share its batch.</summary>
     private async Task WriteOneByOneAsync(List<Pending> batch, CancellationToken stopping)
     {
+        Exception? down = null;
         foreach (var p in batch)
         {
+            if (down is not null) { p.Done.TrySetException(down); continue; }
             try
             {
-                var written = await WriteBatchAsync([p], stopping);
+                var written = await WriteInTimeAsync([p], stopping);
                 Interlocked.Increment(ref _batches);
                 p.Done.TrySetResult(written[0]);
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Audit record {DecisionId} failed", p.Record.DecisionId);
+                if (ex is not PostgresException one || !IsAboutOneRecord(one)) down = ex;   // the store itself: the rest would fail too
                 p.Done.TrySetException(ex is PostgresException pg && pg.SqlState.StartsWith("22", StringComparison.Ordinal)
                     ? new AuditRecordRejectedException($"The audit store can't store record {p.Record.DecisionId}.", ex) : ex);
             }
         }
+    }
+
+    private async Task<AuditRecord[]> WriteInTimeAsync(List<Pending> batch, CancellationToken stopping)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        limit.CancelAfter(WriteLimit);
+        Interlocked.Exchange(ref _writingSince, System.Diagnostics.Stopwatch.GetTimestamp());
+        // Its own list, and not waited for much longer than the limit: cancelling asks the frozen database too.
+        try { return await WriteBatchAsync([.. batch], limit.Token).WaitAsync(WriteLimit + TimeSpan.FromSeconds(2), CancellationToken.None); }
+        catch (OperationCanceledException ex) when (!stopping.IsCancellationRequested) { throw new TimeoutException("The audit store doesn't answer.", ex); }
+        finally { Interlocked.Exchange(ref _writingSince, 0); }
     }
 
     private async Task<AuditRecord[]> WriteBatchAsync(List<Pending> batch, CancellationToken ct)

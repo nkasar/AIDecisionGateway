@@ -87,6 +87,36 @@ public sealed class PostgresAuditSinkTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_frozen_database_fails_writes_in_time_and_works_again_afterwards()
+    {
+        AuditRecord One(string id) => Record(1, "user:alice", ["agent:invoice-assistant"], "invoices.get", DecisionOutcome.Permit) with { DecisionId = id };
+        await _sink.AppendAsync(One("dec_before"), Ct);
+
+        await _pg.PauseAsync(Ct);   // connections stay open, nothing answers
+        try
+        {
+            var first = _sink.AppendAsync(One("dec_frozen"), Ct).AsTask();
+            await Task.Delay(TimeSpan.FromSeconds(6), Ct);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            await Assert.ThrowsAsync<TimeoutException>(() => _sink.AppendAsync(One("dec_next"), Ct).AsTask());
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1), $"a record behind a stuck batch waited {clock.Elapsed}");
+            await Assert.ThrowsAnyAsync<Exception>(() => first.WaitAsync(TimeSpan.FromSeconds(12), Ct));
+            Assert.True(first.IsFaulted, "the stuck batch never failed");
+        }
+        finally { await _pg.UnpauseAsync(CancellationToken.None); }
+
+        AuditRecord? after = null;
+        for (var i = 0; i < 20 && after is null; i++)
+        {
+            try { after = await _sink.AppendAsync(One($"dec_after{i}"), Ct); }
+            catch (Exception ex) when (ex is TimeoutException or NpgsqlException) { await Task.Delay(500, Ct); }
+        }
+        Assert.NotNull(after);
+        var verified = await _sink.VerifyAsync(Ct);
+        Assert.True(verified.Valid, verified.Message);
+    }
+
+    [Fact]
     public async Task Tenants_get_their_own_chains_after_the_shared_one_from_before()
     {
         // Two records from before P3.9: one chain across tenants, no tenant_seq.

@@ -48,6 +48,7 @@ public static class ServiceCollectionExtensions
                 var options = StackExchange.Redis.ConfigurationOptions.Parse(connection);
                 options.AbortOnConnectFail = false;   // start without Redis: proofs are checked on this node until it is back
                 options.BacklogPolicy = StackExchange.Redis.BacklogPolicy.FailFast;   // and don't hold requests while it is down
+                if (!connection.Contains("asyncTimeout", StringComparison.OrdinalIgnoreCase)) options.AsyncTimeout = 1000;   // or frozen
                 return new RedisDpopReplayCache(StackExchange.Redis.ConnectionMultiplexer.Connect(options),
                     sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RedisDpopReplayCache>>());
             });

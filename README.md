@@ -854,11 +854,20 @@ What the replicas share:
 | The injection classifier | carry on (noted) | denied: `GUARDRAIL.UNAVAILABLE` |
 | PostgreSQL (OpenFGA's datastore in durable mode) | `FGA.UNAVAILABLE`; the refusals' audit records are written once it is back | `FGA.UNAVAILABLE`, likewise |
 | The audit store alone | carry on; their audit records wait and are written later | denied: `AUDIT.UNAVAILABLE` (not a chaos check: unit and database tests) |
+| OpenFGA, Redis or PostgreSQL frozen (connected, no answers) | as when it is stopped, in time | as when it is stopped, in time |
 | The registry | carry on with the last snapshot | carry on with the last snapshot |
 | The approval service | carry on | a call that needs a person stays `RequireApproval` (`APPROVAL.UNAVAILABLE`) and isn't run |
 | The policy bundle (a broken file on every replica) | last good bundle | last good bundle |
 
 Run one outage with `-Only redis` (service names, or `policy`).
+
+**A decision takes 9 seconds at most** (`Gateway__Decision__LimitSeconds`), just under the 10 s the proxies wait for one
+answer. The checks share the first 6 s; one that isn't done by then is a refusal, `ENGINE.TIMEOUT`, for every tier and
+also in shadow mode. The rest is for the audit record and for giving back what the call was charged. Within that limit,
+a service that doesn't answer is given up on early and handled as if it were down: OpenFGA after 3 s
+(`Gateway__OpenFga__TimeoutSeconds`), each Redis command after 1 s (`asyncTimeout` in the connection string), one batch
+of audit records after 10 s, with new records failing at once after 5 s. The other questions agents and proxies ask the
+decision service (output checks, filters, delegations, visible tools) get `503` after the same 9 s.
 
 **When an audit record can't be stored,** a tier 2+ call is denied (no audit, no permit). What goes ahead anyway (tier 0-1
 calls, refusals, engaging a kill switch, consent changes) keeps its record in the decision service's memory, and the
@@ -877,6 +886,7 @@ including key rotation, is [docs/runbooks/disaster-recovery.md](docs/runbooks/di
 | Setting (env var form) | Values | Default |
 |---|---|---|
 | `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` (`Postgres` in compose) |
+| `Gateway__Decision__LimitSeconds` | Longest one decision may take, 1 to 60 s; keep it under the proxies' 10 s | `9` |
 | `Gateway__Audit__Backlog__MaxRecords` | Audit records each process keeps while the store is down; `0` denies tier 0-1 calls as well, as no record can be kept | `10000` |
 | `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`; with `Gateway__Audit__Provider=Postgres` also kept in PostgreSQL, without it a Redis crash can lose switches) | `InMemory` |
 | `Gateway__Budget__Provider` | `InMemory` (single node) · `Redis` (shared counters, needs `ConnectionStrings__redis`) | `InMemory` |

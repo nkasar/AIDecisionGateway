@@ -41,6 +41,13 @@ if (policySection.GetValue<bool>("Enabled"))
 builder.Services.AddGatewayApprovals(builder.Configuration);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
+// The engine limits its own decisions (and says why it refused); the other questions agents and proxies ask get the same
+// limit here. 503: whoever asked refuses, as when this service is down.
+builder.Services.AddRequestTimeouts(o => o.AddPolicy("decision", new Microsoft.AspNetCore.Http.Timeouts.RequestTimeoutPolicy
+{
+    Timeout = TimeSpan.FromSeconds(builder.Configuration.GetValue("Gateway:Decision:LimitSeconds", new DecisionLimitOptions().LimitSeconds)),
+    TimeoutStatusCode = StatusCodes.Status503ServiceUnavailable
+}));
 
 // ---- Authentication: access tokens from the Gateway STS ----
 var auth = builder.Configuration.GetSection("Gateway:Auth");
@@ -115,6 +122,7 @@ if (app.Services.GetRequiredService<IRegistryChangeFeed>().Revision == "file")
 
 app.UseExceptionHandler();
 app.UseCors();
+app.UseRequestTimeouts();
 app.UseAuthentication();
 app.UseAuthorization();
 if (app.Environment.IsDevelopment()) app.MapOpenApi();
@@ -144,7 +152,7 @@ app.MapPost("/v1/decisions/{id}/output", async (string id, OutputCheckRequest re
     return outcome.Response is { } response
         ? Results.Ok(response)
         : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
-}).RequireAuthorization("agent").WithName("CheckOutput");
+}).RequireAuthorization("agent").WithRequestTimeout("decision").WithName("CheckOutput");
 
 // P3.3: the agent reports untrusted content it read outside the gateway (a web page it fetched itself). Taints its run;
 // nothing clears it.
@@ -155,7 +163,7 @@ app.MapPost("/v1/runs/taint", async (RunTaintRequest request, HttpContext http,
     return outcome.State is { } state
         ? Results.Ok(new { tainted = state.Tainted, sources = state.Sources })
         : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
-}).RequireAuthorization("agent").WithName("ReportRunTaint");
+}).RequireAuthorization("agent").WithRequestTimeout("decision").WithName("ReportRunTaint");
 
 // RAG filtering (P3.8): of up to 500 objects (document ids from a vector search), the ones the user and every agent in
 // the chain may see, through one batch of relationship checks; audited as one decision (kind filter).
@@ -168,7 +176,7 @@ app.MapPost("/v1/filter", async (DecisionGateway.Decision.Engine.FilterRequest r
     return outcome.Response is { } response
         ? Results.Ok(response)
         : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
-}).RequireAuthorization("agent").WithName("Filter");
+}).RequireAuthorization("agent").WithRequestTimeout("decision").WithName("Filter");
 
 // A2A (P3.5): may the calling agent ask another to act for it? Only the A2A proxy asks (X-Pep-Authorization), with the
 // caller's token; audited as one decision (kind delegation), whose id the token for the asked agent carries.
@@ -183,7 +191,7 @@ app.MapPost("/v1/a2a/decisions", async (DecisionGateway.Decision.Engine.A2aDecis
     return outcome.Response is { } response
         ? Results.Ok(response)
         : Results.Json(new { error = outcome.Error, error_description = outcome.Message }, statusCode: outcome.Status);
-}).RequireAuthorization("agent").WithName("DecideDelegation");
+}).RequireAuthorization("agent").WithRequestTimeout("decision").WithName("DecideDelegation");
 
 // Several tool calls planned by one agent turn, decided together (results in request order).
 app.MapPost("/v1/decisions:batch", async (BatchDecisionRequest batch, HttpContext http, IDecisionEngine engine, CancellationToken ct) =>
@@ -203,7 +211,7 @@ app.MapGet("/v1/tools/visible", async (HttpContext http, ToolVisibility visibili
     var (pepOk, _) = await PepAuth.ResolveAsync(http);
     if (!pepOk) return PepAuth.Rejected();
     return Results.Ok(new { tools = await visibility.VisibleToolsAsync(PrincipalFactory.FromClaims(http.User)!, ct) });
-}).RequireAuthorization("agent").WithName("VisibleTools");
+}).RequireAuthorization("agent").WithRequestTimeout("decision").WithName("VisibleTools");
 
 // An agent asking about an approval request it caused (and, once approved, collecting the signed grant). Only the
 // same user and agent see it; the approval service is never called by agents directly.
@@ -214,7 +222,7 @@ app.MapGet("/v1/approvals/{id}", async (string id, HttpContext http, IServicePro
     var principal = PrincipalFactory.FromClaims(http.User)!;
     var view = await approvals.GetForRequesterAsync(id, principal.TenantId, principal.Subject, GatewayPrincipal.IdOf(principal.PrimaryAgent!), ct);
     return view is null ? Results.NotFound() : Results.Ok(view);
-}).RequireAuthorization("agent").WithName("ApprovalStatus");
+}).RequireAuthorization("agent").WithRequestTimeout("decision").WithName("ApprovalStatus");
 
 app.MapGet("/v1/whoami", (ClaimsPrincipal user) => Results.Ok(PrincipalFactory.FromClaims(user)))
     .RequireAuthorization();

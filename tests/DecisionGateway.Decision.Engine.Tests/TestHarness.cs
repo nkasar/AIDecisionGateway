@@ -15,6 +15,9 @@ public sealed class FakeFga : IFgaAuthorizer
 {
     public HashSet<string> Deny { get; } = [];
     public bool Fail { get; set; }
+
+    /// <summary>Never answer, not even when cancelled.</summary>
+    public bool Frozen { get; set; }
     public List<FgaCheck> Received { get; } = [];
     public int Calls { get; private set; }
 
@@ -25,6 +28,7 @@ public sealed class FakeFga : IFgaAuthorizer
             Calls++;
             Received.AddRange(checks);
         }
+        if (Frozen) return new TaskCompletionSource<IReadOnlyList<FgaCheckResult>>().Task;
         return Task.FromResult<IReadOnlyList<FgaCheckResult>>(checks
             .Select(c => Fail ? new FgaCheckResult(c, false, "boom") : new FgaCheckResult(c, !Deny.Contains(c.ToString())))
             .ToList());
@@ -60,6 +64,9 @@ public sealed class TestHarness
     public AuditBacklog? Backlog { get; init; } = new(new FailingAudit(), Microsoft.Extensions.Options.Options.Create(new AuditBacklogOptions()), NullLogger<AuditBacklog>.Instance);
     public IRegistry Registry { get; init; } = LoadRegistry();
     public DecisionMetrics? Metrics { get; init; }
+
+    /// <summary>The time limit of a decision. Long by default, so a busy machine doesn't fail other tests.</summary>
+    public double LimitSeconds { get; init; } = 60;
     public IApprovalGateway? Approvals { get; init; }
     public IBudgetStore Budgets { get; init; } = new InMemoryBudgetStore();
     public TimeProvider Clock { get; init; } = TimeProvider.System;
@@ -149,7 +156,8 @@ public sealed class TestHarness
             new ApprovalStage(Approvals)
         ],
         Audit, Clock, NullLogger<DecisionEngine>.Instance, Metrics, Approvals,
-        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })), Ledger, Monitor, Backlog);
+        new ConsentLinks(Microsoft.Extensions.Options.Options.Create(new ConsentOptions { PortalUrl = ConsentPortal })), Ledger, Monitor, Backlog,
+        Microsoft.Extensions.Options.Options.Create(new DecisionLimitOptions { LimitSeconds = LimitSeconds }));
 
     /// <summary>The real manifests from /policies, so tests cover what ships.</summary>
     public static IRegistry LoadRegistry(Func<AgentDescriptor, AgentDescriptor>? agent = null, Func<ToolDescriptor, ToolDescriptor>? tool = null)
