@@ -98,4 +98,22 @@ public sealed class LoadBalancerTests : IAsyncLifetime
             Assert.Equal(5, await ReceivedAsync(path));
         }
     }
+
+    [Fact]
+    public async Task With_a_replica_frozen_every_decision_is_answered_in_the_time_the_proxies_wait()
+    {
+        string[] paths = ["/v1/decisions", "/v1/a2a/decisions", "/v1/tools/visible"];
+        foreach (var path in paths) Assert.Equal(HttpStatusCode.OK, await PostAsync(Pdp, path));
+        await _replicas[0].PauseAsync(Ct);   // takes connections, answers nothing
+        try
+        {
+            await Task.WhenAll(Enumerable.Range(0, 12).Select(async i =>
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.Equal(HttpStatusCode.OK, await PostAsync(Pdp, paths[i % paths.Length]));
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(9), $"{paths[i % paths.Length]} took {clock.Elapsed}");
+            }));
+        }
+        finally { await _replicas[0].UnpauseAsync(CancellationToken.None); }
+    }
 }

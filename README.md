@@ -173,7 +173,7 @@ agent ──Bearer gateway token──▶ proxy :5300 /tools/invoices/INV-42
 | RequireApproval | 202, not executed; resuming with a grant works over MCP only (see [Human approval](#human-approval-mcp-tools)) |
 | RequireStepUp | 401 `insufficient_user_authentication`, with `WWW-Authenticate: Bearer error="insufficient_user_authentication", acr_values="mfa", max_age=600` (RFC 9470) |
 | side-effecting tool without `Idempotency-Key` | 428 |
-| gateway unreachable | 503 (fail closed) |
+| gateway unreachable, or no answer from it in 30 s | 503 `gateway_unavailable` (fail closed); safe to try again |
 
 Routes come from the `http` binding in each tool manifest (`policies/manifests/tools.json`); tools without one (payments, email) are not reachable through the HTTP proxy. Route values and top-level JSON body fields become decision arguments; a body field that repeats a path value is refused. Tool APIs use `DecisionGateway.Sdk.AspNetCore` (`AddGatewayToolAuthentication` + `RequireGatewayTool()`) and read the caller with `HttpContext.Caller()`.
 
@@ -849,6 +849,8 @@ What the replicas share:
 | Stopped | Tier 0-1 calls | Tier 2+ calls |
 |---|---|---|
 | One replica of the decision service, HTTP proxy or MCP proxy | carry on | carry on |
+| One replica of the decision service frozen (connected, no answers) | carry on, some after 6 s | carry on, some after 6 s |
+| The whole decision service | refused: 503 `gateway_unavailable` | refused: 503 `gateway_unavailable` |
 | OpenFGA | `FGA.UNAVAILABLE` (an unseen relationship) | `FGA.UNAVAILABLE` |
 | Redis | carry on; what a kill switch stops stays stopped, also after a decision service restart and if Redis comes back empty | denied: `CONSENT.REVOCATIONS_UNAVAILABLE` (revoked tokens can't be checked) |
 | The injection classifier | carry on (noted) | denied: `GUARDRAIL.UNAVAILABLE` |
@@ -863,11 +865,16 @@ Run one outage with `-Only redis` (service names, or `policy`).
 
 **A decision takes 9 seconds at most** (`Gateway__Decision__LimitSeconds`), just under the 10 s the proxies wait for one
 answer. The checks share the first 6 s; one that isn't done by then is a refusal, `ENGINE.TIMEOUT`, for every tier and
-also in shadow mode. The rest is for the audit record and for giving back what the call was charged. Within that limit,
+also in shadow mode. Storing the audit record gets 2 s, and the rest is for giving back what the call was charged. Within that limit,
 a service that doesn't answer is given up on early and handled as if it were down: OpenFGA after 3 s
 (`Gateway__OpenFga__TimeoutSeconds`), each Redis command after 1 s (`asyncTimeout` in the connection string), one batch
 of audit records after 10 s, with new records failing at once after 5 s. The other questions agents and proxies ask the
 decision service (output checks, filters, delegations, visible tools) get `503` after the same 9 s.
+
+**When the decision service itself doesn't answer,** the call isn't run. The load balancer sends a decision to the other
+replica at once when it can't connect, and after 6 s when the connection stays silent (a frozen replica). If neither
+answers, the proxies try again for up to 30 s and then answer `503` (HTTP, A2A) or `gateway_unavailable` (MCP). They
+count failures per service: one that keeps failing isn't called for a few seconds, and the others aren't affected.
 
 **When an audit record can't be stored,** a tier 2+ call is denied (no audit, no permit). What goes ahead anyway (tier 0-1
 calls, refusals, engaging a kill switch, consent changes) keeps its record in the decision service's memory, and the

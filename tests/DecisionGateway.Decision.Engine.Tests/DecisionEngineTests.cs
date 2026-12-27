@@ -134,7 +134,7 @@ public sealed class DecisionEngineTests
         var h = new TestHarness();
         var external = await h.Engine.DecideAsync(Call("email.send", new { to = "vendor@fabrikam.com", subject = "Remittance" }),
             Delegated("alice", "invoice-assistant", "email.send"), Ct);
-        Assert.Equal(DecisionOutcome.RequireApproval, external.Decision);
+        Assert.True(external.Decision == DecisionOutcome.RequireApproval, $"{external.Decision}: {string.Join(", ", external.Reasons.Select(x => $"{x.Code} {x.Message}"))}");
 
         var internalMail = await h.Engine.DecideAsync(Call("email.send", new { to = "ap@contoso.com", subject = "Remittance" }),
             Delegated("alice", "invoice-assistant", "email.send"), Ct);

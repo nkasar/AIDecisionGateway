@@ -92,6 +92,16 @@ public sealed class DecisionTimeTests
     }
 
     [Fact]
+    public async Task An_audit_store_that_never_answers_costs_two_seconds_not_the_whole_limit()
+    {
+        // The load balancer asks another replica after 6 s, so a decision must be done well before, also after 3 s for OpenFGA.
+        var clock = Stopwatch.StartNew();
+        var r = await new TestHarness { LimitSeconds = 9, Audit = new FrozenAudit() }.Engine.DecideAsync(Pay(10), Payer, Ct);
+        Assert.Equal("AUDIT.UNAVAILABLE", r.Reasons[0].Code);
+        Assert.InRange(clock.Elapsed.TotalSeconds, 1.9, 4);
+    }
+
+    [Fact]
     public async Task An_approval_service_that_never_answers_refuses_the_grant_and_opens_no_request()
     {
         var approvals = new FakeApprovals();

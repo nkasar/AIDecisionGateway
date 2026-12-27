@@ -9,7 +9,12 @@ using Microsoft.Extensions.Options;
 
 namespace DecisionGateway.Enforcement.Core;
 
-public sealed class GatewayUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
+public sealed class GatewayUnavailableException(string message, Exception? inner = null) : Exception(message, inner)
+{
+    /// <summary>The service gave no usable answer: unreachable, too slow, or cut off. Not when the caller itself went away.</summary>
+    internal static bool Covers(Exception ex, CancellationToken caller) =>
+        ex is HttpRequestException or IOException or JsonException || ex is OperationCanceledException && !caller.IsCancellationRequested;
+}
 
 /// <summary>The agent's token was refused by the decision service (missing, expired, wrong audience).</summary>
 public sealed class AgentUnauthorizedException() : Exception("The agent token was not accepted by the decision service.");
@@ -21,14 +26,18 @@ public sealed class PepTokenProvider(IHttpClientFactory httpFactory, IOptions<En
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private (string Token, DateTimeOffset Expires)? _cached;
+    private int _failures;
 
     public async Task<string> GetAsync(CancellationToken ct)
     {
         if (_cached is { } c && c.Expires > clock.GetUtcNow()) return c.Token;
+        var failures = Volatile.Read(ref _failures);
         await _gate.WaitAsync(ct);
         try
         {
             if (_cached is { } again && again.Expires > clock.GetUtcNow()) return again.Token;
+            // The request this call waited for failed: don't make everyone in the queue wait for one more.
+            if (failures != _failures) throw new GatewayUnavailableException("STS unreachable.");
             var o = options.Value;
             var form = new Dictionary<string, string>
             {
@@ -42,7 +51,11 @@ public sealed class PepTokenProvider(IHttpClientFactory httpFactory, IOptions<En
             _cached = (token.access_token, clock.GetUtcNow().AddSeconds(Math.Max(0, token.expires_in - 60)));
             return token.access_token;
         }
-        catch (HttpRequestException ex) { throw new GatewayUnavailableException("STS unreachable.", ex); }
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct))
+        {
+            Interlocked.Increment(ref _failures);
+            throw new GatewayUnavailableException("STS unreachable.", ex);
+        }
         finally { _gate.Release(); }
     }
 }
@@ -67,7 +80,7 @@ public sealed class DecisionClient(HttpClient http, PepTokenProvider pep, IOptio
             if (!resp.IsSuccessStatusCode) throw new GatewayUnavailableException($"Decision service returned {(int)resp.StatusCode}.");
             return (await resp.Content.ReadFromJsonAsync<VisibleTools>(Json, ct))?.tools ?? [];
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct))
         {
             throw new GatewayUnavailableException("Decision service unreachable.", ex);
         }
@@ -96,7 +109,7 @@ public sealed class DecisionClient(HttpClient http, PepTokenProvider pep, IOptio
             return (await resp.Content.ReadFromJsonAsync<DecisionResponse>(Json, ct))
                    ?? throw new GatewayUnavailableException("Empty decision.");
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct))
         {
             logger.LogWarning(ex, "Decision service call failed");
             throw new GatewayUnavailableException("Decision service unreachable.", ex);
@@ -125,7 +138,7 @@ public sealed class OutputCheckClient(HttpClient http, PepTokenProvider pep, IOp
                 throw new GatewayUnavailableException($"Output check returned {(int)resp.StatusCode}: {await resp.Content.ReadAsStringAsync(ct)}");
             return await resp.Content.ReadFromJsonAsync<OutputCheckResponse>(Json, ct) ?? throw new GatewayUnavailableException("Empty output check.");
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct))
         {
             logger.LogWarning(ex, "Output check for {DecisionId} failed", decisionId);
             throw new GatewayUnavailableException("Decision service unreachable for the output check.", ex);
@@ -189,7 +202,7 @@ public sealed class ToolTokenClient(HttpClient http, IOptions<EnforcementOptions
                 throw new GatewayUnavailableException($"STS refused the discovery token ({(int)resp.StatusCode}).");
             return (await resp.Content.ReadFromJsonAsync<TokenResponse>(ct))!.access_token;
         }
-        catch (HttpRequestException ex) { throw new GatewayUnavailableException("STS unreachable.", ex); }
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct)) { throw new GatewayUnavailableException("STS unreachable.", ex); }
     }
 
     public async Task<string> ExchangeAsync(string gatewayToken, string audience, string decisionId, int? ttlSeconds, CancellationToken ct)
@@ -211,7 +224,7 @@ public sealed class ToolTokenClient(HttpClient http, IOptions<EnforcementOptions
                 throw new GatewayUnavailableException($"STS refused the tool token ({(int)resp.StatusCode}).");
             return (await resp.Content.ReadFromJsonAsync<TokenResponse>(ct))!.access_token;
         }
-        catch (HttpRequestException ex) { throw new GatewayUnavailableException("STS unreachable.", ex); }
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct)) { throw new GatewayUnavailableException("STS unreachable.", ex); }
     }
 }
 
@@ -247,7 +260,7 @@ public sealed class A2aClient(HttpClient http, PepTokenProvider pep, IOptions<En
             if (!resp.IsSuccessStatusCode) throw new GatewayUnavailableException($"Decision service returned {(int)resp.StatusCode}.");
             return (await resp.Content.ReadFromJsonAsync<A2aDecision>(Json, ct)) ?? throw new GatewayUnavailableException("Empty decision.");
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct))
         {
             logger.LogWarning(ex, "Decision service call failed");
             throw new GatewayUnavailableException("Decision service unreachable.", ex);
@@ -273,6 +286,6 @@ public sealed class A2aClient(HttpClient http, PepTokenProvider pep, IOptions<En
                 throw new GatewayUnavailableException($"STS refused the A2A token ({(int)resp.StatusCode}).");
             return (await resp.Content.ReadFromJsonAsync<TokenResponse>(ct))!.access_token;
         }
-        catch (HttpRequestException ex) { throw new GatewayUnavailableException("STS unreachable.", ex); }
+        catch (Exception ex) when (GatewayUnavailableException.Covers(ex, ct)) { throw new GatewayUnavailableException("STS unreachable.", ex); }
     }
 }

@@ -215,7 +215,7 @@ public sealed class GatewayTokenProvider
             var scheme = string.Equals(t.TokenType, Dpop.Scheme, StringComparison.OrdinalIgnoreCase) && Key is not null ? Dpop.Scheme : "Bearer";
             return (t.AccessToken, t.ExpiresIn > 0 ? t.ExpiresIn : 300, scheme);
         }
-        catch (HttpRequestException ex) { throw new DecisionGatewayException("The gateway STS is unreachable.", null, ex); }
+        catch (Exception ex) when (ex is not DecisionGatewayException && !ct.IsCancellationRequested) { throw new DecisionGatewayException("The gateway STS is unreachable.", null, ex); }
     }
 
     private static string Trim(string s) => s.Length > 300 ? s[..300] : s;

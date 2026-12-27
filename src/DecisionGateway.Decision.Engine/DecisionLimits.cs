@@ -15,17 +15,17 @@ public sealed class DecisionLimitOptions
 
 /// <summary>
 /// One decision's time. The checks (stages, approval, run ledger) share the first two thirds, storing the audit record
-/// has at least the next two ninths, and what follows the decision (giving back budget, counting errors) the rest. A step
+/// gets two ninths from when it starts (2 s of 9; it normally takes milliseconds), and what follows the decision (giving back budget, counting errors) the rest. A step
 /// that isn't done in time isn't waited for, also when it ignores its token.
 /// </summary>
 internal sealed class DecisionTime(TimeSpan total, long started, CancellationToken caller) : IDisposable
 {
-    private const double ChecksShare = 6 / 9.0, AuditShare = 8 / 9.0;
+    private const double ChecksShare = 6 / 9.0, AuditShare = 2 / 9.0;
     private readonly List<CancellationTokenSource> _sources = new(2);
     private CancellationToken? _checks, _audit, _after;
 
     public CancellationToken Checks => _checks ??= Until(ChecksShare);
-    public CancellationToken Audit => _audit ??= Until(AuditShare);
+    public CancellationToken Audit => _audit ??= Until(Math.Min(1, Stopwatch.GetElapsedTime(started) / total + AuditShare));
     public CancellationToken After => _after ??= Until(1);
 
     /// <summary>The failure came from a service or from this limit, not from a caller that went away.</summary>

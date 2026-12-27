@@ -112,7 +112,8 @@ public sealed class GatewayDecisionClient(HttpClient http, GatewayTokenProvider 
                 return await resp.Content.ReadFromJsonAsync<T>(Json, ct)
                        ?? throw new DecisionGatewayException("The decision service returned an empty answer.");
             }
-            catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException && !ct.IsCancellationRequested)
+            // Whatever the agent's own HTTP setup throws (a resilience handler has its own exceptions), there is no decision.
+            catch (Exception ex) when (ex is not DecisionGatewayException && !ct.IsCancellationRequested)
             {
                 throw new DecisionGatewayException("The decision service is unreachable.", null, ex);
             }

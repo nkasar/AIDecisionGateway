@@ -6,6 +6,8 @@
 .DESCRIPTION
   What each outage should do (tier = the tool's risk tier):
     a decision service, HTTP proxy or MCP proxy replica   the other replica answers; nothing is refused
+    one decision service replica frozen (paused)           the other replica answers after 6 s
+    every decision service replica frozen                  the proxies answer 503
     OpenFGA                                                relationship checks fail closed (FGA.UNAVAILABLE), every tier
     Redis                                                  kill switches hold, also in a restarted replica and when Redis
                                                            comes back without them; revoked tokens and limits fail
@@ -111,8 +113,8 @@ function Get-Decision([string]$Token, [string]$Tool, [hashtable]$Arguments, [str
         return "HTTP $status"
     }
 }
-function Get-ProxyStatus([string]$Token, [string]$Path) {
-    try { return "$([int](Invoke-WebRequest -UseBasicParsing "$Proxy$Path" -Headers (Add-Auth @{} $Token "GET" "$Proxy$Path") -TimeoutSec 30).StatusCode)" }
+function Get-ProxyStatus([string]$Token, [string]$Path, [int]$Seconds = 30) {
+    try { return "$([int](Invoke-WebRequest -UseBasicParsing "$Proxy$Path" -Headers (Add-Auth @{} $Token "GET" "$Proxy$Path") -TimeoutSec $Seconds).StatusCode)" }
     catch { if ($_.Exception.Response) { return "$([int]$_.Exception.Response.StatusCode)" } else { return "unreachable" } }
 }
 function Get-McpStatus([string]$Token) {
@@ -133,6 +135,14 @@ function Get-McpStatus([string]$Token) {
             return "$([int]$resp.StatusCode)"
         }
     }
+}
+# One call, which may take no longer than a decision may (9 s, plus up to 1 s for the caller's proof before it starts).
+function Get-Timed([string]$Name, [scriptblock]$Call, [string]$Want) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $got = & $Call
+    $took = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+    Write-Host "  $Name`: $took s"
+    Add-Check $Name $(if ($took -le 11) { $got } else { "$got after $took s" }) $Want
 }
 # The same call N times: "all <answer>", or the answers that differed.
 function Repeat([int]$Times, [scriptblock]$Call) {
@@ -195,6 +205,15 @@ Add-Check "baseline: MCP tools/list" (Get-McpStatus $bob) "200"
 With-Outage "one decision service replica" "pdp" -OneReplica -During {
     Add-Check "pdp replica down: 20 decisions" (Repeat 20 { Get-Decision $bob "kb.search" (Kb) }) "all Permit"
 } -Recovered { (@(Get-Containers "pdp")).Count -ge 2 -and (Get-Decision $bob "kb.search" (Kb)) -eq "Permit" }
+
+With-Outage "one frozen decision service replica" "pdp" -OneReplica -Frozen -During {
+    # Each call may meet the frozen replica first: it goes to the other one within the time the proxy waits.
+    1..4 | ForEach-Object { Get-Timed "pdp replica frozen: tool call $_ through the proxy" { Get-ProxyStatus $bot "/tools/invoices/INV-42" } "200" }
+} -Recovered { (Repeat 4 { Get-Decision $bob "kb.search" (Kb) }) -eq "all Permit" }
+
+With-Outage "the whole decision service, frozen" "pdp" -Frozen -During {
+    Add-Check "every pdp replica frozen: the proxy says it is unavailable" (Get-ProxyStatus $bot "/tools/invoices/INV-42" 60) "503"
+} -Recovered { (Repeat 4 { Get-Decision $bob "kb.search" (Kb) }) -eq "all Permit" }
 
 With-Outage "one HTTP proxy replica" "proxy" -OneReplica -During {
     # Paced: report-bot's calls count against its limits (a 429 here is the limit, not the outage).
@@ -266,14 +285,7 @@ if ($Only.Count -eq 0 -or $Only -contains "postgres") {
     Add-Check "postgres back: the audit chain is intact" "$((Invoke-RestMethod "$Pdp/v1/audit/verify" -Headers $auditor).valid)" "True"
 }
 
-# The same services frozen instead of stopped: the answers are the same, and none takes longer than a decision may (9 s,
-# plus up to 1 s for the caller's proof before it starts).
-function Get-Timed([string]$Name, [scriptblock]$Call, [string]$Want) {
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $got = & $Call
-    $took = $sw.Elapsed.TotalSeconds
-    Add-Check $Name $(if ($took -le 11) { $got } else { "$got after $([Math]::Round($took, 1)) s" }) $Want
-}
+# The same services frozen instead of stopped: the answers are the same, and in time.
 With-Outage "frozen OpenFGA" "openfga" -Frozen -During {
     Get-Timed "openfga frozen: tickets.create (tier 2) fails closed in time" { Get-Decision $bob "tickets.create" (Ticket) } "Deny FGA.UNAVAILABLE"
 } -Recovered $healthy
