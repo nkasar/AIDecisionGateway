@@ -37,7 +37,8 @@ public sealed class ToolVisibility(IRegistry registry, IKillSwitch killSwitch, I
         {
             if (tool.Status != LifecycleStatus.Approved || chain.Any(a => a.RiskTier < tool.RiskTier)) continue;
             if (!tool.RequiredScopes.All(p.Scopes.Contains)) continue;
-            if (await KillSwitchStage.FindAsync(killSwitch, p, tool.Id, ct) is not null) continue;
+            try { if (await KillSwitchStage.FindAsync(killSwitch, p, tool.Id, ct) is not null) continue; }
+            catch (KillSwitchUnavailableException) { return []; }   // every call would be refused
             candidates.Add(tool);
         }
         if (candidates.Count == 0) return [];

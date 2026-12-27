@@ -18,11 +18,33 @@ public sealed class McpProxyOptions
     /// <summary>How long a fetched upstream catalogue is reused before it is read (and re-verified) again.</summary>
     public int CatalogSeconds { get; set; } = 60;
 
+    /// <summary>How long a tool may take to answer a call. The call isn't sent again: it may have been carried out.</summary>
+    public int CallSeconds { get; set; } = 60;
+
     /// <summary>Public URL of this proxy's MCP endpoint, for RFC 9728 metadata.</summary>
     public string? PublicResource { get; set; }
 
     /// <summary>Issuer identifier of the authorization server agents get tokens from (the Gateway STS).</summary>
     public string AuthorizationServer { get; set; } = "https://sts.decision-gateway.local";
+}
+
+public static class UpstreamClients
+{
+    /// <summary>Reads what a server offers; tried again on failure.</summary>
+    public const string Catalog = "upstream-mcp";
+    /// <summary>Calls tools; sends everything once.</summary>
+    public const string Calls = "upstream-mcp-calls";
+
+    public static IServiceCollection AddUpstreamClients(this IServiceCollection services)
+    {
+        services.AddHttpClient(Catalog);
+        // No retries: a tool that answers slowly, or fails after doing its work, would do it twice. The agent decides
+        // whether to call again. McpProxyOptions.CallSeconds keeps the time.
+#pragma warning disable EXTEXP0001 // RemoveAllResilienceHandlers
+        services.AddHttpClient(Calls, c => c.Timeout = Timeout.InfiniteTimeSpan).RemoveAllResilienceHandlers();
+#pragma warning restore EXTEXP0001
+        return services;
+    }
 }
 
 public enum PinStatus { Verified, Mismatch, Unpinned, Missing, Unreachable }
@@ -52,6 +74,8 @@ public sealed class UpstreamCatalog(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (IReadOnlyDictionary<string, CatalogEntry> Entries, DateTimeOffset At, string Revision)> _snapshots =
         new(StringComparer.Ordinal);
+
+    public TimeSpan CallLimit => TimeSpan.FromSeconds(options.Value.CallSeconds);
 
     public Task<IReadOnlyDictionary<string, CatalogEntry>> GetAsync(CancellationToken ct) => GetAsync(Tenancy.Default, ct);
 
@@ -109,12 +133,16 @@ public sealed class UpstreamCatalog(
 
     private async Task<IList<McpClientTool>> ListAsync(string server, string audience, CancellationToken ct)
     {
-        await using var client = await ConnectAsync(server, await tokens.DiscoveryTokenAsync(audience, ct), null, ct);
+        await using var client = await ConnectAsync(UpstreamClients.Catalog, server, await tokens.DiscoveryTokenAsync(audience, ct), null, ct);
         return await client.ListToolsAsync(cancellationToken: ct);
     }
 
+    /// <summary>A client for one tool call: nothing it sends is sent twice (<see cref="UpstreamClients.Calls"/>).</summary>
+    public Task<McpClient> ConnectForCallAsync(string server, string token, string? idempotencyKey, CancellationToken ct) =>
+        ConnectAsync(UpstreamClients.Calls, server, token, idempotencyKey, ct);
+
     /// <summary>A short-lived client for one upstream server carrying one token (stateless upstreams: one per call).</summary>
-    public async Task<McpClient> ConnectAsync(string server, string token, string? idempotencyKey, CancellationToken ct)
+    private async Task<McpClient> ConnectAsync(string httpClient, string server, string token, string? idempotencyKey, CancellationToken ct)
     {
         var endpoint = options.Value.Servers.GetValueOrDefault(server)
                        ?? throw new InvalidOperationException($"McpProxy:Servers:{server} is not configured.");
@@ -126,7 +154,7 @@ public sealed class UpstreamCatalog(
             Name = server,
             AdditionalHeaders = headers,
             TransportMode = HttpTransportMode.StreamableHttp
-        }, httpFactory.CreateClient("upstream-mcp"), loggers, ownsHttpClient: false);
+        }, httpFactory.CreateClient(httpClient), loggers, ownsHttpClient: false);
         return await McpClient.CreateAsync(transport, loggerFactory: loggers, cancellationToken: ct);
     }
 }

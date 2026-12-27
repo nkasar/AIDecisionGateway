@@ -11,7 +11,7 @@ builder.AddServiceDefaults();
 builder.Services.AddGatewayEnforcement(builder.Configuration);
 builder.Services.Configure<McpProxyOptions>(builder.Configuration.GetSection(McpProxyOptions.Section));
 builder.Services.AddHttpContextAccessor();
-builder.Services.AddHttpClient("upstream-mcp");
+builder.Services.AddUpstreamClients();
 
 // Tools come from the registry (Gateway:Registry: the git manifest, or the registry service live).
 builder.Services.AddGatewayRegistry(builder.Configuration);

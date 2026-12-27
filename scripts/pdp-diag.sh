@@ -152,6 +152,7 @@ case "${1:-}" in
     echo "Commands Redis itself took over 5 ms to run: $(docker exec "$redis" redis-cli slowlog len)"
     echo "Messages from the tools:"
     grep -vE '^(File saved|Starting a counter)|^ *$' "$state/tools.log" 2>/dev/null | cut -c1-250 | awk '++n[$0] <= 4' | tail -80 | sed 's/^/  /'
+    exit 0   # with no messages the grep above finds nothing, which failed the run (52037266508)
     ;;
   *) echo "Usage: DURATION=<seconds> scripts/pdp-diag.sh start | scripts/pdp-diag.sh report" >&2; exit 2 ;;
 esac

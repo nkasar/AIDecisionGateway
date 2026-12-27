@@ -7,7 +7,8 @@
   What each outage should do (tier = the tool's risk tier):
     a decision service, HTTP proxy or MCP proxy replica   the other replica answers; nothing is refused
     OpenFGA                                                relationship checks fail closed (FGA.UNAVAILABLE), every tier
-    Redis                                                  kill switch: last known state; revoked tokens and limits fail
+    Redis                                                  kill switches hold, also in a restarted replica and when Redis
+                                                           comes back without them; revoked tokens and limits fail
                                                            closed from tier 2 (CONSENT.REVOCATIONS_UNAVAILABLE,
                                                            BUDGET.UNAVAILABLE); tier 0-1 calls carry on
     the injection classifier (a guardrail provider)        tier 0-1 calls carry on; tier 2+ fail closed (GUARDRAIL.UNAVAILABLE)
@@ -208,10 +209,38 @@ With-Outage "OpenFGA" "openfga" -During {
         Where-Object { $_ -notmatch '^(Permit|Deny)' -or $_ -like "*FGA.UNAVAILABLE" }).Count -eq 0
 }
 
+# report-bot is stopped before the outage. Redis then loses its copy, as after a crash; PostgreSQL still has it.
+$admin = @{ Authorization = "Bearer $((Invoke-RestMethod -Method Post "$Sts/connect/token" -ContentType "application/x-www-form-urlencoded" `
+    -Body @{ grant_type = "client_credentials"; client_id = "gateway-admin"; client_secret = "dev-only-gateway-admin-secret" }).access_token)" }
+$switchTested = $Only.Count -eq 0 -or $Only -contains "redis"
+function Get-Stopped { Get-Decision $bot "invoices.get" @{ invoiceId = "INV-42" } }
+try {
+if ($switchTested) {
+    Invoke-RestMethod -Method Post "$Pdp/v1/killswitch" -Headers $admin -ContentType "application/json" `
+        -Body (@{ scope = "Agent"; target = "report-bot"; reason = "chaos check" } | ConvertTo-Json) | Out-Null
+    Add-Check "baseline: a kill switch stops report-bot" (Repeat 2 { Get-Stopped }) "all Deny KILLSWITCH.AGENT"
+}
 With-Outage "Redis" "redis" -During {
+    # New processes, which know nothing yet and can't ask Redis.
+    foreach ($id in (Get-Containers "pdp")) { Invoke-Docker @("restart", "-t", "5", $id) | Out-Null }
+    Add-Check "redis down: restarted decision services answer" $(if (Wait-For { (Get-Decision $bob "kb.search" (Kb)) -eq "Permit" } 120) { "yes" } else { "no" }) "yes"
+    Add-Check "redis down: the kill switch still stops report-bot" (Repeat 2 { Get-Stopped }) "all Deny KILLSWITCH.AGENT"
     Add-Check "redis down: kb.search (tier 0) carries on" (Get-Decision $bob "kb.search" (Kb)) "Permit"
     Add-Check "redis down: tickets.create (tier 2) fails closed" (Get-Decision $bob "tickets.create" (Ticket)) "Deny CONSENT.REVOCATIONS_UNAVAILABLE"
 } -Recovered $healthy
+if ($switchTested) {
+    $redis = @(Get-Containers "redis")[0]
+    Invoke-Docker @("exec", $redis, "redis-cli", "DEL", "dg:killswitch") | Out-Null
+    Start-Sleep -Seconds 2   # past every replica's snapshot
+    Add-Check "redis lost its copy: the kill switch still stops report-bot" (Repeat 2 { Get-Stopped }) "all Deny KILLSWITCH.AGENT"
+    Add-Check "redis lost its copy: it gets it back" $(if (Wait-For { "$(Invoke-Docker @("exec", $redis, "redis-cli", "HLEN", "dg:killswitch"))".Trim() -eq "1" } 30) { "yes" } else { "no" }) "yes"
+}
+} finally {
+    if ($switchTested) {
+        Invoke-RestMethod -Method Delete "$Pdp/v1/killswitch/Agent/report-bot" -Headers $admin | Out-Null
+        Add-Check "redis back: report-bot is released" (Repeat 2 { Get-Stopped }) "all Permit"
+    }
+}
 
 With-Outage "the injection classifier" "guardrails-ml" -During {
     Add-Check "classifier down: kb.search (tier 0) carries on" (Get-Decision $bob "kb.search" (Kb)) "Permit"

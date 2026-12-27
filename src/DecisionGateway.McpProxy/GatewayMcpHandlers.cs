@@ -117,9 +117,11 @@ public sealed class GatewayMcpHandlers(
         {
             var toolToken = await tokens.ExchangeAsync(agentToken, entry.Tool.Mcp!.Audience, decision.DecisionId, plan!.TokenTtlSeconds, ct);
             call.Forwarding();
-            await using var upstream = await catalog.ConnectAsync(entry.Tool.Mcp.Server, toolToken, plan.IdempotencyKey, ct);
+            using var time = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            time.CancelAfter(catalog.CallLimit);
+            await using var upstream = await catalog.ConnectForCallAsync(entry.Tool.Mcp.Server, toolToken, plan.IdempotencyKey, time.Token);
             var upstreamArgs = args.ToDictionary(kv => kv.Key, kv => (object?)kv.Value);
-            var result = await upstream.CallToolAsync(entry.Tool.Mcp.Tool, upstreamArgs, cancellationToken: ct);
+            var result = await upstream.CallToolAsync(entry.Tool.Mcp.Tool, upstreamArgs, cancellationToken: time.Token);
             if (result.IsError == true) failures?.Failed(agentToken, decision.DecisionId, null, "the tool returned an error"); // P3.6
             if (plan.OutputMaxBytes is not null)
             {
@@ -153,14 +155,28 @@ public sealed class GatewayMcpHandlers(
             return result;
         }
         catch (GatewayUnavailableException) { return Refused(call, "gateway_unavailable", "Could not obtain a tool token; the call was not executed."); }
-        catch (Exception ex) when (ex is HttpRequestException or McpException && !ct.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Upstream call for {Tool} got no answer in {Seconds} s", entry.Tool.Id, catalog.CallLimit.TotalSeconds);
+            failures?.Failed(agentToken, decision.DecisionId, null, "timeout");
+            call.Outcome = "upstream_error";
+            return Refused("upstream_error", NoAnswer(entry.Tool, catalog.CallLimit), decision);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or McpException && !ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "Upstream call for {Tool} failed", entry.Tool.Id);
             failures?.Failed(agentToken, decision.DecisionId, null, ex.GetType().Name);
             call.Outcome = "upstream_error";
-            return Refused("upstream_error", $"The tool server failed: {ex.Message}", decision);
+            return Refused("upstream_error", $"The tool server failed: {ex.Message}" + MayHaveRun(entry.Tool), decision);
         }
     }
+
+    /// <summary>The proxy doesn't know whether the call was carried out, and says so.</summary>
+    internal static string NoAnswer(ToolDescriptor tool, TimeSpan limit) =>
+        $"The tool server gave no answer in {limit.TotalSeconds:0} seconds." + MayHaveRun(tool);
+
+    private static string MayHaveRun(ToolDescriptor tool) => tool.SideEffect == SideEffect.None ? ""
+        : " The call may still have been carried out: check before calling again, and use the same Idempotency-Key.";
 
     private static CallToolResult Refused(CallTelemetry call, string error, string message)
     {

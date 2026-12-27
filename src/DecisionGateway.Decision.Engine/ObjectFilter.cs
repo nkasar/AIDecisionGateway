@@ -137,8 +137,12 @@ public sealed partial class ObjectFilter(IRegistry registry, IKillSwitch killSwi
         }
         if (Delegation.Invalid(chain) is { } deep) return deep;   // P3.5
         var agent = (await tenantRegistry.GetAgentAsync(GatewayPrincipal.IdOf(p.PrimaryAgent!), ct))!;
-        if (await KillSwitchStage.FindAsync(killSwitch, p, tool, ct) is { } ks)
-            return new Reason($"KILLSWITCH.{ks.Scope.ToString().ToUpperInvariant()}", $"Kill switch active for {ks.Scope} '{ks.Target}': {ks.Reason}");
+        try
+        {
+            if (await KillSwitchStage.FindAsync(killSwitch, p, tool, ct) is { } ks)
+                return new Reason($"KILLSWITCH.{ks.Scope.ToString().ToUpperInvariant()}", $"Kill switch active for {ks.Scope} '{ks.Target}': {ks.Reason}");
+        }
+        catch (KillSwitchUnavailableException) { return new Reason("KILLSWITCH.UNAVAILABLE", "Kill switches can't be checked right now; failing closed."); }
         if (agent.Autonomy == AgentAutonomy.Delegated && !p.IsDelegated)
             return new Reason("PRINCIPAL.DELEGATION_REQUIRED", $"{agent.Id} is a delegated agent and must act on behalf of a user.");
         if (p.DpopThumbprint is null && Dpop.RequiredFor(agent))

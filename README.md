@@ -185,6 +185,7 @@ Agents point any MCP client at `http://localhost:5400/mcp` with their gateway to
 - **`tools/list` is filtered.** An agent sees a tool only if it is in the registry with an `mcp` binding, its upstream definition still matches the reviewed pin, and the decision service's `GET /v1/tools/visible` allows it (kill switch, lifecycle, agent tier, scopes, agent and user grants, revoked tokens). A tool the user hasn't consented to yet is still offered, so the call can ask them. Tools are shown under their registry id (`payments.pay`), never the upstream name.
 - **Description pinning.** The manifest stores `pin`: sha256 of the upstream tool's name, description and input schema. If a server changes any of them (tool poisoning, "rug pull"), the tool disappears until someone reviews it and updates the pin. Upstream tools that aren't registered (`export_contacts` on the email server) are never offered. `GET http://localhost:5400/` shows each tool's status and current hash.
 - **`tools/call`** runs the same cycle as the HTTP proxy: decision, obligations (side-effecting tools need an `Idempotency-Key` HTTP header), a 60-second token for that server's audience, then the upstream call. Refusals come back as tool results with `isError: true` and the reason codes, so the agent's model can read them. The result's `_meta` carries `io.decisiongateway/decisionId`.
+- **A tool call is sent once.** The proxy never repeats one, and the HA load balancer passes a call to the other replica only if it couldn't connect to the first: a tool that answers late may have done its work already. After `McpProxy:CallSeconds` (60) the agent gets `upstream_error`, which says that a call that changes something may still have been carried out. Reading a server's catalogue is still tried again.
 - The proxy reads upstream catalogues with an STS **discovery token** (`client_credentials` + `audience`, scope `mcp.discover`, no user, no decision). Upstream servers accept it on the MCP endpoint, but refuse tool calls without a `decision_id` (`RequireGatewayToolTransport()` + `HttpContext.TryCaller()` in the SDK).
 
 ## Agent to agent (A2A, P3.5)
@@ -815,7 +816,7 @@ docker compose -f docker-compose.yml -f docker-compose.durable.yml up --build -d
 docker compose -f docker-compose.yml -f docker-compose.durable.yml down      # add -v to delete the data volume
 ```
 
-This also keeps OpenFGA data in PostgreSQL (the registry and, since P2.5, the audit always do), stores the kill switch and the limit counters in Redis, and uses Redis as the second-level cache. OpenFGA answers are the exception: each replica keeps them in its own memory, because only it knows when it has caught up with a grant change (an answer another replica cached could predate a revocation).
+This also keeps OpenFGA data in PostgreSQL (the registry and, since P2.5, the audit always do), keeps the kill switch in PostgreSQL and Redis, stores the limit counters in Redis, and uses Redis as the second-level cache. OpenFGA answers are the exception: each replica keeps them in its own memory, because only it knows when it has caught up with a grant change (an answer another replica cached could predate a revocation).
 
 ## High availability (P3.7)
 
@@ -837,7 +838,8 @@ What the replicas share:
 | Audit chain | PostgreSQL. Records are written in batches through one in-process queue per replica: one transaction and one chain lock per batch, so the chain stays linear across replicas, and a decision is answered only once its record is committed. |
 | DPoP replay cache | Redis (`SET NX` per proof, `Gateway__Dpop__ReplayCache: Redis`). If Redis is down, each node falls back to its own memory: a proof could then be replayed once on the other replica within its 60 s window. |
 | DPoP nonces (MCP proxy) | Stateless: an HMAC of the 5-minute window with a key the replicas share (`Gateway__Dpop__Nonce__Key`). Every response carries `DPoP-Nonce`; a proof without a current nonce gets `401 use_dpop_nonce`, and the SDK and the demo retry once with it. |
-| Limits, run ledger, kill switch | Redis. A kill switch change is announced on a Redis channel, so every replica applies it at once instead of within its 1 s snapshot. |
+| Limits, run ledger | Redis |
+| Kill switch | PostgreSQL (`kill_switch`, next to the audit), with Redis as the fast copy. A change is announced on a Redis channel, so every replica applies it at once instead of within its 1 s snapshot. |
 | Registry | Each service keeps its snapshot; the registry answers `GET /v1/snapshot?wait=8` when something changes (PostgreSQL `LISTEN/NOTIFY`) instead of every 2 s, and the client falls back to polling. |
 | Policy bundle | Each replica loads the signed bundle itself. A reload or rollback on one replica is announced on a Redis channel and applied by the others. |
 | OpenFGA store | Created once: replicas that start together find the oldest store with the name, and a replica that lost the race deletes its own. |
@@ -848,7 +850,7 @@ What the replicas share:
 |---|---|---|
 | One replica of the decision service, HTTP proxy or MCP proxy | carry on | carry on |
 | OpenFGA | `FGA.UNAVAILABLE` (an unseen relationship) | `FGA.UNAVAILABLE` |
-| Redis | carry on | denied: `CONSENT.REVOCATIONS_UNAVAILABLE` (revoked tokens can't be checked) |
+| Redis | carry on; what a kill switch stops stays stopped, also after a decision service restart and if Redis comes back empty | denied: `CONSENT.REVOCATIONS_UNAVAILABLE` (revoked tokens can't be checked) |
 | The injection classifier | carry on (noted) | denied: `GUARDRAIL.UNAVAILABLE` |
 | PostgreSQL (OpenFGA's datastore in durable mode) | `FGA.UNAVAILABLE` | `FGA.UNAVAILABLE` |
 | The registry | carry on with the last snapshot | carry on with the last snapshot |
@@ -866,11 +868,11 @@ including key rotation, is [docs/runbooks/disaster-recovery.md](docs/runbooks/di
 | Setting (env var form) | Values | Default |
 |---|---|---|
 | `Gateway__Audit__Provider` | `InMemory` (bounded, lost on restart) · `Postgres` (needs `ConnectionStrings__auditdb`) | `InMemory` (`Postgres` in compose) |
-| `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`) | `InMemory` |
+| `Gateway__KillSwitch__Provider` | `InMemory` (single node) · `Redis` (cluster-wide, needs `ConnectionStrings__redis`; with `Gateway__Audit__Provider=Postgres` also kept in PostgreSQL, without it a Redis crash can lose switches) | `InMemory` |
 | `Gateway__Budget__Provider` | `InMemory` (single node) · `Redis` (shared counters, needs `ConnectionStrings__redis`) | `InMemory` |
 | `ConnectionStrings__redis` | When set, Redis also becomes HybridCache's L2 (not for OpenFGA answers, which stay in each replica) | unset |
 | `Gateway__OpenFga__CacheSeconds` | TTL for cached FGA results | `30` |
-| `Gateway__KillSwitch__CacheSeconds` | How long a node reuses its Redis kill-switch snapshot | `1` |
+| `Gateway__KillSwitch__CacheSeconds` | How long a node reuses the kill switches it last read | `1` |
 | `Gateway__Dpop__ReplayCache` | `InMemory` (single node) · `Redis` (shared by replicas, needs `ConnectionStrings__redis`) | `InMemory` (`Redis` in the HA overlay) |
 | `Gateway__Dpop__Nonce__Required` / `__Key` | Require `DPoP-Nonce` at the MCP proxy; the key replicas share | `false` (`true` in compose) |
 
@@ -878,7 +880,9 @@ What is cached, and what never is:
 - **Cached:** FGA results for tier 0–1 tools whose checks carry no time-dependent context, keyed by store, model and check. A new model starts a fresh cache. Flush with `POST /v1/admin/cache/flush`.
 - **Never cached:** consent checks (they depend on the current time), checks with amount conditions, all tier 2–3 checks (run at higher consistency), and errors.
 - The agent/tool registry is a frozen in-memory snapshot on every service, replaced when the registry service reports a new revision (it holds the request until something changes, or polls every 2 s if it can't), so lookups never wait on the network.
-- The kill switch keeps a 1-second snapshot per node. If Redis goes down, it uses the last known state.
+- The kill switch keeps a 1-second snapshot per node. A switch counts while PostgreSQL or Redis has it, and the store that misses one gets it back, so a Redis that comes back empty releases nothing. If a store goes down, its last known switches still count.
+- A decision service that hasn't read the kill switches from PostgreSQL once since it started refuses every call, whatever the tier (`KILLSWITCH.UNAVAILABLE`).
+- Engaging a kill switch needs one of the two stores; releasing needs both, otherwise it stays engaged (503).
 
 ## Run without containers (Aspire)
 
@@ -1060,7 +1064,7 @@ src/
   DecisionGateway.Decision.Engine  pipeline + stages + combining (no infrastructure dependencies)
   DecisionGateway.Policy           Cedar policies in-process (WebAssembly via Wasmtime), bundles, signatures, hot reload
   DecisionGateway.Decision.Fga     OpenFGA adapter, HybridCache decorator, store/model/tuple bootstrapper
-  DecisionGateway.Infrastructure   in-memory/Postgres audit, in-memory/Redis kill switch and limit counters, cache wiring
+  DecisionGateway.Infrastructure   in-memory/Postgres audit, in-memory/shared (PostgreSQL + Redis) kill switch, in-memory/Redis limit counters, cache wiring
   DecisionGateway.Registry.Api     agent and tool registry: lifecycle, versions, grants, change log (EF Core + PostgreSQL) + Dockerfile
   DecisionGateway.Registry.Client  registry for gateway services: live HTTP snapshot (polled) or the git manifests
   DecisionGateway.Approvals.Api    approval service: requests, separation of duties, signed single-use grants (EF Core + PostgreSQL) + Dockerfile

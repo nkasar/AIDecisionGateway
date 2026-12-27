@@ -56,9 +56,15 @@ public sealed record KillSwitchEntry(KillSwitchScope Scope, string Target, strin
     public string Stops => Scope switch { KillSwitchScope.Global => "*", KillSwitchScope.Tenant => Target, _ => Tenant ?? Tenancy.Default };
 }
 
+/// <summary>The engaged switches aren't known (yet), so nothing can be said to be allowed.</summary>
+public sealed class KillSwitchUnavailableException(string message = "Kill switches can't be read yet.", Exception? inner = null) : Exception(message, inner);
+
 public interface IKillSwitch
 {
-    /// <summary>Returns the first active switch that matches, or null.</summary>
+    /// <summary>
+    /// Returns the first active switch that matches, or null. Throws <see cref="KillSwitchUnavailableException"/> when the
+    /// switches aren't known: refuse the call.
+    /// </summary>
     ValueTask<KillSwitchEntry?> FindActiveAsync(string tenant, string? agent, string tool, CancellationToken ct = default);
     ValueTask ActivateAsync(KillSwitchEntry entry, CancellationToken ct = default);
     /// <summary>Releases a switch; <paramref name="tenant"/> names whose agent or tool switch (ignored for global and tenant switches).</summary>

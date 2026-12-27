@@ -14,7 +14,13 @@ public sealed class KillSwitchStage(IKillSwitch killSwitch) : IDecisionStage
 
     public async ValueTask<StageResult> EvaluateAsync(DecisionContext ctx, CancellationToken ct)
     {
-        var hit = await FindAsync(killSwitch, ctx.Principal, ctx.Request.Tool, ct);
+        KillSwitchEntry? hit;
+        try { hit = await FindAsync(killSwitch, ctx.Principal, ctx.Request.Tool, ct); }
+        catch (KillSwitchUnavailableException)
+        {
+            // Every tier: an emergency stop may be in force.
+            return StageResult.Deny("KILLSWITCH.UNAVAILABLE", "Kill switches can't be checked right now; failing closed.");
+        }
         return hit is null
             ? StageResult.Continue
             : StageResult.Deny($"KILLSWITCH.{hit.Scope.ToString().ToUpperInvariant()}",

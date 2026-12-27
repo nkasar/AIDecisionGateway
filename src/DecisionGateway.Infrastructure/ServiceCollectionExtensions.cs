@@ -6,6 +6,8 @@ using Microsoft.Extensions.Caching.StackExchangeRedis;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using StackExchange.Redis;
 
@@ -17,7 +19,7 @@ public static class ServiceCollectionExtensions
     /// Registry (<c>Gateway:Registry:Provider</c> = <c>File</c> | <c>Http</c>), audit store, kill switch and caching, each with an in-memory and a durable provider:
     /// <list type="bullet">
     /// <item><c>Gateway:Audit:Provider</c> = <c>InMemory</c> (default) | <c>Postgres</c> (needs <c>ConnectionStrings:auditdb</c>)</item>
-    /// <item><c>Gateway:KillSwitch:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
+    /// <item><c>Gateway:KillSwitch:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>; also kept in PostgreSQL when the audit is)</item>
     /// <item><c>Gateway:Budget:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
     /// <item><c>Gateway:RunLedger:Provider</c> = <c>InMemory</c> (default) | <c>Redis</c> (needs <c>ConnectionStrings:redis</c>)</item>
     /// <item>HybridCache always has an in-process L1; Redis becomes its L2 when <c>ConnectionStrings:redis</c> is set.</item>
@@ -77,7 +79,12 @@ public static class ServiceCollectionExtensions
         {
             if (string.IsNullOrWhiteSpace(redisConnection))
                 throw new InvalidOperationException("Gateway:KillSwitch:Provider is Redis but ConnectionStrings:redis is not set.");
-            services.AddSingleton<IKillSwitch, RedisKillSwitch>();
+            // Kept in PostgreSQL next to the audit, when that is there: Redis alone can lose an engaged switch in a crash.
+            services.AddSingleton(sp => new SharedKillSwitch(new RedisKillSwitchStore(sp.GetRequiredService<IConnectionMultiplexer>()),
+                sp.GetService<NpgsqlDataSource>() is { } db ? new PostgresKillSwitchStore(db) : null,
+                sp.GetRequiredService<IOptions<KillSwitchOptions>>(), sp.GetRequiredService<ILogger<SharedKillSwitch>>()));
+            services.AddSingleton<IKillSwitch>(sp => sp.GetRequiredService<SharedKillSwitch>());
+            services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<SharedKillSwitch>());
             // Revoked tokens (P2.6) live where kill switches do, so every node refuses them.
             services.AddSingleton<ITokenRevocations, DecisionGateway.Infrastructure.Consent.RedisTokenRevocations>();
         }

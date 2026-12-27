@@ -173,6 +173,11 @@ public static class AdminEndpoints
 
         // ---- Kill switch ----
         var ks = app.MapGroup("/v1/killswitch");
+        ks.AddEndpointFilter(async (c, next) =>
+        {
+            try { return await next(c); }
+            catch (KillSwitchUnavailableException ex) { return Results.Problem(ex.Message, statusCode: 503); }
+        });
         ks.MapGet("/", async (IKillSwitch k, HttpContext http, CancellationToken ct) =>
                 Results.Ok((await k.ListAsync(ct)).Where(AdminCaller.From(http.User).MaySee)))
             .RequireAuthorization(AdminAuth.AdminReadPolicy);
@@ -214,7 +219,15 @@ public static class AdminEndpoints
                 logs.CreateLogger(typeof(AdminEndpoints)).LogError(ex, "Could not audit releasing {Scope} {Target}", scope, target);
                 return Results.Problem("The audit store is unavailable, so the switch stays engaged.", statusCode: 503);
             }
-            return await k.DeactivateAsync(scope, target, whose, ct) ? Results.NoContent() : Results.NotFound();
+            // Not the caller's token: once recorded, a closed browser must not stop it half way.
+            try { return await k.DeactivateAsync(scope, target, whose, CancellationToken.None) ? Results.NoContent() : Results.NotFound(); }
+            catch (Exception ex)
+            {
+                // The audit says released, so it must also say that it wasn't.
+                logs.CreateLogger(typeof(AdminEndpoints)).LogError(ex, "Could not release {Scope} {Target}", scope, target);
+                await TryAuditAsync(audit, Record(scope, target, caller.Actor, engaged: true, "release failed, still engaged: " + entry.Reason, clock, entry.Stops), logs, CancellationToken.None);
+                return Results.Problem("The kill switch stores can't both be changed right now, so the switch stays engaged. Try again.", statusCode: 503);
+            }
         }).RequireAuthorization(AdminAuth.OperatorPolicy);
     }
 

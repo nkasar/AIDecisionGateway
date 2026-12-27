@@ -306,6 +306,28 @@ slow in 1 of 8914 s): 900,001 decisions, errors 0.0 %, p50 3.7 ms, **p99 12.2 ms
   audit chain's lock suggests that a stalled replica also holds up the other. (Replica 2's timeout came within seconds
   of replica 1's restart, so the first is the cleaner example.)
 
+**2.5 hours, both changes (4411f81, December 27, 2026): the decision service's memory is flat and the 5 s waits are gone.**
+The same soak with 2 malloc pools and the new replay check (52037266508), on the same processor model with a healthy
+disk (commits alone p99 2.6 ms): 900,001 decisions, errors 0.0 %, no restarts.
+
+| | Before (51961196952) | Now |
+|---|---|---|
+| malloc, replica 1 and 2, minute 0 to 140, MB | 123 to 180, 125 to 189 | **104 to 104, 105 to 105** |
+| whole container, replica 1 and 2, at the end, MB (limit 320) | restarted, 307 | **214, 220**, flat from a quarter of the way on |
+| p50, p99, slowest call, ms | 3.7, 12.2, 8037.6 | 4.5, **10.9**, **120.1** |
+| Redis timeouts, both replicas | 2 | **0** |
+| longest wait for the audit chain's lock, ms | 4996 | 43 |
+
+- **Memory:** a leak would have grown with 2 pools as well, so the growth was memory kept in many pools.
+- **p50 is 0.8 ms higher.** Fewer pools can make threads wait for each other; it can also be the runner. One run doesn't
+  tell. p99 is no worse.
+- **Waits:** one run without them is good evidence, not proof: the run before had only two slow minutes.
+- **Only the test has this setting.** Without `MALLOC_ARENA_MAX`, the decision service still grows as described above.
+- STS and proxies grew 11 to 14 MB after the first quarter but at most 1 MB in the last. The Aspire dashboard grew 110 MB, still rising
+  at the end: a development tool with no limit here, not part of the gateway.
+- GitHub shows the run as failed: the tracking's report ended with an error code when its tools had logged no messages.
+  Every target was met. Fixed.
+
 ### Guardrails (`load.scan`: secrets, PII and injection on a short text)
 
 | Rate | Whole decision p99 | Errors |

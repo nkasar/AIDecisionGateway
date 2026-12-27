@@ -1,8 +1,8 @@
 # Overlay: high availability (P3.7). On top of the durable overlay:
 #   docker compose -f docker-compose.yml -f docker-compose.durable.yml -f docker-compose.ha.yml up --build
 # The decision service, the HTTP proxy and the MCP proxy run as two replicas each behind a load balancer (nginx) on the
-# usual ports (5200, 5300, 5400). Everything they share lives outside them: audit in PostgreSQL; kill switches,
-# revocations, budgets, the run ledger and used DPoP proofs in Redis; DPoP nonces come from one shared key.
+# usual ports (5200, 5300, 5400). Everything they share lives outside them: audit and kill switches
+# in PostgreSQL (kill switches also in Redis); revocations, budgets, the run ledger and used DPoP proofs in Redis; DPoP nonces come from one shared key.
 # A replica can stop at any time; the other one carries on (scripts/chaos.ps1 checks this).
 
 x-shared-dpop: &shared-dpop

@@ -10,17 +10,19 @@ credentials, a secrets store for keys, and encrypted off-site storage for backup
 |---|---|---|---|
 | Registry: agents, tools, grants, consents, its event chain | PostgreSQL `registrydb` | yes | `pg_dump` (`registrydb.dump`) |
 | Decision audit chain | PostgreSQL `auditdb` | yes, and it is the evidence | `pg_dump` (`auditdb.dump`) |
+| Kill switches | PostgreSQL `auditdb` (table `kill_switch`), with a copy in Redis | yes | `pg_dump` (`auditdb.dump`) |
 | Approvals and their event chain | PostgreSQL `approvaldb` | yes | `pg_dump` (`approvaldb.dump`) |
 | OpenFGA model and tuples (relationships, consents) | PostgreSQL `openfga` | yes (the seed only fills an empty store) | `pg_dump` (`openfga.dump`), and JSON through the API (`openfga.json`) |
-| Kill switches, limits, run ledger, DPoP replay cache | Redis | kill switches matter; the rest refills | RDB snapshot (`redis.rdb`) |
+| Limits, run ledger, DPoP replay cache | Redis | no, they refill | RDB snapshot (`redis.rdb`) |
 | STS token-signing keys | volume `sts-keys` | tokens already issued stop verifying | copy of the volume |
 | Grant-signing key of the approval service | volume `approval-keys` | open approval grants stop verifying | copy of the volume |
 | Policy bundle signing key | CI secret `POLICY_SIGNING_KEY` (public key in `policies/`) | bundles can't be signed | the secrets store's own backup |
 | Manifests, Cedar policies, FGA model and seed tuples | git | no | git |
 
 Redis is the only store that may come back empty: limits and the run ledger refill, and an empty DPoP replay cache
-only allows a proof that is already past its 5 minute window to be replayed for the rest of that window. Kill switches
-do not refill: after a restore without `redis.rdb`, set them again from the incident log (`POST /v1/killswitch`).
+only allows a proof that is already past its 5 minute window to be replayed for the rest of that window. Its copy
+of the kill switches is refilled from PostgreSQL. After a restore, compare the engaged switches (`GET /v1/killswitch`)
+with the incident log: one engaged after the backup is missing, and one released after it is back.
 
 ## Back up
 

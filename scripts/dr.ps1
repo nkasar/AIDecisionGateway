@@ -6,10 +6,10 @@
 #   ./scripts/dr.ps1 drill                               backup, restore, verify: the rehearsal (exit 1 if anything differs)
 #
 # What a backup holds:
-#   - PostgreSQL: registrydb (registry and its event chain), auditdb (the decision audit chain), approvaldb (approvals and
+#   - PostgreSQL: registrydb (registry and its event chain), auditdb (the decision audit chain, kill switches), approvaldb (approvals and
 #     their event chain), openfga (OpenFGA's datastore: model and tuples), each as a pg_dump custom-format file;
 #   - OpenFGA's model and tuples again, as JSON through its API (portable to another datastore or OpenFGA version);
-#   - Redis (kill switches, limits, run ledger), as an RDB snapshot;
+#   - Redis (limits, run ledger, a copy of the kill switches), as an RDB snapshot;
 #   - the STS token-signing keys and the approval service's grant-signing key (their volumes);
 #   - backup.json: when, what, row counts per table, and the audit chain's head at backup time.
 # The policy bundle signing key is not here: it lives in the CI secret store (POLICY_SIGNING_KEY), see the runbook.
