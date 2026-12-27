@@ -209,6 +209,16 @@ With-Outage "one decision service replica" "pdp" -OneReplica -During {
 With-Outage "one frozen decision service replica" "pdp" -OneReplica -Frozen -During {
     # Each call may meet the frozen replica first: it goes to the other one within the time the proxy waits.
     Start-Sleep -Seconds 6   # the load balancer keeps addresses for 5 s: it knows the replica that was just restarted
+    # Which replica a call meets is chance, so ask until one has met the frozen one (15 misses in a row: 1 in 30,000).
+    $met = "no call met it"
+    foreach ($i in 1..15) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $got = Get-Decision $bob "kb.search" (Kb)
+        $took = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        if ($got -ne "Permit" -or $took -gt 11) { $met = "$got after $took s"; break }
+        if ($took -ge 9) { $met = "Permit"; Write-Host "  decision $i met the frozen replica: $took s"; break }
+    }
+    Add-Check "pdp replica frozen: a decision that met it is answered by the other" $met "Permit"
     1..4 | ForEach-Object { Get-Timed "pdp replica frozen: tool call $_ through the proxy" { Get-ProxyStatus $bot "/tools/invoices/INV-42" } "200" }
 } -Recovered { (Repeat 4 { Get-Decision $bob "kb.search" (Kb) }) -eq "all Permit" }
 
