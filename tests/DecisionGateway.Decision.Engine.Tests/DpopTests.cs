@@ -29,7 +29,14 @@ public sealed class DpopTests
     }
 
     private static DpopCheck Check(string? authorization, string[] proofs, IDpopReplayCache? replay = null, string url = Url) =>
-        Dpop.Check(authorization, proofs, "POST", url, Now, replay ?? new InMemoryDpopReplayCache());
+        Done(Dpop.CheckAsync(authorization, proofs, "POST", url, Now, replay ?? new InMemoryDpopReplayCache()));
+
+    /// <summary>The in-memory replay cache answers at once, so its checks need no waiting.</summary>
+    private static DpopCheck Done(ValueTask<DpopCheck> check)
+    {
+        Assert.True(check.IsCompleted);
+        return check.Result;
+    }
 
     [Fact]
     public void A_proof_from_the_key_validates_and_names_the_key()
@@ -139,8 +146,8 @@ public sealed class DpopTests
         http.Request.Path = "/tools/invoices/INV-42";
         http.Request.Headers.Authorization = $"DPoP {token}";
         http.Request.Headers[Dpop.Header] = key.CreateProof("POST", "http://proxy.test/tools/invoices/INV-42", token);
-        Assert.True(guard.Check(http).Ok);
-        Assert.True(guard.Check(http).Ok); // the same request asks twice (authentication, then the handler): not a replay
+        Assert.True(Done(guard.CheckAsync(http)).Ok);
+        Assert.True(Done(guard.CheckAsync(http)).Ok); // the same request asks twice (authentication, then the handler): not a replay
 
         DpopGuard.StripProof(http.Request);
         Assert.False(http.Request.Headers.ContainsKey(Dpop.Header)); // never forwarded to the tool
@@ -148,7 +155,7 @@ public sealed class DpopTests
         var stolen = new DefaultHttpContext();
         stolen.Request.Method = "POST";
         stolen.Request.Headers.Authorization = $"Bearer {token}";
-        var refused = EnforcementResult.Unauthorized(guard.Check(stolen));
+        var refused = EnforcementResult.Unauthorized(Done(guard.CheckAsync(stolen)));
         Assert.Equal((401, Dpop.InvalidToken), (refused.StatusCode, refused.Error));
         Assert.StartsWith("DPoP error=\"invalid_token\"", refused.WwwAuthenticate);
         Assert.Contains("algs=\"ES256\"", refused.WwwAuthenticate);
@@ -190,7 +197,7 @@ public sealed class DpopTests
         var token = TokenBoundTo(key.Thumbprint);
         var nonces = Nonces(TimeProvider.System);
         var replay = new InMemoryDpopReplayCache();
-        DpopCheck Ask(string proof) => Dpop.Check($"DPoP {token}", [proof], "POST", Url, Now, replay, nonces.IsValid);
+        DpopCheck Ask(string proof) => Done(Dpop.CheckAsync($"DPoP {token}", [proof], "POST", Url, Now, replay, nonces.IsValid));
 
         Assert.Equal(Dpop.UseNonce, Ask(key.CreateProof("POST", Url, token, Now)).Error);
         Assert.Equal(Dpop.UseNonce, Ask(key.CreateProof("POST", Url, token, Now, nonce: "made-up")).Error);

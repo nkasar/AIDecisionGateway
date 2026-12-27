@@ -365,7 +365,7 @@ public sealed partial class TokenService
         if (!jwt.TryGetPayloadValue<JsonElement>("act", out var act) || act.ValueKind != JsonValueKind.Object
             || !act.TryGetProperty("sub", out var first) || first.GetString() != actorSub)
             throw new TokenError("invalid_grant", "The A2A token was not made for this agent.");
-        if (!jwt.TryGetPayloadValue<string>("jti", out var jti) || !_used.TryUse("a2a:" + jti, new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero) + TimeSpan.FromSeconds(30)))
+        if (!jwt.TryGetPayloadValue<string>("jti", out var jti) || !await _used.TryUseAsync("a2a:" + jti, new DateTimeOffset(jwt.ValidTo, TimeSpan.Zero) + TimeSpan.FromSeconds(30)))
             throw new TokenError("invalid_grant", "This A2A token was already exchanged.");
         return new Subject(jwt.Subject, ScopesOf(jwt), StringsOf(jwt, "groups"),
             jwt.TryGetPayloadValue<string>("tid", out var t) ? t : _options.Tenant, act,

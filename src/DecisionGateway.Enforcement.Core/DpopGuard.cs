@@ -12,11 +12,11 @@ public sealed class DpopGuard(IDpopReplayCache replay, TimeProvider clock, DpopN
 {
     private const string ItemKey = "dg.dpop";
 
-    public DpopCheck Check(HttpContext http)
+    public async ValueTask<DpopCheck> CheckAsync(HttpContext http)
     {
         if (http.Items[ItemKey] is DpopCheck done) return done;
         var r = http.Request;
-        var check = Dpop.Check(r.Headers.Authorization, r.Headers[Dpop.Header].ToArray()!, r.Method,
+        var check = await Dpop.CheckAsync(r.Headers.Authorization, r.Headers[Dpop.Header].ToArray()!, r.Method,
             $"{r.Scheme}://{r.Host}{r.PathBase}{r.Path}", clock.GetUtcNow(), replay,
             nonces is { Required: true } n ? n.IsValid : null);
         http.Items[ItemKey] = check;

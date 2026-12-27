@@ -32,7 +32,7 @@ public static class DpopAuth
             }
             var check = http.Request.Headers.ContainsKey(PepAuth.Header) && await PepAuth.ResolveAsync(http) is (true, not null)
                 ? new DpopCheck(true, null)
-                : Dpop.Check(http.Request.Headers.Authorization, http.Request.Headers[Dpop.Header].ToArray()!, http.Request.Method,
+                : await Dpop.CheckAsync(http.Request.Headers.Authorization, http.Request.Headers[Dpop.Header].ToArray()!, http.Request.Method,
                     $"{http.Request.Scheme}://{http.Request.Host}{http.Request.PathBase}{http.Request.Path}",
                     (http.RequestServices.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow(),
                     http.RequestServices.GetRequiredService<IDpopReplayCache>());

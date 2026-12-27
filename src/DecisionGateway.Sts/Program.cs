@@ -57,7 +57,7 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens, IDpop
         var grant = form["grant_type"].ToString();
         var agentToken = (grant == "client_credentials" || grant == TokenService.TokenExchangeGrant) && string.IsNullOrEmpty(form["audience"]);
         // DPoP (RFC 9449): a valid proof binds the agent's gateway token to the proof's key.
-        var jkt = agentToken ? DpopThumbprint(req, replay, clock.GetUtcNow()) : null;
+        var jkt = agentToken ? await DpopThumbprintAsync(req, replay, clock.GetUtcNow()) : null;
         if (agentToken) await tokens.CheckAgentAsync(client, jkt, req.HttpContext.RequestAborted);
         var result = form["grant_type"].ToString() switch
         {
@@ -68,7 +68,7 @@ app.MapPost("/connect/token", async (HttpRequest req, TokenService tokens, IDpop
                 await tokens.ToolTokenAsync(client, form["subject_token"], form["subject_token_type"], form["audience"], form["scope"],
                     form["decision_id"], int.TryParse(form["ttl"], out var ttl) ? ttl : null),
             TokenService.TokenExchangeGrant => await tokens.ExchangeAsync(client, form["subject_token"], form["subject_token_type"], form["scope"], form["task_id"], jkt,
-                SubjectProof(req, form, replay, clock.GetUtcNow())),
+                await SubjectProofAsync(req, form, replay, clock.GetUtcNow())),
             _ => throw new TokenError("unsupported_grant_type", "Use client_credentials or token-exchange.")
         };
         return Results.Ok(new
@@ -107,7 +107,7 @@ if (opts.EnableDevLogin)
 app.Run();
 
 // The thumbprint of a valid DPoP proof sent to the token endpoint, null when none was sent; an invalid one is refused.
-static string? DpopThumbprint(HttpRequest req, IDpopReplayCache replay, DateTimeOffset now)
+static async ValueTask<string?> DpopThumbprintAsync(HttpRequest req, IDpopReplayCache replay, DateTimeOffset now)
 {
     var proofs = req.Headers[Dpop.Header];
     if (proofs.Count == 0) return null;
@@ -115,13 +115,13 @@ static string? DpopThumbprint(HttpRequest req, IDpopReplayCache replay, DateTime
     var url = $"{req.Scheme}://{req.Host}{req.PathBase}{req.Path}";
     var proof = DpopProof.Validate(proofs[0]!, req.Method, url, now);
     if (!proof.Valid) throw new TokenError(Dpop.InvalidProof, proof.Error!);
-    if (!replay.TryUse($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + Dpop.MaxAge + Dpop.ClockSkew))
+    if (!await replay.TryUseAsync($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + Dpop.MaxAge + Dpop.ClockSkew))
         throw new TokenError(Dpop.InvalidProof, "This DPoP proof was already used.");
     return proof.Thumbprint;
 }
 
 // P3.5: the proof that the holder of a DPoP-bound subject token let this exchange happen, null when none was sent.
-static DpopProofResult? SubjectProof(HttpRequest req, IFormCollection form, IDpopReplayCache replay, DateTimeOffset now)
+static async ValueTask<DpopProofResult?> SubjectProofAsync(HttpRequest req, IFormCollection form, IDpopReplayCache replay, DateTimeOffset now)
 {
     var proofs = form[Dpop.SubjectProofParameter];
     if (proofs.Count == 0 || string.IsNullOrEmpty(proofs[0])) return null;
@@ -129,7 +129,7 @@ static DpopProofResult? SubjectProof(HttpRequest req, IFormCollection form, IDpo
     var url = $"{req.Scheme}://{req.Host}{req.PathBase}{req.Path}";
     var proof = DpopProof.Validate(proofs[0]!, req.Method, url, now, accessToken: form["subject_token"].ToString());
     if (!proof.Valid) throw new TokenError(Dpop.InvalidProof, $"{Dpop.SubjectProofParameter}: {proof.Error}");
-    if (!replay.TryUse($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + Dpop.MaxAge + Dpop.ClockSkew))
+    if (!await replay.TryUseAsync($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + Dpop.MaxAge + Dpop.ClockSkew))
         throw new TokenError(Dpop.InvalidProof, $"This {Dpop.SubjectProofParameter} was already used.");
     return proof;
 }

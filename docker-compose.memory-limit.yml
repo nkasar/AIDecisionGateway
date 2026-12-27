@@ -7,7 +7,13 @@ x-small: &small { mem_limit: 96m, memswap_limit: 96m }
 x-medium: &medium { mem_limit: 192m, memswap_limit: 192m }
 
 services:
-  pdp: { mem_limit: 320m, memswap_limit: 320m }
+  pdp:
+    mem_limit: 320m
+    memswap_limit: 320m
+    environment:
+      # A test, not a setting to copy: the decision service's native memory (malloc) grew by about 60 MB in 2.5 hours,
+      # spread over 31 pools (glibc allows 8 per core). With 2, does it still grow, and do decisions slow down?
+      MALLOC_ARENA_MAX: "2"
   registry: *medium
   approvals: *medium
   siem-export: *medium

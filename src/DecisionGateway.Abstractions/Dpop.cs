@@ -77,7 +77,7 @@ public static class Dpop
     /// <param name="authorization">The Authorization header.</param>
     /// <param name="proofs">The DPoP header values.</param>
     /// <param name="nonceValid">When set (P3.7), proofs must carry a nonce this server issued (RFC 9449 section 8).</param>
-    public static DpopCheck Check(string? authorization, IReadOnlyList<string> proofs, string method, string url,
+    public static async ValueTask<DpopCheck> CheckAsync(string? authorization, IReadOnlyList<string> proofs, string method, string url,
                                   DateTimeOffset now, IDpopReplayCache replay, Func<string?, bool>? nonceValid = null)
     {
         var (scheme, token) = ParseAuthorization(authorization);
@@ -102,7 +102,7 @@ public static class Dpop
             return DpopCheck.Fail(InvalidProof, "The DPoP proof was signed with a different key than the token is bound to.", token);
         if (nonceValid is not null && !nonceValid(proof.Nonce))
             return DpopCheck.Fail(UseNonce, "Sign the DPoP proof with the nonce in the DPoP-Nonce header.", token);
-        if (!replay.TryUse($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + MaxAge + ClockSkew))
+        if (!await replay.TryUseAsync($"{proof.Thumbprint}:{proof.Jti}", proof.IssuedAt!.Value + MaxAge + ClockSkew))
             return DpopCheck.Fail(InvalidProof, "This DPoP proof was already used.", token);
         return new DpopCheck(true, token, Scheme, jkt);
     }
@@ -134,7 +134,7 @@ public static class Dpop
     }
 }
 
-/// <summary>The outcome of <see cref="Dpop.Check"/>: the token, and its key thumbprint when it is bound.</summary>
+/// <summary>The outcome of <see cref="Dpop.CheckAsync"/>: the token, and its key thumbprint when it is bound.</summary>
 public sealed record DpopCheck(bool Ok, string? Token, string? Scheme = null, string? Thumbprint = null, string? Error = null, string? Description = null)
 {
     public static DpopCheck Fail(string error, string description, string? token = null) => new(false, token, Error: error, Description: description);
@@ -271,7 +271,7 @@ public sealed class DpopKey : IDisposable
 public interface IDpopReplayCache
 {
     /// <returns>False when the proof was already used.</returns>
-    bool TryUse(string key, DateTimeOffset until);
+    ValueTask<bool> TryUseAsync(string key, DateTimeOffset until);
 }
 
 /// <summary>In this process: each enforcement point checks the proofs sent to it, so replay is per endpoint.</summary>
@@ -280,6 +280,8 @@ public sealed class InMemoryDpopReplayCache(TimeProvider? clock = null) : IDpopR
     private readonly ConcurrentDictionary<string, DateTimeOffset> _used = new(StringComparer.Ordinal);
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private long _nextSweep;
+
+    public ValueTask<bool> TryUseAsync(string key, DateTimeOffset until) => ValueTask.FromResult(TryUse(key, until));
 
     public bool TryUse(string key, DateTimeOffset until)
     {

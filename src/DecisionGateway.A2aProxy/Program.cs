@@ -42,11 +42,10 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
             if (scheme == Dpop.Scheme) m.Token = token;
             return Task.CompletedTask;
         },
-        OnTokenValidated = v =>
+        OnTokenValidated = async v =>
         {
-            var check = v.HttpContext.RequestServices.GetRequiredService<DpopGuard>().Check(v.HttpContext);
+            var check = await v.HttpContext.RequestServices.GetRequiredService<DpopGuard>().CheckAsync(v.HttpContext);
             if (!check.Ok) v.Fail(check.Description!);
-            return Task.CompletedTask;
         },
         OnChallenge = async c =>
         {

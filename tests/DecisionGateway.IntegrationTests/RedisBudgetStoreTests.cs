@@ -141,15 +141,15 @@ public sealed class RedisBudgetStoreTests : IAsyncLifetime
         var a = new DecisionGateway.Enforcement.Core.RedisDpopReplayCache(_mux, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<DecisionGateway.Enforcement.Core.RedisDpopReplayCache>.Instance);
         var b = new DecisionGateway.Enforcement.Core.RedisDpopReplayCache(_mux, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<DecisionGateway.Enforcement.Core.RedisDpopReplayCache>.Instance);
         var until = DateTimeOffset.UtcNow.AddMinutes(5);
-        Assert.True(a.TryUse("jkt1:jti-1", until));
-        Assert.False(b.TryUse("jkt1:jti-1", until));
-        Assert.True(b.TryUse("jkt1:jti-2", until));
+        Assert.True(await a.TryUseAsync("jkt1:jti-1", until));
+        Assert.False(await b.TryUseAsync("jkt1:jti-1", until));
+        Assert.True(await b.TryUseAsync("jkt1:jti-2", until));
         Assert.True((await _mux.GetDatabase().KeyTimeToLiveAsync("dg:dpop:jkt1:jti-1")) is { } ttl && ttl <= TimeSpan.FromMinutes(5));
 
         // Redis gone: checked on this node only, never refusing everything.
         await using var dead = await ConnectionMultiplexer.ConnectAsync("127.0.0.1:1,abortConnect=false,connectTimeout=200,syncTimeout=200");
         var offline = new DecisionGateway.Enforcement.Core.RedisDpopReplayCache(dead, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<DecisionGateway.Enforcement.Core.RedisDpopReplayCache>.Instance);
-        Assert.True(offline.TryUse("jkt1:jti-3", until));
-        Assert.False(offline.TryUse("jkt1:jti-3", until));
+        Assert.True(await offline.TryUseAsync("jkt1:jti-3", until));
+        Assert.False(await offline.TryUseAsync("jkt1:jti-3", until));
     }
 }

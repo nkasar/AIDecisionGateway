@@ -2,9 +2,11 @@
 # What fills the decision service's memory during a soak, why a replica restarted, and what its threads were doing when
 # calls to Redis timed out (docs/perf). Linux only, for the load test on GitHub's runner; needs sudo and .NET.
 #   scripts/pdp-diag.sh start     DURATION=<seconds of load>: .NET's own counters for every replica, all the time; a list
-#                                 of what is on the heap, by type, of the FIRST replica only, at 25, 50, 75 and 95%
+#                                 of what is on the heap, by type, of the FIRST replica only, at 25, 50, 75 and 95%,
+#                                 if the load lasts 30 minutes or less
 #   scripts/pdp-diag.sh report
-# A heap list forces a full garbage collection, so the other replicas are left alone, to compare.
+# A heap list forces a full garbage collection, so the other replicas are left alone, to compare. It also needs memory in
+# the process itself: near its limit that got a replica killed, 142 minutes into a soak (51961196952). So none in a long one.
 # The images have no shell, so the tools run on the host and reach each process through /proc/<pid>/root.
 # It only measures: it never fails the run. The heap files hold type names and sizes only, and are not kept.
 set -uo pipefail
@@ -83,7 +85,7 @@ case "${1:-}" in
     docker events --filter type=container --filter event=oom --filter event=die --filter event=start \
       --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.exitCode}}' > "$state/events" 2>/dev/null < /dev/null &
     for r in $(replicas); do counters "$r" >> "$state/tools.log" 2>&1 < /dev/null & done
-    heap "$(replicas | head -1)" >> "$state/tools.log" 2>&1 < /dev/null &
+    [ "$DURATION" -gt 1800 ] || heap "$(replicas | head -1)" >> "$state/tools.log" 2>&1 < /dev/null &
     # Redis itself: any command it took over 5 ms to run. A client that waits 5 s without one here waited on itself.
     docker exec "$(docker ps --format '{{.Names}}' | grep -m1 -E -- '-redis-1$')" redis-cli config set slowlog-log-slower-than 5000 || true
     ;;
@@ -113,6 +115,7 @@ case "${1:-}" in
     done
     echo "Counter names: $(cat "$state"/*.csv 2>/dev/null | awk -F, '$2 == "System.Runtime" { print $3 }' | sort -u | paste -sd'|')"
 
+    if ls "$state"/heap.[0-9]* > /dev/null 2>&1; then
     echo "On the heap of $(replicas | head -1) after a full collection, KB, the 40 types that grew most (objects at the end):"
     awk 'FNR == 1 { file++; name[file] = FILENAME; sub(/.*heap\./, "", name[file]) }
       { size = $1; count = $2; gsub(/,/, "", size); gsub(/,/, "", count) }
@@ -129,7 +132,8 @@ case "${1:-}" in
         for (t in types) { d = kb[t, file] - kb[t, 1]; line = ""
           for (f = 1; f <= file; f++) line = line sprintf("%10.0f", kb[t, f])
           printf "  %s %+10.0f %9d  %s\n", line, d, objects[t, file], substr(t, 1, 120) | ("sort -k" (file + 1) " -rg | head -40") }
-      }' $(ls "$state"/heap.[0-9]* 2>/dev/null || echo /dev/null)
+      }' "$state"/heap.[0-9]*
+    else echo "No heap lists: only in soaks of 30 minutes or less."; fi
 
     echo "Restarts (docker), and processes the kernel stopped for memory:"
     awk -v began="$began" '{ printf "  minute %d: %s %s %s\n", ($1 - began) / 60, $2, $3, $2 == "die" ? "exit code " $4 : "" }' "$state/events"

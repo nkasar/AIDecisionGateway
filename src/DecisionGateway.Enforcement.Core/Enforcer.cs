@@ -225,7 +225,7 @@ public sealed class Enforcer(DecisionClient decisions, ToolTokenClient tokens, I
     {
         var ct = http.RequestAborted;
         // The agent's token, and for a DPoP-bound token a fresh proof from its key for this request (P2.8).
-        var check = dpop.Check(http);
+        var check = await dpop.CheckAsync(http);
         if (!check.Ok) return EnforcementResult.Unauthorized(check);
         var agentToken = check.Token!;
         var binding = tool.Http ?? throw new InvalidOperationException($"Tool {tool.Id} has no HTTP binding.");

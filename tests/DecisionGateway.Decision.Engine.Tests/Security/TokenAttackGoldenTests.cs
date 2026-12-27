@@ -334,7 +334,12 @@ public sealed class DpopAttackGoldenTests
         var token = TokenBoundTo(key.Thumbprint);
         var replay = new InMemoryDpopReplayCache();
         var good = key.CreateProof("POST", Url, token, Now);
-        DpopCheck Check(string? auth, params string[] proofs) => Dpop.Check(auth, proofs, "POST", Url, Now, replay);
+        DpopCheck Check(string? auth, params string[] proofs)
+        {
+            var check = Dpop.CheckAsync(auth, proofs, "POST", Url, Now, replay);
+            Assert.True(check.IsCompleted);   // the in-memory replay cache answers at once
+            return check.Result;
+        }
         Assert.True(Check($"DPoP {token}", key.CreateProof("POST", Url, token, Now)).Ok);   // the genuine request works
 
         string Bent(Func<JsonObject, JsonObject> header, Func<JsonObject, JsonObject>? payload = null, ECDsa? signer = null)

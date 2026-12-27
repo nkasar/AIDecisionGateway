@@ -56,7 +56,7 @@ public sealed class A2aForwarder(A2aClient gateway, AgentCards cards, IHttpClien
 
     public async Task<IResult> ForwardAsync(HttpContext context, string agent, CancellationToken ct)
     {
-        var token = dpop.Check(context).Token!;   // authenticated: JwtBearer ran the DPoP check
+        var token = (await dpop.CheckAsync(context)).Token!;   // authenticated: JwtBearer ran the DPoP check
         var max = enforcement.Value.MaxBodyBytes;
         if (context.Request.ContentLength > max) return Error(413, null, InvalidRequest, $"The message is larger than {max} bytes.");
         var body = await ReadAsync(context.Request.Body, max, ct);

@@ -280,7 +280,31 @@ MB at a quarter, half, three quarters and the end:
   It was slow from the first minutes and shows no steady drift.
 - **Open: waits of 5 s.** In about 100 of 150 minutes without a limit, and 90 with one, the slowest call took over 4.5 s.
   The decision service's log (kept for the limited run only) shows calls to Redis timing out after 5 s, for the DPoP
-  replay cache and the risk counters; both then carry on without Redis. Why Redis's answers came late is not known.
+  replay cache and the risk counters; both then carry on without Redis. Why Redis's answers came late: see below.
+
+**2.5 hours, tracked (4370acb, December 26, 2026): latency met; native memory is what grows.** The same soak with a
+limit and `scripts/pdp-diag.sh` (51961196952), on an EPYC 7763 runner with a healthy disk (commits alone p99 2.3 ms;
+slow in 1 of 8914 s): 900,001 decisions, errors 0.0 %, p50 3.7 ms, **p99 12.2 ms**, target 25 ms, tracking included.
+
+| Decision service, MB, minute 0 and 140 | Replica 1 | Replica 2 |
+|---|---|---|
+| malloc (native libraries), 31 pools each | 123, 180 | 125, 189 |
+| .NET's heap | 26, 29 | 26, 27 |
+| compiled code | 41, 57 | 35, 57 |
+
+- **Memory: .NET's own objects do not leak.** After the first minutes nearly all growth is malloc, and it slows down:
+  replica 1 was flat for its last 40 minutes, replica 2 grew about 10 MB in its last hour, ending at 307 MB in all
+  (limit 320). That fits memory kept in many pools (glibc allows 8 per core) better than a steady leak; not proven.
+  The next soak runs with 2 (`MALLOC_ARENA_MAX` in `docker-compose.memory-limit.yml`).
+- **Restart: caused by the tracking.** Replica 1 ran out of memory (exit code 137) in minute 142, just as the tracking
+  listed its heap; the kernel names .NET's EventPipe thread, which serves that tool. Long soaks no longer take these
+  lists. The two restarts in the soak before had no tracking.
+- **Waits of 5 s: the service waits on itself, not on Redis.** Two of 150 minutes were slow (slowest calls 8.0 and
+  6.7 s), and each replica logged one Redis timeout, in those minutes. Nothing was outstanding at Redis, 10 threads
+  were busy (minimum 4), 7 and 17 items were queued, and Redis ran no command over 5 ms. The DPoP replay check held a
+  thread while it waited, so the reply could find none to be read on. It now waits without one. A wait of 5.0 s for the
+  audit chain's lock suggests that a stalled replica also holds up the other. (Replica 2's timeout came within seconds
+  of replica 1's restart, so the first is the cleaner example.)
 
 ### Guardrails (`load.scan`: secrets, PII and injection on a short text)
 
