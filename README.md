@@ -1028,6 +1028,22 @@ The Phase 2 baseline (P3.0) and the P3.7 results are in [docs/perf](docs/perf/RE
 
 The first two use the [GitHub CLI](https://cli.github.com) (`gh auth login` once).
 
+## Review bot
+
+Claude reviews each new pull request (`.github/workflows/review-bot.yml`) and posts suggestions as one comment on the pull request and as a message in Slack. It only advises: it can't approve, block, push or merge. It runs when a pull request is opened, reopened or marked ready for review, not on each push after that. It skips drafts, forks (GitHub gives those no secrets) and promotions out of `QA`, `Release`, `Preprod`, `Prod` and `main`, whose code was reviewed on the way into `QA`.
+
+The bot is off until you add repository secrets (GitHub: Settings, Secrets and variables, Actions):
+
+| Secret | What it is |
+|---|---|
+| `CLAUDE_CODE_OAUTH_TOKEN` | Made with `claude setup-token`. Uses the Claude subscription of the person who made it. |
+| `REVIEW_BOT_API_KEY` | An Anthropic API key, billed by use, for a bot that shouldn't depend on one person. Set this or the token; the key wins. |
+| `SLACK_REVIEW_WEBHOOK_URL` | A Slack incoming webhook for one channel. Without it the bot posts on GitHub only. |
+
+Test Slack with `gh workflow run review-bot`, which only sends a test message.
+
+A pull request's text may try to steer the review. So the job that runs Claude can only read files and never holds the Slack address, and a second job posts the answer as untrusted text: no mentions, no links, no tokens (`scripts/review-post.py`, tests: `python scripts/review-post.test.py`). The review can still be wrong or be talked out of a finding, so it doesn't replace a person's review.
+
 ## Test data
 
 | Agent | Mode | Tier | Tools granted |
