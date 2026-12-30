@@ -1,0 +1,33 @@
+# The Slack listener for "@auditbot promote to QA" (README, "Promotion from Slack"). A project of its own, apart from the
+# gateway's stack:
+#   docker compose -f docker-compose.auditbot.yml up --build -d
+# Settings and secrets live outside the repository, in the folder .auditbot in your home folder (or AUDITBOT_HOME).
+name: auditbot
+
+services:
+  auditbot:
+    build:
+      context: .
+      dockerfile: tools/DecisionGateway.AuditBot/Dockerfile
+    image: decision-gateway/auditbot:dev
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
+    mem_limit: 128m
+    pids_limit: 100
+    env_file: "${AUDITBOT_HOME:-${USERPROFILE:-${HOME}}/.auditbot}/auditbot.env"
+    environment:
+      SLACK_APP_TOKEN_FILE: /run/secrets/slack-app-token
+      SLACK_BOT_TOKEN_FILE: /run/secrets/slack-bot-token
+      GITHUB_PRIVATE_KEY_FILE: /run/secrets/github-private-key
+      DOTNET_EnableDiagnostics: "0"
+    secrets: [ slack-app-token, slack-bot-token, github-private-key ]
+
+secrets:
+  slack-app-token:
+    file: "${AUDITBOT_HOME:-${USERPROFILE:-${HOME}}/.auditbot}/slack-app-token.txt"
+  slack-bot-token:
+    file: "${AUDITBOT_HOME:-${USERPROFILE:-${HOME}}/.auditbot}/slack-bot-token.txt"
+  github-private-key:
+    file: "${AUDITBOT_HOME:-${USERPROFILE:-${HOME}}/.auditbot}/github-private-key.pem"

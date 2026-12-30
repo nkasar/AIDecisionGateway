@@ -1,4 +1,5 @@
 name: promote
+run-name: Promote to ${{ inputs.target }}${{ inputs.request && format(' ({0})', inputs.request) || '' }}
 
 # Opens the pull request that moves code up one environment branch (README, "Promotion"):
 #   Dev -> QA -> Release -> Preprod -> Prod -> main
@@ -16,6 +17,12 @@ on:
         options: [ QA, Release, Preprod, Prod, main ]
       reason:
         description: "Why (shown on the pull request)"
+        default: ""
+      requested_by:
+        description: "Leave empty. The Slack bot fills in who asked; from anyone else it is ignored"
+        default: ""
+      request:
+        description: "Leave empty. The Slack bot's own number for this request"
         default: ""
 
 permissions: {}
@@ -59,4 +66,6 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
           TARGET: ${{ inputs.target }}
           REASON: ${{ inputs.reason }}
+          PROMOTION_BOT: ${{ vars.PROMOTION_BOT }}
+          REQUESTED_BY: ${{ inputs.requested_by }}
         run: python3 scripts/promotion.py open

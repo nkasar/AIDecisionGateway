@@ -33,7 +33,7 @@ LOOK = {"database": r"/Migrations/|\.sql$",
         "security policies": r"^policies/|^deploy/policy/|^deploy/keycloak/|openfga|\.fga$",
         "settings": r"^docker-compose|^deploy/|appsettings[^/]*\.json$",
         "packages": r"Directory\.Packages\.props$|package(-lock)?\.json$|(^|/)Dockerfile",
-        "checks and bots": r"^\.github/|^scripts/(bots|promotion|review-post)"}
+        "checks and bots": r"^\.github/|^scripts/(bots|promotion|review-post)|AuditBot/|auditbot"}
 
 
 def api(env, path, body=None, method=None):
@@ -53,9 +53,22 @@ def output(env, name, value):
 
 # ---- open
 
+def who_asked(env):
+    """Whoever pressed the button. Only the bot may name someone else: it checked that person in Slack."""
+    actor, bot = env["GITHUB_ACTOR"], env.get("PROMOTION_BOT", "")
+    if not bot or actor != f"{bot}[bot]":
+        return actor
+    person = env.get("REQUESTED_BY", "")
+    return person if re.fullmatch(r"[A-Za-z0-9-]{1,39}", person) else None
+
+
 def open_promotion(env):
     target, owner = env["TARGET"], env["GITHUB_REPOSITORY"].split("/")[0]
     source = SOURCE[target]
+    actor = who_asked(env)
+    if not actor:
+        print("::error::The bot didn't say who asked.")
+        return 1
     change = api(env, f"/compare/{target}...{source}?per_page=1")
     if change["ahead_by"] == 0:
         print(f"::error::Nothing to promote: {target} already has everything in {source}.")
@@ -65,7 +78,6 @@ def open_promotion(env):
     if existing:
         print(f"::notice::Already open: {existing[0]['html_url']}")
         return 0
-    actor = env["GITHUB_ACTOR"]
     reason = for_github(env.get("REASON", ""), 1000) or "none given"
     body = (f"<!-- promotion requested-by={actor} -->\n**{source} \u2192 {target}**, {change['ahead_by']} commits.\n\n"
             f"Requested by: @{actor}\nReason: {reason}\n\n"

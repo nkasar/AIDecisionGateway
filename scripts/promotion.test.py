@@ -220,6 +220,19 @@ class Promotion(unittest.TestCase):
         self.assertEqual("sam", promotion.requester(self.env, self.request))
         self.assertNotIn("@team", body["body"])
 
+    def test_only_the_bot_can_ask_for_someone_else(self):
+        self.answers = {"/compare/": {"ahead_by": 3}, "/pulls?": []}
+        self.env |= {"TARGET": "QA", "REQUESTED_BY": "boss"}
+        self.quiet(promotion.open_promotion)
+        self.assertIn("requested-by=sam", self.posted[-1][1]["body"])
+        self.env["GITHUB_ACTOR"] = "auditbot[bot]"
+        self.quiet(promotion.open_promotion)
+        self.assertIn("requested-by=boss", self.posted[-1][1]["body"])
+        for nobody in ("", "a b", "boss --> x"):
+            self.env["REQUESTED_BY"] = nobody
+            self.assertEqual(1, self.quiet(promotion.open_promotion))
+        self.assertEqual(2, len(self.posted))
+
     def test_open_does_nothing_twice_or_for_nothing(self):
         self.env |= {"TARGET": "QA"}
         self.answers = {"/compare/": {"ahead_by": 3}, "/pulls?": [{"html_url": "https://github.com/o/r/pull/4"}]}

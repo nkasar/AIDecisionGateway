@@ -1069,11 +1069,46 @@ It also lists changes that deserve a closer look (database, security policies, s
 **Limits.** The audit runs from `Dev`, so whoever can push to `Dev` can change its rules; such a change shows under "checks and bots" when it is promoted. The secret scan knows common token formats only.
 
 Setup, once:
-1. Create a GitHub App (Settings, Developer settings, GitHub Apps) with no webhook and two repository permissions: Contents read, Pull requests read and write. Install it on this repository only.
+1. Create a GitHub App (Settings, Developer settings, GitHub Apps) with no webhook and repository permissions: Contents read, Pull requests read and write, and, for Slack, Actions read and write. Install it on this repository only.
 2. Under Settings, Secrets and variables, Actions, add the variables `PROMOTION_APP_CLIENT_ID` and `PROMOTION_BOT` (the app's name as in its address, `github.com/apps/<name>`) and the secret `PROMOTION_APP_PRIVATE_KEY`.
 3. For Slack, set `SLACK_PROMOTION_WEBHOOK_URL`; without it the audit uses the review bot's `SLACK_REVIEW_WEBHOOK_URL`.
 
 Tests: `python scripts/promotion.test.py`.
+
+### Promotion from Slack
+
+`@auditbot promote to QA` in the channel starts the same promote workflow and answers in the thread with the pull request. You can add why: `@auditbot promote to QA because the demo is on Friday`. The audit's result comes as a message of its own in the channel.
+
+The listener (`tools/DecisionGateway.AuditBot`) connects out to Slack (Socket Mode), so it needs no public address. It only hears you while it runs: a laptop is fine for a trial, everyday use needs a server. It understands fixed words only (no AI), listens in one channel, and takes requests only from the people listed in `PROMOTERS`. It can't approve or merge.
+
+Setup, after the promote button works:
+1. At https://api.slack.com/apps choose Create New App, From a manifest, pick the workspace and paste `deploy/auditbot/slack-app.yaml`. Install it, choosing the channel its messages go to, then type `/invite @auditbot` in that channel.
+2. Make the folder `.auditbot` in your home folder. It stays outside the repository and never goes into Git. Put four files in it:
+
+| File | Content |
+|---|---|
+| `slack-app-token.txt` | Basic Information, App-Level Tokens: generate one with the scope `connections:write` (`xapp-...`) |
+| `slack-bot-token.txt` | OAuth & Permissions: Bot User OAuth Token (`xoxb-...`) |
+| `github-private-key.pem` | the GitHub App's private key |
+| `auditbot.env` | the settings below |
+
+```
+GITHUB_REPOSITORY=owner/name
+GITHUB_CLIENT_ID=<the GitHub App's client ID>
+SLACK_CHANNEL=<channel ID, starts with C>
+PROMOTERS=<Slack member ID>=<GitHub name>,<Slack member ID>=<GitHub name>
+```
+
+A member ID is in that person's Slack profile, under the three dots, Copy member ID.
+
+3. Start it and look at its log, which should say `Connected to Slack.`:
+
+```powershell
+docker compose -f docker-compose.auditbot.yml up --build -d
+docker compose -f docker-compose.auditbot.yml logs auditbot
+```
+
+The GitHub App's key can do whatever the App may do, so keep the App to this one repository. The listener asks for less: start workflows, and read.
 
 ## Test data
 
@@ -1176,6 +1211,7 @@ src/
   DecisionGateway.AppHost          Aspire orchestration
 engine/     cedar: the Cedar engine wrapper (Rust), built to WebAssembly for DecisionGateway.Policy
 tools/      DecisionGateway.PolicyTool: validate, test, replay, pack and sign policy bundles
+            DecisionGateway.AuditBot: the Slack listener for "@auditbot promote to QA"  + Dockerfile
 spikes/     policy-engine: Cedar in-process vs sidecar vs OPA, the measurements behind ADR 0002
 samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, mock authenticator (the users' phones), sample agent, sample A2A agents
 deploy/     Keycloak realm, Postgres init, the throwaway policy signing key
