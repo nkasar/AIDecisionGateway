@@ -55,6 +55,16 @@ def post_github(env, body, marker):
         send(f"{api}/{env['PR_NUMBER']}/comments", {"body": body}, token=token)
 
 
+def slack_reason(error):
+    """Why the message was refused: the status and Slack's one-word reason, and nothing else the reply may hold."""
+    reason = str(getattr(error, "code", type(error).__name__))
+    try:
+        word = error.read(200).decode("ascii", "replace").strip()
+    except (AttributeError, OSError, ValueError):
+        return reason
+    return f"{reason} {word}" if re.fullmatch(r"[a-z]+(_[a-z]+){0,6}", word) else reason
+
+
 def post_slack(env, message):
     webhook = env.get("SLACK_WEBHOOK_URL", "")
     if not webhook:
@@ -65,5 +75,5 @@ def post_slack(env, message):
         print("Sent to Slack.")
         return True
     except (urllib.error.URLError, ValueError, OSError) as error:   # the address is a secret: name only the kind
-        print(f"::error::Slack refused the message ({getattr(error, 'code', type(error).__name__)}).")
+        print(f"::error::Slack refused the message ({slack_reason(error)}).")
         return False

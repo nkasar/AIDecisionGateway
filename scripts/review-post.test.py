@@ -20,7 +20,7 @@ def finding(severity="low", **more):
 class ReviewPost(unittest.TestCase):
     def setUp(self):
         test = self
-        self.calls, self.comments, self.broken = [], [], set()
+        self.calls, self.comments, self.broken, self.refusal = [], [], set(), b"{}"
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def answer(self):
@@ -30,7 +30,8 @@ class ReviewPost(unittest.TestCase):
                 failed = any(self.path.startswith(p) for p in test.broken)
                 self.send_response(500 if failed else 200)
                 self.end_headers()
-                self.wfile.write(json.dumps(test.comments).encode() if self.command == "GET" else b"{}")
+                self.wfile.write(json.dumps(test.comments).encode() if self.command == "GET"
+                                 else test.refusal if failed else b"{}")
             do_GET = do_POST = do_PATCH = answer
 
             def log_message(self, *args):
@@ -110,6 +111,14 @@ class ReviewPost(unittest.TestCase):
         self.assertEqual(1, self.run_bot())
         self.assertTrue(self.sent("POST", "/repos"))
         self.assertNotIn("private", self.output, "the webhook address is a secret")
+
+    def test_a_refusal_gives_slacks_reason_and_nothing_else(self):
+        self.broken = {"/slack"}
+        for reply, shown in ((b"channel_is_archived", "(500 channel_is_archived)"), (b"<p>/slack/private</p>", "(500)"),
+                             (b"no_team\n::error::x", "(500)"), (b"", "(500)")):
+            self.refusal = reply
+            self.assertEqual(1, self.run_bot())
+            self.assertIn(shown, self.output)
 
     def test_by_hand_sends_only_a_test_message(self):
         self.env |= {"PR_NUMBER": "", "REVIEW": ""}
