@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, Dev, QA, Preprod, Prod, Release ]
   pull_request:
   workflow_dispatch:
 
