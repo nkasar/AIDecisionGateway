@@ -4,6 +4,7 @@
     <ContainerRepository>decision-gateway/siem-export</ContainerRepository>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" />
   </ItemGroup>
   <ItemGroup>
