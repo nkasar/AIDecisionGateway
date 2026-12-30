@@ -1,33 +1,30 @@
 name: promotion-audit
 
-# Audits each pull request into an environment branch against fixed rules (README, "Promotion"): when it opens or changes,
-# when its checks finish, and once more when it is merged, to record who approved. Report only: it blocks nothing.
+# Audits each pull request into an environment branch against fixed rules (README, "Promotion"): when its checks start,
+# when they finish, and once more when it is merged, to record who approved. Report only: it blocks nothing.
 #
-# Both triggers run this file and the script from the default branch, so a change can't alter its own audit. The change's
-# own files are built only by the packages job, which has no secrets and a read-only token.
+# It follows the ci runs: one for the pull request, and one for the push that a merge makes. This trigger runs this file
+# and the script from the default branch, so a change can't alter its own audit. (pull_request_target does too, but GitHub
+# blocks it in public repositories.) The change's own files are built only by the packages job, which has no secrets and
+# a read-only token.
 
 on:
-  pull_request_target:
-    branches: [ QA, Release, Preprod, Prod, main ]
-    types: [ opened, reopened, synchronize, edited, closed ]
   workflow_run:
     workflows: [ ci ]
-    types: [ completed ]
+    types: [ requested, completed ]
 
 permissions: {}
 
 concurrency:
-  group: promotion-audit-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}-${{ github.event.pull_request.number }}
+  group: promotion-audit-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_sha }}
 
 jobs:
   find:
-    # An edit matters only when it changes the target; closing only when it merged.
+    # A merge is recorded once, when its run starts.
     if: >-
-      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
-        && github.event.workflow_run.head_repository.full_name == github.repository)
-      || (github.event_name == 'pull_request_target'
-        && (github.event.action != 'edited' || github.event.changes.base)
-        && (github.event.action != 'closed' || github.event.pull_request.merged))
+      github.event.workflow_run.event == 'pull_request'
+      || (github.event.workflow_run.event == 'push' && github.event.action == 'requested'
+        && contains(fromJSON('["QA", "Release", "Preprod", "Prod", "main"]'), github.event.workflow_run.head_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -35,25 +32,15 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      numbers: ${{ steps.pull.outputs.numbers || steps.run.outputs.numbers }}
-      sha: ${{ steps.pull.outputs.sha || steps.run.outputs.sha }}
-      ours: ${{ github.event_name == 'workflow_run' || github.event.pull_request.head.repo.full_name == github.repository }}
+      numbers: ${{ steps.run.outputs.numbers }}
+      sha: ${{ steps.run.outputs.sha }}
+      ours: ${{ github.event.workflow_run.head_repository.full_name == github.repository }}
     steps:
-      - id: pull
-        if: github.event_name == 'pull_request_target'
-        env:
-          NUMBER: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          echo "numbers=[$NUMBER]" >> "$GITHUB_OUTPUT"
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
-        if: github.event_name == 'workflow_run'
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - id: run
-        if: github.event_name == 'workflow_run'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}

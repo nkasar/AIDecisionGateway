@@ -245,10 +245,28 @@ class Promotion(unittest.TestCase):
         def pull(number, base, sha):
             return {"number": number, "base": {"ref": base}, "head": {"sha": sha}}
         self.env["RUN_ID"] = "7"
-        self.answers = {"/actions/runs/7": {"head_branch": "Dev", "head_sha": "s"},
+        self.answers = {"/actions/runs/7": {"event": "pull_request", "head_branch": "Dev", "head_sha": "s",
+                                            "head_repository": {"owner": {"login": "o"}}},
                         "/pulls?": [pull(1, "QA", "s"), pull(2, "Dev", "s"), pull(3, "Prod", "s"), pull(4, "QA", "older")]}
         self.quiet(promotion.find)
         self.assertEqual("numbers=[1, 3]\nsha=s\n", pathlib.Path("out.txt").read_text())
+
+    def test_find_knows_the_merge_behind_a_push(self):
+        def pull(number, sha, merged_at="now", base="QA"):
+            return {"number": number, "merged_at": merged_at, "merge_commit_sha": sha, "base": {"ref": base}}
+        self.env["RUN_ID"] = "7"
+        waits = []
+        with mock.patch.object(promotion.time, "sleep", waits.append):
+            for branch, pulls, numbers, waited in (
+                    ("QA", [pull(1, "s"), pull(2, "older"), pull(3, "s", None)], "[1]", 0),
+                    ("QA", [pull(2, "older")], "[]", 1),                 # a direct push
+                    ("Dev", [pull(4, "s", base="Dev")], "[]", 0)):       # not a promotion
+                waits.clear()
+                pathlib.Path("out.txt").unlink(missing_ok=True)
+                self.answers = {"/actions/runs/7": {"event": "push", "head_branch": branch, "head_sha": "s"}, "/pulls?": pulls}
+                self.quiet(promotion.find)
+                self.assertEqual(f"numbers={numbers}\nsha=s\n", pathlib.Path("out.txt").read_text())
+                self.assertEqual(waited, len(waits))
 
 
 if __name__ == "__main__":

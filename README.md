@@ -1066,7 +1066,7 @@ It also lists changes that deserve a closer look (database, security policies, s
 
 **Records** are JSON files attached to the workflow run, kept for 90 days, and as public as the repository. A formal audit needs a private store of its own.
 
-**Limits.** The audit runs from `Dev`, so whoever can push to `Dev` can change its rules; such a change shows under "checks and bots" when it is promoted. The secret scan knows common token formats only.
+**Limits.** The audit follows the `ci` runs, because GitHub blocks the usual trigger (`pull_request_target`) in public repositories. So a merge whose message holds `[skip ci]` gets no record, and changing a pull request's target is only noticed at its next checks. The audit runs from `Dev`, so whoever can push to `Dev` can change its rules; such a change shows under "checks and bots" when it is promoted. The secret scan knows common token formats only.
 
 Setup, once:
 1. Create a GitHub App (Settings, Developer settings, GitHub Apps) with no webhook and repository permissions: Contents read, Pull requests read and write, and, for Slack, Actions read and write. Install it on this repository only.

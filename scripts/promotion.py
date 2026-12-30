@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 
@@ -22,6 +23,7 @@ CHECKS = ["build-test", "policy", "cedar-wasm", "registry-ui", "integration", "e
 MARKER = "<!-- promotion-audit -->"
 MERGED = "<!-- promotion-record -->"
 REQUESTER = re.compile(r"^<!-- promotion requested-by=([A-Za-z0-9-]{1,39}) -->")
+LATE = 15   # seconds
 ICONS = {"pass": "\u2705", "fail": "\u274c", "wait": "\u23f3"}
 WORDS = {"pass": "passed", "fail": "failed", "wait": "waiting for the checks"}
 
@@ -89,11 +91,24 @@ def open_promotion(env):
 
 # ---- find
 
+def merged(env, run):
+    query = urllib.parse.urlencode({"state": "closed", "base": run["head_branch"], "sort": "updated", "direction": "desc", "per_page": 50})
+    return [p for p in api(env, f"/pulls?{query}")
+            if p["merged_at"] and p["merge_commit_sha"] == run["head_sha"] and p["base"]["ref"] in SOURCE]
+
+
 def find(env):
-    """The open promotions a finished ci run belongs to (they share one commit)."""
+    """The promotions a ci run belongs to: the open ones of its commit, or the one whose merge pushed it."""
     run = api(env, f"/actions/runs/{int(env['RUN_ID'])}")
-    query = urllib.parse.urlencode({"state": "open", "head": f"{env['GITHUB_REPOSITORY'].split('/')[0]}:{run['head_branch']}"})
-    pulls = [p for p in api(env, f"/pulls?{query}") if p["base"]["ref"] in SOURCE and p["head"]["sha"] == run["head_sha"]]
+    if run["event"] == "push":
+        pulls = merged(env, run)
+        if not pulls and run["head_branch"] in SOURCE:
+            time.sleep(LATE)   # GitHub may show the merge a moment after the push; a direct push has none
+            pulls = merged(env, run)
+    else:
+        owner = ((run["head_repository"] or {}).get("owner") or {}).get("login", "")
+        query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{run['head_branch']}"})
+        pulls = [p for p in api(env, f"/pulls?{query}") if p["base"]["ref"] in SOURCE and p["head"]["sha"] == run["head_sha"]]
     output(env, "numbers", json.dumps([p["number"] for p in pulls]))
     output(env, "sha", run["head_sha"])
     return 0
