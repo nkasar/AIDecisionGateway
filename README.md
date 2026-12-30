@@ -1044,6 +1044,37 @@ Test Slack with `gh workflow run review-bot`, which only sends a test message.
 
 A pull request's text may try to steer the review. So the job that runs Claude can only read files and never holds the Slack address, and a second job posts the answer as untrusted text: no mentions, no links, no tokens (`scripts/review-post.py`, tests: `python scripts/review-post.test.py`). The review can still be wrong or be talked out of a finding, so it doesn't replace a person's review.
 
+## Promotion
+
+Code moves up one branch at a time: `Dev` → `QA` → `Release` → `Preprod` → `Prod` → `main`. Merging moves code between branches; nothing here deploys it.
+
+**Ask.** On GitHub: Actions, promote, Run workflow, and pick the target. Or `gh workflow run promote -f target=QA -f reason="..."`. The bot opens the pull request and names who asked. It never approves or merges.
+
+**Audit.** `.github/workflows/promotion-audit.yml` checks every pull request into those branches, whoever opened it, against fixed rules (no AI):
+
+| Rule | Passes when |
+|---|---|
+| Right order | the change comes from the branch just below, in this repository |
+| No skipped steps | everything on that branch came in through a promotion of its own, not a direct push |
+| Tested | all seven `ci` jobs passed for this pull request on exactly this commit |
+| Packages | no NuGet package has a known vulnerability, and no shipped npm package a high or critical one |
+| Secrets | the new lines hold nothing that looks like a key or token |
+
+It also lists changes that deserve a closer look (database, security policies, settings, packages, the checks and bots), which fail nothing. The result goes on the pull request, in a commit status and to Slack. After the merge it posts who approved, who merged and whether a second person was involved.
+
+**Report only for now**: a failed audit doesn't block the merge. To make it block, require the status `promotion-audit (QA)` (and so on) on each branch, and protect `QA`, which still takes direct pushes.
+
+**Records** are JSON files attached to the workflow run, kept for 90 days, and as public as the repository. A formal audit needs a private store of its own.
+
+**Limits.** The audit runs from `Dev`, so whoever can push to `Dev` can change its rules; such a change shows under "checks and bots" when it is promoted. The secret scan knows common token formats only.
+
+Setup, once:
+1. Create a GitHub App (Settings, Developer settings, GitHub Apps) with no webhook and two repository permissions: Contents read, Pull requests read and write. Install it on this repository only.
+2. Under Settings, Secrets and variables, Actions, add the variables `PROMOTION_APP_CLIENT_ID` and `PROMOTION_BOT` (the app's name as in its address, `github.com/apps/<name>`) and the secret `PROMOTION_APP_PRIVATE_KEY`.
+3. For Slack, set `SLACK_PROMOTION_WEBHOOK_URL`; without it the audit uses the review bot's `SLACK_REVIEW_WEBHOOK_URL`.
+
+Tests: `python scripts/promotion.test.py`.
+
 ## Test data
 
 | Agent | Mode | Tier | Tools granted |

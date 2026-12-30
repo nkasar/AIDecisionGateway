@@ -21,8 +21,10 @@ jobs:
         run: dotnet restore DecisionGateway.sln
       - name: Build
         run: dotnet build DecisionGateway.sln --no-restore -c Release
-      - name: Review bot posting tests
-        run: python3 scripts/review-post.test.py
+      - name: Review and promotion bot tests
+        run: |
+          python3 scripts/review-post.test.py
+          python3 scripts/promotion.test.py
       - name: Validate policy files (schemas, grants, FGA model, seed tuples)
         run: dotnet test --project tests/DecisionGateway.Decision.Engine.Tests -c Release --no-build -- --filter-trait "Category=Policy"
       - name: Security regression suite (golden attack cases in tests/security, P3.10)

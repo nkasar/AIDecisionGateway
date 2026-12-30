@@ -67,6 +67,7 @@ jobs:
           anthropic_api_key: ${{ secrets.REVIEW_BOT_API_KEY }}
           claude_code_oauth_token: ${{ secrets.REVIEW_BOT_API_KEY == '' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           github_token: ${{ github.token }}
+          allowed_bots: ${{ vars.PROMOTION_BOT }}   # promotions are opened by the promotion bot
           prompt: |
             Review a pull request. .review/files.txt lists the changed files and .review/change.diff is the change; the
             repository is checked out with the change applied, so read the code around it before you judge it.

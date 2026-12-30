@@ -8,36 +8,14 @@ import os
 import re
 import sys
 import urllib.error
-import urllib.request
+
+from bots import clean, for_github, for_slack, post_github, post_slack
 
 MARKER = "<!-- review-bot -->"
 ICONS = {"high": "\U0001f534", "medium": "\U0001f7e0", "low": "\U0001f7e1"}
 ORDER = list(ICONS)
 ROOM = 60000     # characters in a comment; GitHub takes 65536
 MOST_SLACK = 5   # findings in Slack; the rest are behind the link
-SECRETS = re.compile(
-    r"sk-ant-[\w-]{8,}|gh[a-z]_\w{16,}|github_pat_\w{16,}|xox[a-z]-[\w-]{8,}|AKIA[A-Z0-9]{16}"
-    r"|https://hooks\.slack\.com/\S+|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]*|-----BEGIN[^-]*PRIVATE KEY-----.*", re.S)
-
-
-def clean(text, limit):
-    text = SECRETS.sub("[removed]", str(text))
-    text = "".join(c for c in text if c in "\n\t" or c.isprintable()).strip()
-    return text if len(text) <= limit else text[:limit - 1] + "\u2026"
-
-
-def for_github(text, limit):
-    text = clean(text, limit).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    text = re.sub(r"([\[\]!])", r"\\\1", text)           # no links or images
-    text = re.sub(r"(?i)\b(https?):(?=//)", "\\1\u200b:", text)
-    text = re.sub(r"(?i)\bwww\.", "www\u200b.", text)
-    return re.sub(r"@(?=\w)", "@\u200b", text)            # nobody is notified
-
-
-def for_slack(text, limit):
-    text = " ".join(clean(text, limit).split())
-    text = re.sub(r"[*_~`]", "", text)
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def parse(raw):
@@ -89,46 +67,6 @@ def slack_message(summary, findings, pr):
     return {"text": f"Review of #{pr['number']}: {counts(findings)}", "blocks": blocks, "unfurl_links": False}
 
 
-def send(url, body, method="POST", token=None):
-    headers = {"Content-Type": "application/json", "User-Agent": "review-bot"}
-    if token:
-        headers |= {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-    data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return response.read()
-
-
-def post_github(env, body):
-    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/issues"
-    token, page, mine = env["GITHUB_TOKEN"], 1, None
-    while mine is None:
-        found = json.loads(send(f"{api}/{env['PR_NUMBER']}/comments?per_page=100&page={page}", None, "GET", token))
-        mine = next((c for c in found if (c["body"] or "").startswith(MARKER)
-                     and c["user"]["login"] == "github-actions[bot]"), None)
-        if len(found) < 100:
-            break
-        page += 1
-    if mine:
-        send(f"{api}/comments/{mine['id']}", {"body": body}, "PATCH", token)
-    else:
-        send(f"{api}/{env['PR_NUMBER']}/comments", {"body": body}, token=token)
-
-
-def post_slack(env, message):
-    webhook = env.get("SLACK_WEBHOOK_URL", "")
-    if not webhook:
-        print("::notice::No SLACK_REVIEW_WEBHOOK_URL secret: nothing sent to Slack.")
-        return True
-    try:
-        send(webhook, message)
-        print("Sent to Slack.")
-        return True
-    except (urllib.error.URLError, ValueError, OSError) as error:   # the address is a secret: name only the kind
-        print(f"::error::Slack refused the message ({getattr(error, 'code', type(error).__name__)}).")
-        return False
-
-
 def main(env):
     if not env.get("PR_NUMBER"):
         return 0 if post_slack(env, {"text": "Test message from the review bot: Slack is connected."}) else 1
@@ -138,7 +76,7 @@ def main(env):
           "url": f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/pull/{int(env['PR_NUMBER'])}"}
     sent = True
     try:
-        post_github(env, github_body(summary, findings, env["HEAD_SHA"]))
+        post_github(env, github_body(summary, findings, env["HEAD_SHA"]), MARKER)
         print("Posted on the pull request.")
     except urllib.error.URLError as error:   # Slack still gets the review
         print(f"::error::GitHub refused the comment ({getattr(error, 'code', error.reason)}).")
