@@ -1028,6 +1028,88 @@ The Phase 2 baseline (P3.0) and the P3.7 results are in [docs/perf](docs/perf/RE
 
 The first two use the [GitHub CLI](https://cli.github.com) (`gh auth login` once).
 
+## Review bot
+
+Claude reviews each new pull request (`.github/workflows/review-bot.yml`) and posts suggestions as one comment on the pull request and as a message in Slack. It only advises: it can't approve, block, push or merge. It runs when a pull request is opened, reopened or marked ready for review, not on each push after that. It skips drafts, forks (GitHub gives those no secrets) and promotions out of `QA`, `Release`, `Preprod`, `Prod` and `main`, whose code was reviewed on the way into `QA`.
+
+The bot is off until you add repository secrets (GitHub: Settings, Secrets and variables, Actions):
+
+| Secret | What it is |
+|---|---|
+| `CLAUDE_CODE_OAUTH_TOKEN` | Made with `claude setup-token`. Uses the Claude subscription of the person who made it. |
+| `REVIEW_BOT_API_KEY` | An Anthropic API key, billed by use, for a bot that shouldn't depend on one person. Set this or the token; the key wins. |
+| `SLACK_REVIEW_WEBHOOK_URL` | A Slack incoming webhook for one channel. Without it the bot posts on GitHub only. |
+
+Test Slack with `gh workflow run review-bot`, which only sends a test message.
+
+A pull request's text may try to steer the review. So the job that runs Claude can only read files and never holds the Slack address, and a second job posts the answer as untrusted text: no mentions, no links, no tokens (`scripts/review-post.py`, tests: `python scripts/review-post.test.py`). The review can still be wrong or be talked out of a finding, so it doesn't replace a person's review.
+
+## Promotion
+
+Code moves up one branch at a time: `Dev` → `QA` → `Release` → `Preprod` → `Prod` → `main`. Merging moves code between branches; nothing here deploys it.
+
+**Ask.** On GitHub: Actions, promote, Run workflow, and pick the target. Or `gh workflow run promote -f target=QA -f reason="..."`. The bot opens the pull request and names who asked. It never approves or merges.
+
+**Audit.** `.github/workflows/promotion-audit.yml` checks every pull request into those branches, whoever opened it, against fixed rules (no AI):
+
+| Rule | Passes when |
+|---|---|
+| Right order | the change comes from the branch just below, in this repository |
+| No skipped steps | everything on that branch came in through a promotion of its own, not a direct push |
+| Tested | all seven `ci` jobs passed for this pull request on exactly this commit |
+| Packages | no NuGet package has a known vulnerability, and no shipped npm package a high or critical one |
+| Secrets | the new lines hold nothing that looks like a key or token |
+
+It also lists changes that deserve a closer look (database, security policies, settings, packages, the checks and bots), which fail nothing. The result goes on the pull request, in a commit status and to Slack. After the merge it posts who approved, who merged and whether a second person was involved.
+
+**Report only for now**: a failed audit doesn't block the merge. To make it block, require the status `promotion-audit (QA)` (and so on) on each branch, and protect `QA`, which still takes direct pushes.
+
+**Records** are JSON files attached to the workflow run, kept for 90 days, and as public as the repository. A formal audit needs a private store of its own.
+
+**Limits.** The audit follows the `ci` runs, because GitHub blocks the usual trigger (`pull_request_target`) in public repositories. So a merge whose message holds `[skip ci]` gets no record, and changing a pull request's target is only noticed at its next checks. The audit runs from `Dev`, so whoever can push to `Dev` can change its rules; such a change shows under "checks and bots" when it is promoted. The secret scan knows common token formats only.
+
+Setup, once:
+1. Create a GitHub App (Settings, Developer settings, GitHub Apps) with no webhook and repository permissions: Contents read, Pull requests read and write, and, for Slack, Actions read and write. Install it on this repository only.
+2. Under Settings, Secrets and variables, Actions, add the variables `PROMOTION_APP_CLIENT_ID` and `PROMOTION_BOT` (the app's name as in its address, `github.com/apps/<name>`) and the secret `PROMOTION_APP_PRIVATE_KEY`.
+3. For Slack, set `SLACK_PROMOTION_WEBHOOK_URL`; without it the audit uses the review bot's `SLACK_REVIEW_WEBHOOK_URL`.
+
+Tests: `python scripts/promotion.test.py`.
+
+### Promotion from Slack
+
+`@auditbot promote to QA` in the channel starts the same promote workflow and answers in the thread with the pull request. You can add why: `@auditbot promote to QA because the demo is on Friday`. The audit's result comes as a message of its own in the channel.
+
+The listener (`tools/DecisionGateway.AuditBot`) connects out to Slack (Socket Mode), so it needs no public address. It only hears you while it runs: a laptop is fine for a trial, everyday use needs a server. It understands fixed words only (no AI), listens in one channel, and takes requests only from the people listed in `PROMOTERS`. It can't approve or merge.
+
+Setup, after the promote button works:
+1. At https://api.slack.com/apps choose Create New App, From a manifest, pick the workspace and paste `deploy/auditbot/slack-app.yaml`. Install it, choosing the channel its messages go to, then type `/invite @auditbot` in that channel.
+2. Make the folder `.auditbot` in your home folder. It stays outside the repository and never goes into Git. Put four files in it:
+
+| File | Content |
+|---|---|
+| `slack-app-token.txt` | Basic Information, App-Level Tokens: generate one with the scope `connections:write` (`xapp-...`) |
+| `slack-bot-token.txt` | OAuth & Permissions: Bot User OAuth Token (`xoxb-...`) |
+| `github-private-key.pem` | the GitHub App's private key |
+| `auditbot.env` | the settings below |
+
+```
+GITHUB_REPOSITORY=owner/name
+GITHUB_CLIENT_ID=<the GitHub App's client ID>
+SLACK_CHANNEL=<channel ID, starts with C>
+PROMOTERS=<Slack member ID>=<GitHub name>,<Slack member ID>=<GitHub name>
+```
+
+A member ID is in that person's Slack profile, under the three dots, Copy member ID.
+
+3. Start it and look at its log, which should say `Connected to Slack.`:
+
+```powershell
+docker compose -f docker-compose.auditbot.yml up --build -d
+docker compose -f docker-compose.auditbot.yml logs auditbot
+```
+
+The GitHub App's key can do whatever the App may do, so keep the App to this one repository. The listener asks for less: start workflows, and read.
+
 ## Test data
 
 | Agent | Mode | Tier | Tools granted |
@@ -1129,6 +1211,7 @@ src/
   DecisionGateway.AppHost          Aspire orchestration
 engine/     cedar: the Cedar engine wrapper (Rust), built to WebAssembly for DecisionGateway.Policy
 tools/      DecisionGateway.PolicyTool: validate, test, replay, pack and sign policy bundles
+            DecisionGateway.AuditBot: the Slack listener for "@auditbot promote to QA"  + Dockerfile
 spikes/     policy-engine: Cedar in-process vs sidecar vs OPA, the measurements behind ADR 0002
 samples/    mock Invoice and Tickets APIs, mock Payments and Email MCP servers, mock authenticator (the users' phones), sample agent, sample A2A agents
 deploy/     Keycloak realm, Postgres init, the throwaway policy signing key
