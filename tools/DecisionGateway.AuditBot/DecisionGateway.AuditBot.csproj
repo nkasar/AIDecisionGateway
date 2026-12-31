@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Description>Listens for "@auditbot promote to QA" in Slack and starts the promote workflow on GitHub.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="DecisionGateway.Decision.Engine.Tests" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,119 @@
+name: promotion-audit
+
+# Audits each pull request into an environment branch against fixed rules (README, "Promotion"): when its checks start,
+# when they finish, and once more when it is merged, to record who approved. Report only: it blocks nothing.
+#
+# It follows the ci runs: one for the pull request, and one for the push that a merge makes. This trigger runs this file
+# and the script from the default branch, so a change can't alter its own audit. (pull_request_target does too, but GitHub
+# blocks it in public repositories.) The change's own files are built only by the packages job, which has no secrets and
+# a read-only token.
+
+on:
+  workflow_run:
+    workflows: [ ci ]
+    types: [ requested, completed ]
+
+permissions: {}
+
+concurrency:
+  group: promotion-audit-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  find:
+    # A merge is recorded once, when its run starts.
+    if: >-
+      github.event.workflow_run.event == 'pull_request'
+      || (github.event.workflow_run.event == 'push' && github.event.action == 'requested'
+        && contains(fromJSON('["QA", "Release", "Preprod", "Prod", "main"]'), github.event.workflow_run.head_branch))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.run.outputs.numbers }}
+      sha: ${{ steps.run.outputs.sha }}
+      ours: ${{ github.event.workflow_run.head_repository.full_name == github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - id: run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/promotion.py find
+
+  packages:
+    needs: find
+    if: needs.find.outputs.numbers != '[]' && needs.find.outputs.ours == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      done: ${{ steps.scan.outputs.done }}
+      found: ${{ steps.scan.outputs.found }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.find.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - id: scan
+        run: |
+          set -euo pipefail
+          dotnet restore DecisionGateway.sln
+          dotnet list DecisionGateway.sln package --vulnerable --include-transitive | tee nuget.txt
+          # Without this line the scan had no answer, which is not the same as nothing found.
+          grep -qE "no vulnerable packages|has the following vulnerable packages" nuget.txt
+          # npm reports findings with a failing exit code, so its answer is judged by its content.
+          (cd ui/registry-admin && npm audit --package-lock-only --omit=dev --json || true) > npm.json
+          jq -e '.vulnerabilities | type == "object"' npm.json > /dev/null
+          found=$({ awk '$1 == ">" {print $2, $(NF-2), "(" $(NF-1) ")"}' nuget.txt
+                    jq -r '.vulnerabilities[] | select(.severity == "high" or .severity == "critical") | "\(.name) (npm, \(.severity))"' npm.json
+                  } | sort -u | paste -sd ';' | cut -c1-1000)
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+          echo "done=true" >> "$GITHUB_OUTPUT"
+
+  audit:
+    needs: [ find, packages ]
+    if: ${{ !cancelled() && needs.find.result == 'success' && needs.find.outputs.numbers != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      statuses: write
+    strategy:
+      fail-fast: false
+      matrix:
+        number: ${{ fromJSON(needs.find.outputs.numbers) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0   # every branch, read as data
+          persist-credentials: false
+      - name: Audit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ matrix.number }}
+          PROMOTION_BOT: ${{ vars.PROMOTION_BOT }}
+          PACKAGES_DONE: ${{ needs.packages.outputs.done }}
+          PACKAGES: ${{ needs.packages.outputs.found }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_PROMOTION_WEBHOOK_URL || secrets.SLACK_REVIEW_WEBHOOK_URL }}
+          RECORD: promotion-record.json
+        run: python3 scripts/promotion.py audit
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: promotion-record-${{ matrix.number }}
+          path: promotion-record.json
+          if-no-files-found: ignore
+          retention-days: 90
