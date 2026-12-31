@@ -209,6 +209,12 @@ $script:n = 0
 function Kb { $script:n++; @{ query = "printer $script:n" } }                                # kb.search: tier 0, injection guardrail
 function Ticket { $script:n++; @{ queue = "support"; title = "Chaos check $run-$script:n" } }  # tickets.create: tier 2, injection guardrail
 $healthy = { (Get-Decision $bob "kb.search" (Kb)) -eq "Permit" -and (Get-Decision $bob "tickets.create" (Ticket)) -eq "Permit" }
+# Each decision service replica connects to Redis again by itself, and which replica a call meets is chance. So ask until
+# 8 in a row are fine (all 8 on the same one: 1 in 128). Not more: tickets.create allows 60 calls a minute.
+$allHealthy = {
+    foreach ($i in 1..8) { if ((Get-Decision $bob "tickets.create" (Ticket)) -ne "Permit") { return $false } }
+    (Get-Decision $bob "kb.search" (Kb)) -eq "Permit"
+}
 
 Add-Check "baseline: kb.search (tier 0)" (Get-Decision $bob "kb.search" (Kb)) "Permit"
 Add-Check "baseline: tickets.create (tier 2)" (Get-Decision $bob "tickets.create" (Ticket)) "Permit"
@@ -325,7 +331,7 @@ With-Outage "Redis" "redis" -During {
     Add-Check "redis down: the kill switch still stops report-bot" (Repeat 2 { Get-Stopped }) "all Deny KILLSWITCH.AGENT"
     Add-Check "redis down: kb.search (tier 0) carries on" (Get-Decision $bob "kb.search" (Kb)) "Permit"
     Add-Check "redis down: tickets.create (tier 2) fails closed" (Get-Decision $bob "tickets.create" (Ticket)) "Deny CONSENT.REVOCATIONS_UNAVAILABLE"
-} -Recovered $healthy
+} -Recovered $allHealthy
 if ($switchTested) {
     $redis = @(Get-Containers "redis")[0]
     Invoke-Docker @("exec", $redis, "redis-cli", "DEL", "dg:killswitch") | Out-Null
@@ -365,7 +371,7 @@ With-Outage "frozen OpenFGA" "openfga" -Frozen -During {
 With-Outage "frozen Redis" "redis" -Frozen -During {
     Get-Timed "redis frozen: kb.search (tier 0) carries on in time" { Get-Decision $bob "kb.search" (Kb) } "Permit"
     Get-Timed "redis frozen: tickets.create (tier 2) fails closed in time" { Get-Decision $bob "tickets.create" (Ticket) } "Deny CONSENT.REVOCATIONS_UNAVAILABLE"
-} -Recovered $healthy
+} -Recovered $allHealthy
 With-Outage "frozen PostgreSQL" "postgres" -Frozen -During {
     Get-Timed "postgres frozen: tickets.create (tier 2) fails closed in time" { Get-Decision $bob "tickets.create" (Ticket) } "Deny FGA.UNAVAILABLE"
 } -Recovered $healthy
