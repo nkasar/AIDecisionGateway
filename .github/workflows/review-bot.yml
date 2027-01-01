@@ -89,6 +89,26 @@ jobs:
             --allowedTools "Read,Grep,Glob"
             --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Agent,Read(//proc/**)"
             --json-schema '{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{"summary":{"type":"string","description":"What the change does and the overall verdict, in two sentences"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","file","line","title","detail","suggestion"],"properties":{"severity":{"enum":["high","medium","low"]},"file":{"type":"string"},"line":{"type":"integer"},"title":{"type":"string"},"detail":{"type":"string"},"suggestion":{"type":"string"}}}}}}'
+      - name: Say why Claude failed
+        # The action hides Claude's error, because logs are public. This prints only its error code and status number.
+        if: failure() && steps.claude.outcome == 'failure'
+        run: |
+          python3 -I - "$RUNNER_TEMP/claude-execution-output.json" <<'PY'
+          import json, re, sys
+          HINTS = {401: "Claude refused the sign-in: renew CLAUDE_CODE_OAUTH_TOKEN (claude setup-token) or REVIEW_BOT_API_KEY",
+                   403: "this account may not use Claude here", 404: "the model is unknown or not in this plan",
+                   429: "the usage limit is reached: try again later", 529: "Claude is overloaded: try again later"}
+          code = status = None
+          try:
+              for message in json.load(open(sys.argv[1], encoding="utf-8")):
+                  if re.fullmatch(r"[a-z_]{1,40}", str(message.get("error") or "")):
+                      code = message["error"]
+                  if isinstance(message.get("api_error_status"), int):
+                      status = message["api_error_status"]
+          except (OSError, ValueError, AttributeError, TypeError):
+              pass
+          print(f"::error::Claude's error: {code or 'not given'}, status {status or 'not given'}. {HINTS.get(status, '')}")
+          PY
 
   post:
     needs: review
