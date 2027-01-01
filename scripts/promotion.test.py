@@ -174,6 +174,36 @@ class Promotion(unittest.TestCase):
         self.assertNotIn("docs.md:", everything)
         self.assertNotIn(KEY, everything)
 
+    def test_personal_data_is_found_and_never_repeated(self):
+        # Made up, and put together here so that this file doesn't set off the scan itself.
+        card, ssn, iban, email = "4539 1488" + " 0343 6467", "536-" + "22-8714", "DE12 5001" + " 0517 0648 4898 90", "ann.lee" + "@" + "gmail.com"
+        hidden = {"a.csv": (f"name\nAnn,{card}", "card number"), "b.json": (f'{{"t": "hi\\n{card.replace(" ", "")}"}}', "card number"),
+                  "c.txt": (f"SSN {ssn}.", "social security number"), "d.txt": (f"to {iban} TODAY", "IBAN"),
+                  "e.txt": (iban.replace(" ", ""), "IBAN"), "f.md": (f"Ask <{email}>.", "email address")}
+        for name, (text, kind) in hidden.items():
+            self.assertEqual([kind], promotion.personal(text.split("\n")[-1]), name)
+            self.commit(name, text)
+        self.pull()
+        self.assertEqual(["Personal data"], self.failed())
+        everything = json.dumps([self.record, self.comments, self.slack])
+        for place in ("a.csv:2 (card number)", "c.txt:1 (social security number)", "e.txt:1 (IBAN)", "f.md:1 (email address)"):
+            self.assertIn(place, everything)
+        for value in (card, card.replace(" ", ""), ssn, iban, iban.replace(" ", ""), email):
+            self.assertNotIn(value, everything)
+
+    def test_what_only_looks_like_personal_data_passes(self):
+        for text in ("4111 1111 1111 1111", "4539 1488" + " 0343 6468", "1736950000123456", "id 4539148803436467-77", "0.4539148803436467",
+                     "078-05-1120", "000-12-3456", "2027-01-01", "DE89 3704 0044 0532 0130 00", "DE12 5001" + " 0517 0648 4898 91",
+                     "ann@contoso.com, bob@mail.example, c@d.test", "git@github.com:o/r.git", "uses: actions/checkout@v4", "npm i left-pad@1.3.0",
+                     "7+me@users.noreply.github.com", "@Html.Raw(x)", "sha256:" + "4a55cd227087" * 5):
+            self.assertEqual([], promotion.personal(text), text)
+
+    def test_many_places_are_cut_short(self):
+        self.commit("list.csv", "\n".join(f"p{n}" + "@" + "gmail.com" for n in range(300)))
+        self.pull()
+        self.assertEqual(["Personal data"], self.failed())
+        self.assertIn("and 290 more", self.comments[0][1])
+
     def test_highlights_do_not_fail(self):
         self.commit("src/X/Data/Migrations/1_New.cs", "x")
         self.commit("policies/cedar/a.cedar", "x")

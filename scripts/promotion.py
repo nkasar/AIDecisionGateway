@@ -31,6 +31,22 @@ WORDS = {"pass": "passed", "fail": "failed", "wait": "waiting for the checks"}
 SECRET = re.compile(r"sk-ant-[\w-]{40,}|gh[a-z]_[A-Za-z0-9]{36}|github_pat_\w{60,}|xox[a-z]-[A-Za-z0-9-]{20,}"
                     r"|AKIA(?!IOSFODNN7EXAMPLE)[A-Z0-9]{16}|hooks\.slack\.com/services/T\w+/B\w+/\w+"
                     r"|^-----BEGIN[A-Z ]*PRIVATE KEY-----")
+
+# Personal data with a shape of its own. Names and street addresses have none, so they aren't found.
+CARD = re.compile(r"(?<![\w.-])(?:(?:4\d{3}|5[1-5]\d\d|2[2-7]\d\d|6[05]\d\d)([ -]?)\d{4}\1\d{4}\1\d{4}|3[47]\d\d([ -]?)\d{6}\2\d{5})(?![\w-]|\.\d)")
+SSN = re.compile(r"(?<![\w.-])(?!000|666|9)\d{3}-(?!00)\d\d-(?!0000)\d{4}(?![\w-]|\.\d)")
+IBANS = {15: "NO", 16: "BE", 18: "DK|FI|NL", 20: "AT|EE|LT|LU", 21: "CH|HR|LI|LV", 22: "BG|DE|GB|IE", 23: "AE|IL", 24: "CZ|ES|RO|SA|SE|SK",
+         25: "PT", 26: "IS|TR", 27: "FR|GR|IT|MC", 28: "CY|HU|PL", 31: "MT"}   # length: countries
+IBAN = re.compile(r"(?<![\w-])(?:" + "|".join(rf"(?:{c})\d\d(?: ?[A-Z0-9]){{{n - 4}}}" for n, c in IBANS.items()) + r")(?![\w-])")
+EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]{1,64}@((?:[a-z0-9-]{1,63}\.){1,8}[a-z]{2,24})(?![\w-])", re.I)
+# Published test values, and domains that belong to nobody or are made for examples.
+EXAMPLES = {"4111111111111111", "4012888888881881", "4242424242424242", "4000056655665556", "5555555555554444", "5105105105105100",
+            "2223003122003222", "378282246310005", "371449635398431", "6011111111111117", "6011000990139424", "4000000000000002",
+            "078-05-1120", "219-09-9999", "123-45-6789",
+            "DE89370400440532013000", "GB82WEST12345698765432", "GB29NWBK60161331926819", "GB33BUKB20201555555555",
+            "FR1420041010050500013M02606", "NL91ABNA0417164300", "ES9121000418450200051332"}
+NOBODY = re.compile(r"(^|\.)(example|test|invalid|localhost|local|example\.(com|org|net)|contoso\.com|fabrikam\.com|users\.noreply\.github\.com)$", re.I)
+SERVICES = {"git@github.com", "noreply@github.com", "noreply@anthropic.com"}
 LOOK = {"database": r"/Migrations/|\.sql$",
         "security policies": r"^policies/|^deploy/policy/|^deploy/keycloak/|openfga|\.fga$",
         "settings": r"^docker-compose|^deploy/|appsettings[^/]*\.json$",
@@ -171,8 +187,8 @@ def check_packages(env):
     return ("fail", f"known vulnerabilities: {found}") if found else ("pass", "none with a known vulnerability")
 
 
-def check_secrets(base, head):
-    file, line, header, found = "", 0, False, []
+def new_lines(base, head):
+    file, line, header = "", 0, False
     for text in git("diff", "--unified=0", "--text", "--no-color", "--no-ext-diff", "--no-textconv", f"{base}...{head}").split("\n"):
         if text.startswith("diff --git "):
             header = True
@@ -181,10 +197,41 @@ def check_secrets(base, head):
         elif text.startswith("@@"):
             header, line = False, int(re.search(r"\+(\d+)", text).group(1))
         elif text.startswith("+"):
-            if SECRET.search(text[1:]) and "/dev-only-" not in file:
-                found.append(f"{clean(file, 200)}:{line}")   # where, never what
+            yield file, line, text[1:]
             line += 1
+
+
+def check_secrets(base, head):
+    found = [f"{clean(file, 200)}:{line}" for file, line, text in new_lines(base, head)   # where, never what
+             if SECRET.search(text) and "/dev-only-" not in file]
     return ("fail", "looks like a secret in " + ", ".join(found[:10])) if found else ("pass", "none found in the new lines")
+
+
+def luhn(digits):
+    return sum(sum(divmod(int(d) * (1 + i % 2), 10)) for i, d in enumerate(reversed(digits))) % 10 == 0
+
+
+def iban(text):
+    return int("".join(str(int(c, 36)) for c in text[4:] + text[:4])) % 97 == 1
+
+
+def personal(text):
+    """The kinds of personal data in a line. Cards and IBANs count only when their check digits are right."""
+    text = re.sub(r"\\[nrt]", " ", text.replace("\0", ""))   # escapes in JSON, and UTF-16
+    cards = (re.sub(r"\D", "", m[0]) for m in CARD.finditer(text))
+    ibans = (m[0].replace(" ", "") for m in IBAN.finditer(text))
+    kinds = {"card number": any(luhn(c) and c not in EXAMPLES for c in cards),
+             "social security number": any(m[0] not in EXAMPLES for m in SSN.finditer(text)),
+             "IBAN": any(iban(i) and i not in EXAMPLES for i in ibans),
+             "email address": any(not NOBODY.search(m[1]) and m[0].lower() not in SERVICES for m in EMAIL.finditer(text))}
+    return [kind for kind, there in kinds.items() if there]
+
+
+def check_personal(base, head):
+    found = [f"{clean(file, 200)}:{line} ({', '.join(kinds)})" for file, line, text in new_lines(base, head)
+             if (kinds := personal(text))]   # where and which kind, never what
+    more = f" and {len(found) - 10} more" if len(found) > 10 else ""
+    return ("fail", "looks like personal data in " + ", ".join(found[:10]) + more) if found else ("pass", "none found in the new lines")
 
 
 def look_closer(base, head):
@@ -212,7 +259,8 @@ def audit(env):
         git("fetch", "--quiet", "origin", f"refs/pull/{number}/head")
     rules = [("Right order", *check_order(pull, env["GITHUB_REPOSITORY"]))]
     rules.append(("No skipped steps", *(check_history(env, pull) if rules[0][1] == "pass" else ("fail", "not checked: wrong order"))))
-    rules += [("Tested", *check_tests(env, pull)), ("Packages", *check_packages(env)), ("Secrets", *check_secrets(base, head))]
+    rules += [("Tested", *check_tests(env, pull)), ("Packages", *check_packages(env)), ("Secrets", *check_secrets(base, head)),
+              ("Personal data", *check_personal(base, head))]
     if pull["merged"]:
         rules = [(n, "fail", "merged before the checks finished") if r == "wait" else (n, r, d) for n, r, d in rules]
     results = [r[1] for r in rules]

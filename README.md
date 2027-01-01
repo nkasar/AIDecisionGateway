@@ -1059,6 +1059,7 @@ Code moves up one branch at a time: `Dev` → `QA` → `Release` → `Preprod` �
 | Tested | all seven `ci` jobs passed for this pull request on exactly this commit |
 | Packages | no NuGet package has a known vulnerability, and no shipped npm package a high or critical one |
 | Secrets | the new lines hold nothing that looks like a key or token |
+| Personal data | the new lines hold no card number, US social security number, IBAN or email address; published test numbers and example domains (`*.example`, `*.test`, `contoso.com`) are fine |
 
 It also lists changes that deserve a closer look (database, security policies, settings, packages, the checks and bots), which fail nothing. The result goes on the pull request, in a commit status and to Slack. After the merge it posts who approved, who merged and whether a second person was involved.
 
@@ -1066,7 +1067,7 @@ It also lists changes that deserve a closer look (database, security policies, s
 
 **Records** are JSON files attached to the workflow run, kept for 90 days, and as public as the repository. A formal audit needs a private store of its own.
 
-**Limits.** The audit follows the `ci` runs, because GitHub blocks the usual trigger (`pull_request_target`) in public repositories. So a merge whose message holds `[skip ci]` gets no record, and changing a pull request's target is only noticed at its next checks. The audit runs from `Dev`, so whoever can push to `Dev` can change its rules; such a change shows under "checks and bots" when it is promoted. The secret scan knows common token formats only.
+**Limits.** The audit follows the `ci` runs, because GitHub blocks the usual trigger (`pull_request_target`) in public repositories. So a merge whose message holds `[skip ci]` gets no record, and changing a pull request's target is only noticed at its next checks. The audit runs from `Dev`, so whoever can push to `Dev` can change its rules; such a change shows under "checks and bots" when it is promoted. The secret scan knows common token formats only. The personal data rule can't see names, street addresses or phone numbers, nor what is inside images and archives; it warns after the push, when a public repository has already shown the data. Both name the file and line, never the value.
 
 Setup, once:
 1. Create a GitHub App (Settings, Developer settings, GitHub Apps) with no webhook and repository permissions: Contents read, Pull requests read and write, and, for Slack, Actions read and write. Install it on this repository only.
